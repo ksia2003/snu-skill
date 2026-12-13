@@ -12,6 +12,7 @@ Hardened in Round 2:
 
 from __future__ import annotations
 
+import contextvars
 import http.client
 import ipaddress
 import os
@@ -453,44 +454,66 @@ def validate_cli_output_dir(out_dir: str) -> Path:
     return resolved
 
 
-_SENSITIVE_PARAM_SET = {
-    "token",
-    "id_token",
-    "refresh_token",
-    "key",
-    "sig",
-    "signature",
-    "pds_handle",
-    "ticket",
-    "jwt",
-    "session",
-    "sessionid",
-    "jsessionid",
-    "phpsessid",
-    "access_token",
-    "verifier",
-    "authenticity_token",
-    "csrf_token",
-    "code",
-    "state",
-    "api_key",
-    "apikey",
-    "client_secret",
-    "password",
-    "passwd",
-    "auth",
-    "x-amz-signature",
-    "x-amz-credential",
-    "x-amz-security-token",
-    "awsaccesskeyid",
-    "x-goog-signature",
-    "x-goog-credential",
-    "googleaccessid",
-    "sas",
-}
+_SENSITIVE_PARAM_SET = frozenset(
+    {
+        "token",
+        "id_token",
+        "refresh_token",
+        "key",
+        "sig",
+        "signature",
+        "pds_handle",
+        "ticket",
+        "jwt",
+        "session",
+        "sessionid",
+        "jsessionid",
+        "phpsessid",
+        "access_token",
+        "verifier",
+        "authenticity_token",
+        "csrf_token",
+        "code",
+        "state",
+        "api_key",
+        "apikey",
+        "client_secret",
+        "password",
+        "passwd",
+        "auth",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "awsaccesskeyid",
+        "x-goog-signature",
+        "x-goog-credential",
+        "googleaccessid",
+        "sas",
+    }
+)
+_PROSE_AMBIGUOUS_PARAM_KEYS = frozenset({"state", "code", "key", "auth"})
+_HIGH_CONFIDENCE_SECRET_PARAM_SET = _SENSITIVE_PARAM_SET - _PROSE_AMBIGUOUS_PARAM_KEYS
+_ACTIVE_SENSITIVE_SET: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_ACTIVE_SENSITIVE_SET", default=_SENSITIVE_PARAM_SET
+)
 _TOKEN_SCAN_RE = re.compile(r"(?:<redacted>|<local-path>|[^\s\"'<>])+", re.I)
 _MULTI_URL_JOIN_RE = re.compile(r"([,;])(?=https?://)", re.I)
 _MAX_SANITIZE_DEPTH = 8
+
+
+def _split_trailing_punct(s: str, *, strip_semi: bool = False) -> tuple[str, str]:
+    end_idx = len(s)
+    while end_idx > 0:
+        ch = s[end_idx - 1]
+        if ch in ("'", '"', ")", "]", ","):
+            end_idx -= 1
+        elif strip_semi and ch == ";" and not s[: end_idx - 1].lower().endswith("&amp"):
+            end_idx -= 1
+        else:
+            break
+    if end_idx == len(s):
+        return s, ""
+    return s[:end_idx], s[end_idx:]
 
 
 def _unquote_bounded(s: str, max_rounds: int = 6) -> str:
@@ -596,7 +619,10 @@ def _sanitize_decoded_segment(seg: str, *, depth: int) -> tuple[str, bool]:
                 san_pre = f"{h_san}?{q_san}"
                 pre_chg = h_chg or q_chg
         else:
-            t_san, t_chg = _sanitize_text_with_flag(pre_hash, depth=depth)
+            if " " in pre_hash or "<" in pre_hash or ">" in pre_hash:
+                t_san, t_chg = _sanitize_text_with_flag(pre_hash, depth=depth + 1)
+            else:
+                t_san, t_chg = pre_hash, False
             p_san, p_chg = _sanitize_path_or_kv_prefix(t_san, depth=depth)
             kv_san, kv_chg = _sanitize_kv_chain_no_hash(p_san, depth=depth)
             san_pre = kv_san
@@ -715,7 +741,7 @@ def _sanitize_kv_chain_no_hash(chain: str, *, depth: int = 0) -> tuple[str, bool
                 has_clean_eq = True
 
         if has_clean_eq:
-            if lookup_k in _SENSITIVE_PARAM_SET:
+            if lookup_k in _ACTIVE_SENSITIVE_SET.get():
                 canon_k = f"{html_prefix}{lookup_k}"
                 if raw_v != "<redacted>" or raw_k != canon_k:
                     changed = True
@@ -819,11 +845,7 @@ def _sanitize_fragment(frag: str, *, depth: int = 0) -> tuple[str, bool]:
 def _sanitize_url_token(token: str, *, depth: int = 0) -> tuple[str, bool]:
     if not token or depth > _MAX_SANITIZE_DEPTH:
         return token, False
-    trail = ""
-    core = token
-    while core and core[-1] in ("'", '"', ")", "]", ","):
-        trail = core[-1] + trail
-        core = core[:-1]
+    core, trail = _split_trailing_punct(token, strip_semi=False)
     if not core:
         return token, False
 
@@ -938,19 +960,19 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
                 sub_out.append(s_piece)
             return ("".join(sub_out), True) if sub_chg else (tok, False)
 
-    trail = ""
-    core = tok
-    while core and core[-1] in ("'", '"', ")", "]", ","):
-        trail = core[-1] + trail
-        core = core[:-1]
+    core, trail = _split_trailing_punct(tok, strip_semi=False)
     if not core:
         return tok, False
 
     if _token_looks_like_url_or_param_container(core):
-        if core.lower().startswith(("http://", "https://", "/", "?", "&", "#")):
-            san, chg = _sanitize_url_token(core, depth=depth)
-        else:
-            san, chg = _sanitize_decoded_segment(core, depth=depth + 1)
+        ctx_tok = _ACTIVE_SENSITIVE_SET.set(_SENSITIVE_PARAM_SET)
+        try:
+            if core.lower().startswith(("http://", "https://", "/", "?", "&", "#")):
+                san, chg = _sanitize_url_token(core, depth=depth)
+            else:
+                san, chg = _sanitize_decoded_segment(core, depth=depth + 1)
+        finally:
+            _ACTIVE_SENSITIVE_SET.reset(ctx_tok)
         if chg:
             return f"{san}{trail}", True
         return tok, False
@@ -961,6 +983,19 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
             san, chg = _sanitize_decoded_segment(core, depth=depth + 1)
             if chg:
                 return f"{san}{trail}", True
+        return tok, False
+
+    core_prose, semi_trail = _split_trailing_punct(core, strip_semi=True)
+    if core_prose:
+        unq_prose = _unquote_bounded(core_prose, 6) if "%" in core_prose else core_prose
+        if "=" in unq_prose:
+            ctx_hc = _ACTIVE_SENSITIVE_SET.set(_HIGH_CONFIDENCE_SECRET_PARAM_SET)
+            try:
+                san_p, chg_p = _sanitize_decoded_segment(core_prose, depth=depth + 1)
+            finally:
+                _ACTIVE_SENSITIVE_SET.reset(ctx_hc)
+            if chg_p:
+                return f"{san_p}{semi_trail}{trail}", True
     return tok, False
 
 
@@ -969,13 +1004,15 @@ def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
         return text, False
     if not any(c in text for c in ("?", "&", "#", ";", "=", "%")):
         return text, False
-    text_len = len(text)
+    has_ws = any(ws in text for ws in (" ", "\n", "\t", "\r"))
+    stripped_wrap = text.strip("\"'<>") if not has_ws else ""
     any_changed = False
 
     def _repl(m: re.Match[str]) -> str:
         nonlocal any_changed
-        is_whole = m.start() == 0 and m.end() == text_len
-        san, chg = _sanitize_single_word_token(m.group(0), depth=depth, standalone=is_whole)
+        tok_s = m.group(0)
+        is_whole = (not has_ws) and (tok_s == stripped_wrap)
+        san, chg = _sanitize_single_word_token(tok_s, depth=depth, standalone=is_whole)
         if chg:
             any_changed = True
         return san

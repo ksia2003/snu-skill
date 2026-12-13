@@ -2273,6 +2273,38 @@ class SecurityAndProtocolTests(unittest.TestCase):
         ):
             self.assertEqual(security.sanitize_urls_in_text(prose), prose, msg=prose)
 
+    def test_s2_r10_m10_01_high_confidence_auth_params_redacted_in_prose_and_wrappers(self) -> None:
+        """Stage 2 Round 10 M10-01: High-confidence auth tokens (`access_token%3D...`, `<...>`, `\"...\"`, `verifier=...;`) redact."""
+        for raw in (
+            "안내 access_token%3DTEST_SECRET 확인",
+            "안내 files/3/access_token=TEST_SECRET 확인",
+            "<access_token=TEST_SECRET>",
+            '"access_token=TEST_SECRET"',
+            "안내 <access_token=TEST_SECRET> 확인",
+            '안내 "access_token=TEST_SECRET" 확인',
+            "안내 verifier=TEST_SECRET; 확인",
+        ):
+            once = security.sanitize_urls_in_text(raw)
+            twice = security.sanitize_urls_in_text(once)
+            self.assertNotIn("TEST_SECRET", once, msg=f"{raw} -> {once}")
+            self.assertEqual(twice, once, msg=f"{once} -> {twice}")
+
+        rem = mcp_server.sanitize_remote_result(
+            {"message_text": etl.strip_html("<p>안내 access_token%3DTEST_SECRET 확인</p>")},
+            base_url="https://example.org",
+        )
+        self.assertNotIn("TEST_SECRET", rem["message_text"])
+
+    def test_s2_r10_l10_01_repeated_trailing_punctuation_completes_in_linear_time(self) -> None:
+        """Stage 2 Round 10 L10-01: `\"?verifier=TEST\" + \",\" * 64000` sanitizes in O(n) linear time (<25ms)."""
+        heavy_commas = "?verifier=TEST_SECRET" + ("," * 64000)
+        t0 = time.perf_counter()
+        out = security.sanitize_urls_in_text(heavy_commas)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertNotIn("TEST_SECRET", out)
+        self.assertTrue(out.endswith("," * 64000))
+        self.assertLess(elapsed_ms, 25.0)
+
 
 if __name__ == "__main__":
     unittest.main()
