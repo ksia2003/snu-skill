@@ -496,14 +496,11 @@ _HIGH_CONFIDENCE_SECRET_PARAM_SET = _SENSITIVE_PARAM_SET - _PROSE_AMBIGUOUS_PARA
 _ACTIVE_SENSITIVE_SET: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "_ACTIVE_SENSITIVE_SET", default=_SENSITIVE_PARAM_SET
 )
-_QUOTED_SECRET_KV_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_.\-])("
-    + "|".join(re.escape(k) for k in sorted(_HIGH_CONFIDENCE_SECRET_PARAM_SET, key=len, reverse=True))
-    + r")|(?<=[?&#;])("
-    + "|".join(re.escape(k) for k in sorted(_PROSE_AMBIGUOUS_PARAM_KEYS, key=len, reverse=True))
-    + r"))\s*=\s*(\"[^\"\r\n]*\"|'[^'\r\n]*')",
+_KEY_BEFORE_QUOTE_RE = re.compile(
+    r"([A-Za-z0-9_%.\-]+)(?:[\t ]|%(?:25)*(?:20|09))*(?:=|%(?:25)*3[dD])(?:[\t ]|%(?:25)*(?:20|09))*$",
     re.I,
 )
+_ENC_WS_IN_KEY_RE = re.compile(r"(?:%(?:25)*(?:20|09|0[aAdD]))+", re.I)
 _CLEAN_PARAM_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _DECODED_BOUNDARY_RE = re.compile(r"[\s\"'<>()\[\]{}]")
 _MID_BRACKET_RE = re.compile(r"[(\[{)\]}]")
@@ -1051,28 +1048,102 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
     return tok, False
 
 
+_QUOTE_CHAR_RE = re.compile(r"[\"']")
+_PCT_HEX_END_RE = re.compile(r"%[0-9A-Fa-f]{2}$")
+
+
+def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, bool]:
+    """Left-to-right O(n) quote-span scanner distinguishing opening vs closing quotes and contractions."""
+    if depth > _MAX_SANITIZE_DEPTH:
+        return text, False
+    if ('"' not in text and "'" not in text) or ("=" not in text and "%" not in text):
+        return text, False
+
+    n = len(text)
+    i = 0
+    last_emit = 0
+    chunks: list[str] = []
+    changed = False
+
+    while i < n:
+        qm_open = _QUOTE_CHAR_RE.search(text, i)
+        if qm_open is None:
+            break
+        i = qm_open.start()
+        ch = text[i]
+        if ch == "'" and i > 0:
+            prev_ch = text[i - 1]
+            if (prev_ch.isalnum() or prev_ch in ("_", ")", "]")) and not _PCT_HEX_END_RE.search(
+                text[max(0, i - 3) : i]
+            ):
+                # Word-internal/possessive apostrophe (`don't`, `students'`), not `%20'...'`
+                i += 1
+                continue
+
+        close_j = text.find(ch, i + 1)
+        if close_j < 0:
+            i += 1
+            continue
+        interior = text[i + 1 : close_j]
+        if "\n" in interior or "\r" in interior:
+            i += 1
+            continue
+
+        win_start = max(last_emit, i - 160)
+        tail = text[win_start:i]
+        km = _KEY_BEFORE_QUOTE_RE.search(tail)
+        if km is not None:
+            raw_key = km.group(1)
+            key_start = win_start + km.start(1)
+            ws_parts = list(_ENC_WS_IN_KEY_RE.finditer(raw_key))
+            if ws_parts:
+                last_ws = ws_parts[-1]
+                if last_ws.end() < len(raw_key):
+                    key_start += last_ws.end()
+                    raw_key = raw_key[last_ws.end() :]
+
+            before_key_ch = text[key_start - 1] if key_start > 0 else ""
+            norm_k = _unquote_bounded(raw_key, 6).strip().lower()
+            html_amp = "amp;" if norm_k.startswith("amp;") else ""
+            lookup_k = norm_k[4:] if html_amp else norm_k
+            should_redact = (
+                lookup_k in _HIGH_CONFIDENCE_SECRET_PARAM_SET
+                or (lookup_k in _PROSE_AMBIGUOUS_PARAM_KEYS and before_key_ch in ("?", "&", "#", ";"))
+            )
+            if should_redact:
+                chunks.append(text[last_emit:key_start])
+                chunks.append(f"{html_amp}{lookup_k}=<redacted>")
+                changed = True
+                i = close_j + 1
+                last_emit = i
+                continue
+
+        other_q = "'" if ch == '"' else '"'
+        if other_q in interior and ("=" in interior or "%" in interior):
+            san_in, in_chg = _redact_quoted_secret_values(interior, depth=depth + 1)
+            if in_chg:
+                chunks.append(text[last_emit : i + 1])
+                chunks.append(san_in)
+                chunks.append(ch)
+                changed = True
+                i = close_j + 1
+                last_emit = i
+                continue
+
+        i = close_j + 1
+
+    if not changed:
+        return text, False
+    chunks.append(text[last_emit:])
+    return "".join(chunks), True
+
+
 def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
     if not text or depth > _MAX_SANITIZE_DEPTH:
         return text, False
     if not any(c in text for c in ("?", "&", "#", ";", "=", "%")):
         return text, False
-    any_changed = False
-    work = text
-    if "=" in work and ('"' in work or "'" in work):
-        def _q_repl(qm: re.Match[str]) -> str:
-            nonlocal any_changed
-            matched_k = (qm.group(1) or qm.group(2) or "").lower()
-            q_val = qm.group(3)
-            q_ch = q_val[0]
-            lt_pos = work.rfind("<", 0, qm.start())
-            if lt_pos >= 0 and ">" not in work[lt_pos : qm.start()]:
-                tag_head = work[lt_pos : qm.start()]
-                if tag_head.count(q_ch) % 2 == 1 or ">" in q_val or "<" in q_val:
-                    return qm.group(0)
-            any_changed = True
-            return f"{matched_k}=<redacted>"
-
-        work = _QUOTED_SECRET_KV_RE.sub(_q_repl, work)
+    work, any_changed = _redact_quoted_secret_values(text, depth=depth)
 
     has_ws = bool(_WHITESPACE_RE.search(work))
     stripped_wrap = work.strip("\"'<>") if not has_ws else ""

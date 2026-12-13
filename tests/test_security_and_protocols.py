@@ -2442,6 +2442,50 @@ class SecurityAndProtocolTests(unittest.TestCase):
             "notice(access_token=<redacted>)",
         )
 
+    def test_s2_r14_m14_01_math_less_than_and_apostrophe_before_quoted_password_redacted(self) -> None:
+        """Stage 2 Round 14 M14-01: Math `<` (`x < 5`) + English contractions (`don't`) never block quoted password redaction."""
+        html = "<p>x &lt; 5, don't share password='TEST_SECRET'</p>"
+        rem = mcp_server.sanitize_remote_result(
+            {"message_text": etl.strip_html(html)},
+            base_url="https://example.org",
+        )
+        self.assertEqual(rem["message_text"], "x < 5, don't share password=<redacted>")
+        self.assertEqual(
+            security.sanitize_urls_in_text('msg="x < 5, don\'t share password=\'TEST_SECRET\'"'),
+            'msg="x < 5, don\'t share password=<redacted>"',
+        )
+
+    def test_s2_r14_m14_02_encoded_whitespace_key_with_quoted_secret_redacted(self) -> None:
+        """Stage 2 Round 14 M14-02: Encoded space/key + quoted secret (`?access_token%20=\"TEST\"`) redacts completely."""
+        for raw in (
+            'https://example.org/?access_token%20="TEST_SECRET"',
+            'https://example.org/?%61ccess_token%20=%20"TEST_SECRET"',
+            'https://example.org/?access_token%3D"TEST_SECRET"',
+            'foo%20access_token="TEST_SECRET"',
+        ):
+            once = security.sanitize_urls_in_text(raw)
+            twice = security.sanitize_urls_in_text(once)
+            self.assertNotIn("TEST_SECRET", once, msg=f"{raw} -> {once}")
+            self.assertEqual(twice, once, msg=f"{once} -> {twice}")
+            rem = mcp_server.sanitize_remote_result({"u": raw}, base_url="https://example.org")
+            self.assertNotIn("TEST_SECRET", rem["u"], msg=raw)
+
+    def test_s2_r14_m14_03_closing_quote_of_empty_url_param_never_consumes_next_secret(self) -> None:
+        """Stage 2 Round 14 M14-03: `\"https://example.org/?verifier=\" password=\"TEST SECRET\"` redacts both cleanly."""
+        raw = '"https://example.org/?verifier=" password="TEST_SECRET SECOND_SECRET"'
+        out = security.sanitize_urls_in_text(raw)
+        self.assertEqual(out, '"https://example.org/?verifier=<redacted>" password=<redacted>')
+        rem = mcp_server.sanitize_remote_result({"message_text": raw}, base_url="https://example.org")
+        self.assertEqual(rem["message_text"], '"https://example.org/?verifier=<redacted>" password=<redacted>')
+
+    def test_s2_r14_l14_01_greater_than_inside_html_attribute_preserves_sibling_attributes(self) -> None:
+        """Stage 2 Round 14 L14-01: `>` inside `data-info=\"1 > 0\"` never drops `title=\"자료\"` after `href=\"...?verifier=\"`."""
+        html = '<a data-info="1 > 0" href="https://example.org/a?verifier=" title="자료">링크</a>'
+        self.assertEqual(
+            security.sanitize_urls_in_text(html),
+            '<a data-info="1 > 0" href="https://example.org/a?verifier=<redacted>" title="자료">링크</a>',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
