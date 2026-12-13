@@ -1,0 +1,21 @@
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# Never commit any auth state, cookies, tokens, or downloaded documents
+.state/
+*auth*.json
+*cookie*.json
+browser_state.json
+connector_token.txt
+downloads/
+views/
+chrome-profile/
+.env
+.DS_Store

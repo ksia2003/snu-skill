@@ -1,0 +1,78 @@
+---
+name: snu
+description: >-
+  서울대학교(SNU) 통합 조작 스킬. 서울대 통합 로그인 세션 관리(`snu auth`)와
+  서울대 중앙도서관(`snu library`)의 자료 검색(소장도서·온라인 전자책·학술논문·학위논문·지정도서·국내 전자도서관),
+  도서관 실시간 운영시간·스터디룸 시설 조회, 내 대출·연장·예약·신청 취소 조작, 그리고 논문·학위논문·전자책의
+  원문 다운로드·목차 및 본문 키워드 탐색·고속 페이지 이미지 및 텍스트 열람을 수행할 때 사용한다.
+---
+
+# 서울대학교 (`snu`) 스킬
+
+이 `SKILL.md`가 위치한 스킬 폴더 안의 `scripts/snu` 실행 도구를 사용한다(외부 패키지 설치 불필요, 맥·윈도우·리눅스 공통).
+모든 로그인 쿠키와 다운로드 파일은 저장소 바깥의 운영체제 사용자 개인 데이터 폴더(`0700`/`0600`)에 격리 저장된다.
+
+```bash
+# 이 SKILL.md 파일이 있는 폴더의 scripts/snu 를 실행한다.
+SNU="<이_SKILL.md가_있는_폴더>/scripts/snu"
+```
+
+## 1. 서울대 통합 로그인 (`snu auth`)
+
+```bash
+"$SNU" auth status          # 현재 로그인 세션 유효 여부 확인
+"$SNU" auth login           # 로컬 환경: 크롬/엣지 창을 띄워 로그인 완료 시 자동 저장
+                            # 원격 서버 환경: --for <사용자ID> 지정 시 원격 로그인 화면 호출
+"$SNU" auth save            # 원격 로그인 완료 직후 브라우저 쿠키·세션 영구 저장
+```
+
+- 로그인이 필요한 명령이 종료 코드 `3`(`AuthRequiredError`)을 반환할 때만 `auth login`을 안내·호출한다.
+- 비밀번호나 인증 토큰 값을 대화창이나 명령줄에 절대 노출하지 않는다.
+
+## 2. 중앙도서관 (`snu library`) 핵심 명령
+
+| 작업 | 실행 명령 |
+|---|---|
+| 소장도서 / 온라인 전자책 검색 | `"$SNU" library search "<검색어>"` (`--type ebooks`는 온라인 전자책만, `--available`은 이용 가능만) |
+| 학술논문 / 학위논문 / 지정도서 검색 | `"$SNU" library search "<검색어>" --type articles\|thesis\|course\|all` |
+| 국내 전자책(북큐브·예스24·교보) 검색 | `"$SNU" library domestic "<검색어>"` |
+| 오늘 도서관·열람실 실시간 운영시간 | `"$SNU" library hours [--branch 중앙]` |
+| 스터디룸·관정관 등 시설 예약 경로 | `"$SNU" library facilities` |
+| 자료 ID → 실제 원문·교외접속 URL 해석 | `"$SNU" library resolve "<record_id 또는 URL>"` |
+| 내 현황 요약 / 대출 목록 / 과거 이력 | `"$SNU" library status` / `"$SNU" library loans [--history]` |
+| 반납 기한 연장 (전체 / 번호 지정) | `"$SNU" library renew --all` / `"$SNU" library renew 1` |
+| 예약·희망도서·상호대차 조회 및 취소 | `"$SNU" library requests` / `"$SNU" library requests --cancel <ID>` |
+| 대출 중인 종이책 예약 신청 | `"$SNU" library hold "<record_id>" [--submit]` |
+| 외부 학술 URL 교외접속 주소 변환 | `"$SNU" library proxy "<URL>"` |
+
+모든 명령은 `--json` 옵션을 지원한다.
+
+## 3. 논문·전자책 다운로드 및 열람 원칙 (지연 최소화)
+
+1. **원문 파일(PDF) 제공 자료 (논문·학위논문·대다수 해외 학술 전자책 — 최우선)**
+   - 웹 뷰어를 중계하지 않고 파일을 먼저 내려받아 로컬에서 즉시 변환한다:
+     ```bash
+     # 1) 원문 PDF 다운로드
+     "$SNU" library download "<record_id 또는 URL>"
+
+     # 2) 긴 문서(학위논문·전공서)에서 목차(장·절) 추출 또는 특정 키워드 등장 쪽수 먼저 찾기
+     "$SNU" library pdf-toc "<PDF경로 또는 record_id>" [--keyword "실험 결과"]
+
+     # 3) 원하는 페이지 범위 PNG 이미지 렌더링 + 본문 텍스트 추출
+     "$SNU" library pdf-view "<PDF경로 또는 record_id>" --pages 1-5
+     ```
+2. **파일 다운로드가 없는 웹 전용 열람기 자료**
+   - 한 장씩 캡처하지 말고 **한 번에 5~10페이지씩 연속 묶음 캡처**하거나 **본문 텍스트만 추출**한다:
+     ```bash
+     "$SNU" library web-view "<record_id 또는 URL>" --action open --count 5
+     "$SNU" library web-view current --action next --count 5
+     "$SNU" library web-view current --action text
+     ```
+3. **전용 앱 필수 국내 전자책 (교보·예스24·북큐브)**
+   - `library domestic`으로 소장 플랫폼을 즉시 찾아주고, 본문 열람은 해당 전자도서관 앱을 안내한다.
+
+## 4. 세부 레퍼런스 (필요할 때만 읽기)
+
+- 스터디룸·희망도서·상호대차 웹 신청 및 선택형 메신저 전송 옵션: [references/library.md](references/library.md)
+- 웹사이트 AI 플러그인/커넥터(`snu serve`) 및 로컬 MCP(`snu mcp`) 연동: [references/connectors.md](references/connectors.md)
+- 차기 서울대 서비스 모듈(이티엘 강의실, 마이스누 포털, 수강편람) 확장 규약: [references/extending.md](references/extending.md)

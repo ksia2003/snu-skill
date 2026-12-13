@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snu-skill"
+version = "0.2.0"
+description = "Universal Seoul National University (SNU) Skill, CLI, MCP Server, and Web AI Connector"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["pypdfium2>=4.25.0"]
+
+[project.scripts]
+snu = "snu_core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["snu_core*"]
