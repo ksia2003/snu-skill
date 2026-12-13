@@ -14,11 +14,16 @@ Hardened through Round 4:
 from __future__ import annotations
 
 import base64
+import http.cookiejar
 import json
+import os
+import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from . import paths, security
@@ -29,6 +34,8 @@ PRIMO_REST = f"{PRIMO_HOST}/primo_library/libweb/webservices/rest"
 PRIMO_ACCOUNT_URL = (
     f"{PRIMO_HOST}/primo-explore/account?vid=82SNU&section=overview&lang=ko_KR"
 )
+MYETL_HOST = "https://myetl.snu.ac.kr"
+ETL_PORTAL_HOST = "https://etl.snu.ac.kr"
 TRUSTED_AUTH_HOSTS = (
     "snu.ac.kr",
     ".snu.ac.kr",
@@ -244,6 +251,13 @@ def authed_primo_call(
 
 def auth_status() -> dict[str, Any]:
     has_state = paths.browser_state_file().exists()
+    etl_tok, etl_src = get_configured_etl_token()
+    saved_etl = paths.read_private_json(paths.etl_auth_file()) or {}
+    etl_info = {
+        "etl_token_configured": bool(etl_tok),
+        "etl_token_source": etl_src,
+        "etl_user_name": saved_etl.get("user_name") if etl_src == "file" else None,
+    }
     try:
         res = authed_primo_call("myaccount/counters?lang=ko_KR")
         status_ok = isinstance(res, dict) and (
@@ -260,15 +274,282 @@ def auth_status() -> dict[str, Any]:
             "user_group": payload.get("userGroup"),
             "browser_state_saved": has_state,
             "data_dir": str(paths.get_data_dir()),
+            **etl_info,
         }
     except AuthRequiredError as e:
+        if etl_tok:
+            verified_etl = verify_etl_token(etl_tok)
+            if verified_etl:
+                return {
+                    "ok": True,
+                    "authenticated": True,
+                    "primo_authenticated": False,
+                    "etl_authenticated": True,
+                    "user_name": verified_etl.get("name"),
+                    "browser_state_saved": has_state,
+                    "data_dir": str(paths.get_data_dir()),
+                    **etl_info,
+                    "etl_user_name": verified_etl.get("name"),
+                }
+        if has_state:
+            verified_cookie_etl = verify_etl_cookie_opener(build_cookie_opener_from_state())
+            if verified_cookie_etl:
+                return {
+                    "ok": True,
+                    "authenticated": True,
+                    "primo_authenticated": False,
+                    "etl_authenticated": True,
+                    "user_name": verified_cookie_etl.get("name"),
+                    "browser_state_saved": has_state,
+                    "data_dir": str(paths.get_data_dir()),
+                    **etl_info,
+                    "etl_token_source": "sso_cookie",
+                    "etl_user_name": verified_cookie_etl.get("name"),
+                }
         return {
             "ok": False,
             "authenticated": False,
             "browser_state_saved": has_state,
             "data_dir": str(paths.get_data_dir()),
             "message": str(e),
+            **etl_info,
         }
+
+
+class StrictHostCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    """RFC 6265 cookie policy isolating host-only cookies from subdomains."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            rfc2965=False,
+            strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain,
+        )
+
+    def return_ok_domain(self, cookie: http.cookiejar.Cookie, request: urllib.request.Request) -> bool:
+        req_host = (urllib.parse.urlparse(request.full_url).hostname or "").lower().rstrip(".")
+        c_dom = (cookie.domain or "").lower().rstrip(".")
+        if not req_host or not c_dom:
+            return False
+        if not cookie.domain_specified:
+            return req_host == c_dom.lstrip(".")
+        base_dom = c_dom.lstrip(".")
+        return req_host == base_dom or req_host.endswith("." + base_dom)
+
+
+def build_cookie_opener_from_state(state_file: Path | None = None) -> urllib.request.OpenerDirector:
+    jar = http.cookiejar.CookieJar(policy=StrictHostCookiePolicy())
+    sf = state_file if state_file is not None else paths.browser_state_file()
+    if sf.exists() and not paths._is_link_or_junction(sf):
+        try:
+            st = json.loads(sf.read_text(encoding="utf-8"))
+            for c in st.get("cookies") or []:
+                domain = str(c.get("domain") or "").strip()
+                name = str(c.get("name") or "").strip()
+                value = str(c.get("value") or "")
+                if not domain or not name:
+                    continue
+                is_wildcard = domain.startswith(".")
+                exp = c.get("expires")
+                expires = int(exp) if isinstance(exp, (int, float)) and exp > 0 else None
+                jar.set_cookie(
+                    http.cookiejar.Cookie(
+                        version=0,
+                        name=name,
+                        value=value,
+                        port=None,
+                        port_specified=False,
+                        domain=domain.lower(),
+                        domain_specified=is_wildcard,
+                        domain_initial_dot=is_wildcard,
+                        path=c.get("path") or "/",
+                        path_specified=True,
+                        secure=bool(c.get("secure")),
+                        expires=expires,
+                        discard=expires is None,
+                        comment=None,
+                        comment_url=None,
+                        rest={},
+                        rfc2109=False,
+                    )
+                )
+        except Exception:
+            pass
+    return security.build_safe_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+def parse_canvas_json(raw_text: str) -> Any:
+    """Parse Canvas LMS JSON while stripping `while(1);` / `for(;;);` CSRF hijack prefixes."""
+    txt = (raw_text or "").lstrip("\ufeff \t\r\n")
+    txt = re.sub(r"^(?:while\s*\(\s*1\s*\)\s*;|for\s*\(\s*;\s*;\s*\)\s*;)\s*", "", txt)
+    return json.loads(txt) if txt else {}
+
+
+def get_configured_etl_token() -> tuple[str | None, str]:
+    """Return `(token, source)` from `SNU_ETL_TOKEN` env var or `etl_auth.json` (`'env'|'file'|'none'`)."""
+    env_tok = os.environ.get("SNU_ETL_TOKEN", "").strip()
+    if env_tok:
+        if any(ch in env_tok for ch in ("\r", "\n", "\x00", " ")):
+            raise security.InputValidationError("`SNU_ETL_TOKEN` 환경변수에 공백이나 줄바꿈이 포함되어 있어.")
+        return env_tok, "env"
+    saved = paths.read_private_json(paths.etl_auth_file())
+    if saved and isinstance(saved.get("token"), str):
+        tok = saved["token"].strip()
+        if tok and not any(ch in tok for ch in ("\r", "\n", "\x00", " ")):
+            return tok, "file"
+    return None, "none"
+
+
+def verify_etl_token(token: str | None) -> dict[str, Any] | None:
+    """Validate a Canvas access token live against `https://myetl.snu.ac.kr/api/v1/users/self`."""
+    if not token or not isinstance(token, str):
+        return None
+    clean = token.strip()
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00", " ")):
+        return None
+    req = urllib.request.Request(
+        f"{MYETL_HOST}/api/v1/users/self",
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {clean}",
+        },
+    )
+    try:
+        with _SAFE_OPENER.open(req, timeout=15) as resp:
+            final_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
+            if final_host != "myetl.snu.ac.kr":
+                return None
+            data = parse_canvas_json(resp.read(1_000_000).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if isinstance(data, dict) and data.get("id") and data.get("name"):
+        return data
+    return None
+
+
+def set_etl_token(token: str) -> dict[str, Any]:
+    """Validate a personal Canvas access token live BEFORE persisting to `0600` `etl_auth.json`."""
+    clean = (token or "").strip()
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00", " ")):
+        raise security.InputValidationError("유효한 eTL(Canvas) 액세스 토큰 문자열을 입력해 줘.")
+    profile = verify_etl_token(clean)
+    if profile is None:
+        raise AuthRequiredError(
+            "eTL(Canvas) 액세스 토큰 검증에 실패했어. "
+            "`myetl.snu.ac.kr -> 계정 -> 설정 -> 새 액세스 토큰`에서 발급한 유효한 토큰인지 확인해 줘."
+        )
+    paths.write_private_json(
+        paths.etl_auth_file(),
+        {
+            "token": clean,
+            "user_id": profile.get("id"),
+            "user_name": profile.get("name"),
+            "saved_at": int(time.time()),
+        },
+    )
+    return {
+        "ok": True,
+        "authenticated": True,
+        "user_id": profile.get("id"),
+        "user_name": profile.get("name"),
+        "data_dir": str(paths.get_data_dir()),
+    }
+
+
+def clear_etl_token() -> dict[str, Any]:
+    ef = paths.etl_auth_file()
+    existed = ef.exists()
+    ef.unlink(missing_ok=True)
+    return {"ok": True, "cleared": existed}
+
+
+def verify_etl_cookie_opener(opener: urllib.request.OpenerDirector) -> dict[str, Any] | None:
+    """Verify `myetl.snu.ac.kr` cookie session live against `/api/v1/users/self`."""
+    req = urllib.request.Request(
+        f"{MYETL_HOST}/api/v1/users/self",
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    try:
+        with opener.open(req, timeout=15) as resp:
+            final_parsed = urllib.parse.urlparse(resp.geturl())
+            if (
+                final_parsed.scheme.lower() != "https"
+                or (final_parsed.hostname or "").lower() != "myetl.snu.ac.kr"
+                or (final_parsed.path or "").startswith("/login")
+            ):
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "html" in ctype:
+                return None
+            data = parse_canvas_json(resp.read(1_000_000).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if isinstance(data, dict) and data.get("id") and data.get("name"):
+        return data
+    return None
+
+
+def _verify_and_persist_browser_etl_session(browser: Any) -> dict[str, Any] | None:
+    """Save browser cookies to a private temp file, verify live on `myetl.snu.ac.kr`, then commit atomically."""
+    data_dir = paths.get_data_dir()
+    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".etl_state.", suffix=".json")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if not browser.save_state(tmp_path):
+            return None
+        profile = verify_etl_cookie_opener(build_cookie_opener_from_state(tmp_path))
+        if profile is None:
+            return None
+        os.replace(tmp_path, paths.browser_state_file())
+        return {"userName": profile.get("name"), "userId": profile.get("id")}
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def refresh_etl_session() -> dict[str, Any]:
+    """Refresh `myetl.snu.ac.kr` Canvas session cookies using saved SNU SSO cookies in headless browser."""
+    if not paths.browser_state_file().exists():
+        raise AuthRequiredError(
+            "서울대 eTL 인증 정보가 없어. "
+            "`snu auth login --url https://myetl.snu.ac.kr`로 로그인하거나 `snu auth etl-token`으로 액세스 토큰을 등록해 줘."
+        )
+    with paths.browser_operation_lock():
+        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
+        wait_fn = getattr(browser, "wait", time.sleep)
+        try:
+            browser.load_state(paths.browser_state_file())
+            browser.open_url(f"{MYETL_HOST}/", wait_sec=3.0)
+            for _ in range(10):
+                cur_url = browser.get_url()
+                parsed_cur = urllib.parse.urlparse(cur_url)
+                cur_host = (parsed_cur.hostname or "").lower()
+                if "nsso.snu.ac.kr" in cur_host or (cur_host == "etl.snu.ac.kr" and "/login" in (parsed_cur.path or "")):
+                    raise AuthRequiredError(
+                        "서울대 통합 로그인(SSO) 세션이 없거나 만료됐어. "
+                        "`snu auth login --url https://myetl.snu.ac.kr` 명령으로 로그인하거나 "
+                        "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
+                    )
+                if (
+                    parsed_cur.scheme.lower() == "https"
+                    and cur_host == "myetl.snu.ac.kr"
+                    and not (parsed_cur.path or "").startswith("/login")
+                ):
+                    verified = _verify_and_persist_browser_etl_session(browser)
+                    if verified is not None:
+                        return verified
+                wait_fn(1.2)
+
+            raise AuthRequiredError(
+                "서울대 eTL 세션을 자동 갱신하지 못했어. "
+                "`snu auth login --url https://myetl.snu.ac.kr` 또는 `snu auth etl-token`을 사용해 줘."
+            )
+        finally:
+            browser.close()
 
 
 def auth_login(
@@ -289,6 +570,7 @@ def auth_login(
                 minutes=max(1, min(int(minutes), 30)),
                 wait_for_completion=(browser.name == "local-cdp" and wait_for_completion),
                 verify_token_fn=verify_candidate_user_jwt,
+                verify_browser_fn=_verify_and_persist_browser_etl_session,
             )
         finally:
             browser.close()
@@ -309,11 +591,45 @@ def auth_save() -> dict[str, Any]:
                 )
                 browser.close_role_tab_and_maybe_browser()
             else:
-                saved_state = browser.save_state(paths.browser_state_file())
+                etl_verified = _verify_and_persist_browser_etl_session(browser)
+                if etl_verified is not None:
+                    browser.close_role_tab_and_maybe_browser()
+                    try:
+                        p_tok = refresh_user_jwt()
+                        p_ver = decode_jwt_payload(p_tok)
+                        u_name = p_ver.get("userName") or etl_verified.get("userName")
+                    except Exception:
+                        u_name = etl_verified.get("userName")
+                    return {
+                        "ok": True,
+                        "authenticated": True,
+                        "user_name": u_name,
+                        "browser_state_saved": True,
+                        "data_dir": str(paths.get_data_dir()),
+                    }
+                data_dir = paths.get_data_dir()
+                state_fp = paths.browser_state_file()
+                prev_bytes = state_fp.read_bytes() if state_fp.exists() else None
+                fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".cand_state.", suffix=".json")
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    has_cand = browser.save_state(tmp_path)
+                    if has_cand:
+                        os.replace(tmp_path, state_fp)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
                 browser.close_role_tab_and_maybe_browser()
-                token = refresh_user_jwt()
+                try:
+                    token = refresh_user_jwt()
+                except Exception:
+                    if prev_bytes is not None:
+                        paths.write_private_json(state_fp, json.loads(prev_bytes.decode("utf-8")))
+                    else:
+                        state_fp.unlink(missing_ok=True)
+                    raise
                 verified = decode_jwt_payload(token)
-                saved_state = saved_state or paths.browser_state_file().exists()
+                saved_state = state_fp.exists()
             return {
                 "ok": True,
                 "authenticated": True,

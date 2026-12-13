@@ -1,0 +1,1233 @@
+"""
+Seoul National University New eTL (`etl.snu.ac.kr` & `myetl.snu.ac.kr`) Engine (`snu_core.etl`).
+
+Architecture & Security Boundaries:
+- Zero third-party Python dependencies (Python >= 3.10 stdlib only).
+- Public portal queries (`etl_public`: New eTL system announcements, SNUON open courses, e-Class)
+  require zero authentication (`access_tier="public"`).
+- Personal LMS queries (`etl_courses`, `etl_upcoming`, `etl_assignments`, `etl_notices`,
+  `etl_materials`, `etl_download`) support TWO standard authentication methods seamlessly:
+  1) Personal Canvas Access Token (`SNU_ETL_TOKEN` env var or `0600` `etl_auth.json` outside repo),
+  2) Shared SNU PassNi SSO browser session cookies (`browser_state.json`) with automatic headless
+     SSO refresh and Canvas `while(1);` JSON prefix stripping.
+- All HTTP(S) connections use DNS-pinned `security.build_safe_opener()` with cross-origin credential
+  stripping, strict `https://myetl.snu.ac.kr` Link-pagination validation, Canvas `verifier` token
+  redaction, and `downloads_dir()` (`0600`) file sandboxing.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import html as html_lib
+import http.cookiejar
+import json
+import os
+import re
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from . import auth, library, paths, security
+from .adapters import delivery, pdf
+
+KST = dt.timezone(dt.timedelta(hours=9))
+
+ETL_PORTAL_HOST = auth.ETL_PORTAL_HOST  # https://etl.snu.ac.kr
+MYETL_HOST = auth.MYETL_HOST            # https://myetl.snu.ac.kr
+
+CATALOG_IDS = {
+    "main": "61c539ec12db1521b9401b12",
+    "snuon": "626f6c4f87f21a3b476d7419",
+    "eclass": "630871871954c05b9a4584eb",
+}
+SYSTEM_NOTICE_BOARD_ID = 4
+
+MAX_ETL_DOWNLOAD_BYTES = 80 * 1024 * 1024  # 80 MB cap
+MAX_PAGINATED_PAGES = 4
+
+_MIME_TO_SAFE_EXT = {
+    "application/pdf": ".pdf",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/csv": ".csv",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel": ".xls",
+    "application/x-hwp": ".hwp",
+    "application/haansofthwp": ".hwp",
+    "application/vnd.hancom.hwp": ".hwp",
+    "application/vnd.hancom.hwpx": ".hwpx",
+}
+_FORBIDDEN_DOWNLOAD_EXTS = {
+    ".html",
+    ".htm",
+    ".xhtml",
+    ".svg",
+    ".xml",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".exe",
+    ".msi",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".scr",
+    ".com",
+    ".sh",
+    ".dll",
+    ".so",
+    ".dylib",
+}
+_SAFE_OPENER = security.build_safe_opener()
+_ASCII_ID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
+
+
+class _CanvasForbiddenError(PermissionError):
+    """Raised when an authenticated student lacks permission for a disabled course tab/item."""
+
+
+def strip_html(raw: Any, *, max_chars: int = 2500) -> str:
+    """Convert Canvas / eTL HTML content into clean plain text."""
+    if not raw:
+        return ""
+    s = str(raw)
+    s = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", s, flags=re.I | re.S)
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = re.sub(r"</(?:p|div|li|tr|h[1-6]|blockquote|section)>", "\n", s, flags=re.I)
+    s = re.sub(r"<li\b[^>]*>", "- ", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = html_lib.unescape(s)
+    lines = [re.sub(r"[ \t\f\v]+", " ", ln).strip() for ln in s.splitlines()]
+    compact: list[str] = []
+    for ln in lines:
+        if ln:
+            compact.append(ln)
+        elif compact and compact[-1] != "":
+            compact.append("")
+    out = "\n".join(compact).strip()
+    if max_chars > 0 and len(out) > max_chars:
+        return out[:max_chars].rstrip() + "..."
+    return out
+
+
+def parse_iso_datetime(raw: Any) -> dt.datetime | None:
+    """Parse ISO-8601 datetime strings cleanly across Python 3.10+ (including trailing 'Z')."""
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(KST)
+
+
+def format_kst(raw: Any, *, date_only: bool = False) -> str:
+    parsed = parse_iso_datetime(raw)
+    if parsed is None:
+        return str(raw or "").strip()
+    return parsed.strftime("%Y-%m-%d" if date_only else "%Y-%m-%d %H:%M")
+
+
+def _extract_embedded_canvas_files(html_text: Any) -> list[dict[str, Any]]:
+    """Extract `/courses/<cid>/files/<fid>` references from HTML without exposing `?verifier=` tokens."""
+    if not html_text or not isinstance(html_text, str):
+        return []
+    found: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for m in re.finditer(
+        r'<a\b[^>]*href=["\']([^"\']*/files/(\d+)[^"\']*)["\'][^>]*>(.*?)</a>',
+        html_text,
+        flags=re.I | re.S,
+    ):
+        fid = int(m.group(2))
+        if fid in seen:
+            continue
+        seen.add(fid)
+        label = strip_html(m.group(3), max_chars=160) or f"file_{fid}"
+        found.append(
+            {
+                "file_id": fid,
+                "filename": label,
+                "url": f"{MYETL_HOST}/files/{fid}",
+            }
+        )
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 1. Public New eTL Portal (`https://etl.snu.ac.kr`, `access_tier="public"`)
+# ---------------------------------------------------------------------------
+def _open_etl_portal_session() -> tuple[urllib.request.OpenerDirector, dict[str, str]]:
+    jar = http.cookiejar.CookieJar(policy=auth.StrictHostCookiePolicy())
+    opener = security.build_safe_opener(urllib.request.HTTPCookieProcessor(jar))
+    req = urllib.request.Request(
+        f"{ETL_PORTAL_HOST}/",
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0"},
+    )
+    with opener.open(req, timeout=12) as resp:
+        final_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
+        if final_host != "etl.snu.ac.kr":
+            raise RuntimeError("서울대 eTL 공개 포털 연결 주소를 검증하지 못했어.")
+        html = resp.read(500_000).decode("utf-8", "replace")
+    m_csrf = re.search(
+        r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']', html, re.I
+    )
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": f"{ETL_PORTAL_HOST}/",
+    }
+    if m_csrf:
+        hdrs["X-CSRF-TOKEN"] = m_csrf.group(1)
+    return opener, hdrs
+
+
+def etl_public(
+    *,
+    category: str = "notices",
+    query: str = "",
+    post_id: int = 0,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Query public New eTL announcements, SNUON open lectures, or e-Class catalog without login."""
+    cat = (category or "notices").strip().lower()
+    if cat not in ("notices", "snuon", "eclass", "all-open"):
+        raise security.InputValidationError(
+            "category는 'notices', 'snuon', 'eclass', 'all-open' 중 하나여야 해."
+        )
+    clamped_limit = max(1, min(int(limit), 30))
+    kw = (query or "").strip()
+    opener, hdrs = _open_etl_portal_session()
+
+    if cat == "notices":
+        cid = CATALOG_IDS["main"]
+        base_board = f"{ETL_PORTAL_HOST}/api/v1/catalogs/{cid}/boards_v2/boards/{SYSTEM_NOTICE_BOARD_ID}/posts"
+        if int(post_id) > 0:
+            pid = int(post_id)
+            req = urllib.request.Request(f"{base_board}/{pid}", headers=hdrs)
+            with opener.open(req, timeout=12) as resp:
+                detail = json.loads(resp.read(2_000_000).decode("utf-8", "replace"))
+            if not isinstance(detail, dict) or not detail.get("id"):
+                raise RuntimeError(f"eTL 공개 공지사항(ID: {pid})을 찾지 못했어.")
+            atts = [
+                {
+                    "name": str(a.get("name") or a.get("filename") or ""),
+                    "size": int(a.get("size") or 0),
+                }
+                for a in (detail.get("attachments") or [])
+                if isinstance(a, dict)
+            ]
+            return {
+                "ok": True,
+                "category": "notices",
+                "post": {
+                    "id": detail.get("id"),
+                    "title": str(detail.get("title") or "").strip(),
+                    "category_name": ((detail.get("category") or {}).get("name") if isinstance(detail.get("category"), dict) else ""),
+                    "author": str(detail.get("user_name") or "eTL"),
+                    "created_at": format_kst(detail.get("created_at")),
+                    "updated_at": format_kst(detail.get("post_updated_at") or detail.get("updated_at")),
+                    "view_count": int(detail.get("view_count") or 0),
+                    "content_text": strip_html(detail.get("content"), max_chars=8000),
+                    "attachments": atts,
+                    "url": f"{ETL_PORTAL_HOST}/catalogs/{cid}/boards_v2/{SYSTEM_NOTICE_BOARD_ID}/posts/{detail.get('id')}",
+                },
+            }
+
+        fetch_size = 30 if kw else clamped_limit
+        req = urllib.request.Request(f"{base_board}?page=1&page_size={fetch_size}", headers=hdrs)
+        with opener.open(req, timeout=12) as resp:
+            payload = json.loads(resp.read(2_000_000).decode("utf-8", "replace"))
+        raw_items = payload.get("items") if isinstance(payload, dict) else []
+        items_out: list[dict[str, Any]] = []
+        for it in raw_items or []:
+            if not isinstance(it, dict):
+                continue
+            title = str(it.get("title") or "").strip()
+            if kw and kw.lower() not in title.lower():
+                continue
+            pid_val = it.get("id")
+            items_out.append(
+                {
+                    "id": pid_val,
+                    "title": title,
+                    "category_name": ((it.get("category") or {}).get("name") if isinstance(it.get("category"), dict) else ""),
+                    "is_notice": bool(it.get("is_notice")),
+                    "created_at": format_kst(it.get("created_at"), date_only=True),
+                    "view_count": int(it.get("view_count") or 0),
+                    "attachment_count": int(it.get("attachment_count") or 0),
+                    "url": f"{ETL_PORTAL_HOST}/catalogs/{cid}/boards_v2/{SYSTEM_NOTICE_BOARD_ID}/posts/{pid_val}",
+                }
+            )
+            if len(items_out) >= clamped_limit:
+                break
+        return {
+            "ok": True,
+            "category": "notices",
+            "query": kw,
+            "count": len(items_out),
+            "items": items_out,
+        }
+
+    params: dict[str, Any] = {
+        "page_index": 1,
+        "page_size": clamped_limit,
+        "published": "true",
+        "only_applicable": "true",
+    }
+    if cat in ("snuon", "eclass"):
+        params["catalog[catalog_id]"] = CATALOG_IDS[cat]
+    if kw:
+        params["search_term"] = kw
+    qs = urllib.parse.urlencode(params)
+    req = urllib.request.Request(f"{ETL_PORTAL_HOST}/api/v1/courses?{qs}", headers=hdrs)
+    with opener.open(req, timeout=15) as resp:
+        total_hdr = resp.headers.get("X-Total-Count")
+        raw_courses = json.loads(resp.read(3_000_000).decode("utf-8", "replace"))
+
+    courses_out: list[dict[str, Any]] = []
+    for c in (raw_courses if isinstance(raw_courses, list) else []):
+        if not isinstance(c, dict):
+            continue
+        cid_str = str(c.get("course_id") or "")
+        cat_obj = c.get("catalog") if isinstance(c.get("catalog"), dict) else {}
+        courses_out.append(
+            {
+                "course_id": cid_str,
+                "canvas_course_id": c.get("canvas_course_id"),
+                "title": str(c.get("title") or "").strip(),
+                "professors": str(c.get("professors_summary") or "").strip(),
+                "catalog": str(cat_obj.get("title") or ""),
+                "haksu_code": str(c.get("haksu_code") or c.get("code") or "").strip(),
+                "credits": c.get("credits"),
+                "status": str(c.get("status") or ""),
+                "start_at": format_kst(c.get("start_at"), date_only=True),
+                "end_at": format_kst(c.get("end_at"), date_only=True),
+                "summary": strip_html(c.get("description"), max_chars=300),
+                "url": f"{ETL_PORTAL_HOST}/courses/{cid_str}" if cid_str else ETL_PORTAL_HOST,
+            }
+        )
+
+    total_count = int(total_hdr) if (total_hdr and str(total_hdr).isdigit()) else len(courses_out)
+    return {
+        "ok": True,
+        "category": cat,
+        "query": kw,
+        "total": total_count,
+        "count": len(courses_out),
+        "items": courses_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Authenticated `myetl.snu.ac.kr` Canvas LMS + LearningX Transport
+# ---------------------------------------------------------------------------
+def _assert_myetl_https_url(url: str) -> str:
+    clean = security.validate_external_url(url)
+    parsed = urllib.parse.urlparse(clean)
+    if (
+        parsed.scheme.lower() != "https"
+        or (parsed.hostname or "").lower() != "myetl.snu.ac.kr"
+        or parsed.port not in (None, 443)
+    ):
+        raise security.SecurityPolicyError("eTL 인증 요청은 공식 https://myetl.snu.ac.kr 주소로만 전송할 수 있어.")
+    return clean
+
+
+def _parse_next_link_header(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        if 'rel="next"' in part or "rel=next" in part:
+            m = re.search(r"<([^>]+)>", part)
+            if m:
+                cand = m.group(1).strip()
+                _assert_myetl_https_url(cand)
+                return cand
+    return None
+
+
+def _is_canvas_token_auth_failure(code: int, body_text: str) -> bool:
+    if code == 401:
+        return True
+    low = (body_text or "").lower()
+    return any(
+        phrase in low
+        for phrase in ("invalid access token", "unauthenticated", "access token is expired", "revoked")
+    )
+
+
+def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple[Any, str | None]:
+    full_url = (
+        url_or_path
+        if url_or_path.startswith("https://")
+        else f"{MYETL_HOST}/{url_or_path.lstrip('/')}"
+    )
+    _assert_myetl_https_url(full_url)
+
+    tok, tok_src = auth.get_configured_etl_token()
+    base_headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
+        "Accept": "application/json",
+    }
+
+    if tok:
+        req = urllib.request.Request(
+            full_url,
+            headers={**base_headers, "Authorization": f"Bearer {tok}"},
+        )
+        try:
+            with _SAFE_OPENER.open(req, timeout=18) as resp:
+                _assert_myetl_https_url(resp.geturl())
+                raw_txt = resp.read(5_000_000).decode("utf-8", "replace")
+                next_u = _parse_next_link_header(resp.headers.get("Link"))
+                return auth.parse_canvas_json(raw_txt), next_u
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read(65536).decode("utf-8", "replace")
+            except Exception:
+                pass
+            if _is_canvas_token_auth_failure(e.code, err_body):
+                hint = "`SNU_ETL_TOKEN` 환경변수를" if tok_src == "env" else "`snu auth etl-token`으로 저장된 토큰을"
+                raise auth.AuthRequiredError(
+                    f"eTL(Canvas) 액세스 토큰 인증에 실패했어. {hint} 다시 발급해 갱신해 줘."
+                ) from e
+            if e.code == 403:
+                raise _CanvasForbiddenError("해당 과목 메뉴 또는 자료에 대한 접근 권한이 제한되어 있어.") from e
+            raise
+
+    # Cookie-based SNU SSO session mode
+    for attempt in range(2):
+        opener = auth.build_cookie_opener_from_state()
+        req = urllib.request.Request(
+            full_url,
+            headers={**base_headers, "X-Requested-With": "XMLHttpRequest"},
+        )
+        need_refresh = False
+        try:
+            with opener.open(req, timeout=18) as resp:
+                final_parsed = urllib.parse.urlparse(resp.geturl())
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if (
+                    final_parsed.scheme.lower() != "https"
+                    or (final_parsed.hostname or "").lower() != "myetl.snu.ac.kr"
+                    or (final_parsed.path or "").startswith("/login")
+                    or "html" in ctype
+                ):
+                    need_refresh = True
+                else:
+                    raw_txt = resp.read(5_000_000).decode("utf-8", "replace")
+                    next_u = _parse_next_link_header(resp.headers.get("Link"))
+                    return auth.parse_canvas_json(raw_txt), next_u
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read(65536).decode("utf-8", "replace")
+            except Exception:
+                pass
+            if e.code == 401 or "unauthenticated" in err_body.lower():
+                need_refresh = True
+            elif e.code == 403:
+                if auth.verify_etl_cookie_opener(opener) is not None:
+                    raise _CanvasForbiddenError("해당 과목 메뉴 또는 자료에 대한 접근 권한이 제한되어 있어.") from e
+                need_refresh = True
+            else:
+                raise
+
+        if need_refresh:
+            if attempt == 0 and allow_refresh:
+                auth.refresh_etl_session()
+                continue
+            raise auth.AuthRequiredError(
+                "서울대 eTL 로그인이 필요해. "
+                "`snu auth login --url https://myetl.snu.ac.kr` 명령으로 로그인하거나 "
+                "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
+            )
+
+    raise auth.AuthRequiredError("서울대 eTL 인증 세션을 확인하지 못했어.")
+
+
+def _myetl_get_json(path_and_query: str) -> Any:
+    data, _ = _myetl_request_raw(path_and_query)
+    return data
+
+
+def _myetl_paginated_list(path_and_query: str, *, max_items: int = 100) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    next_target: str | None = path_and_query
+    pages = 0
+    while next_target and pages < MAX_PAGINATED_PAGES and len(items) < max_items:
+        pages += 1
+        batch, next_target = _myetl_request_raw(next_target)
+        if not isinstance(batch, list):
+            break
+        for entry in batch:
+            if isinstance(entry, dict):
+                items.append(entry)
+                if len(items) >= max_items:
+                    break
+    return items
+
+
+# ---------------------------------------------------------------------------
+# 3. Enrolled Courses & Course Resolver (`etl_courses`)
+# ---------------------------------------------------------------------------
+def _normalize_course(c: dict[str, Any]) -> dict[str, Any]:
+    cid = c.get("id")
+    term_obj = c.get("term") if isinstance(c.get("term"), dict) else {}
+    teachers_raw = c.get("teachers") if isinstance(c.get("teachers"), list) else []
+    teachers = [
+        str(t.get("display_name") or t.get("name") or "").strip()
+        for t in teachers_raw
+        if isinstance(t, dict) and (t.get("display_name") or t.get("name"))
+    ]
+    restricted = bool(c.get("access_restricted_by_date"))
+    name = str(c.get("name") or c.get("original_name") or (f"과목 #{cid}" if cid else "미공개 과목")).strip()
+    return {
+        "course_id": int(cid) if isinstance(cid, int) or str(cid or "").isdigit() else cid,
+        "name": name,
+        "course_code": str(c.get("course_code") or "").strip(),
+        "term": str(term_obj.get("name") or "").strip(),
+        "teachers": teachers,
+        "is_favorite": bool(c.get("is_favorite")),
+        "workflow_state": str(c.get("workflow_state") or ("restricted" if restricted else "")),
+        "access_restricted": restricted,
+        "start_at": format_kst(c.get("start_at"), date_only=True),
+        "end_at": format_kst(c.get("end_at"), date_only=True),
+        "url": f"{MYETL_HOST}/courses/{cid}" if cid else MYETL_HOST,
+    }
+
+
+def _fetch_enrolled_courses(*, state: str = "active") -> list[dict[str, Any]]:
+    st = (state or "active").strip().lower()
+    qs = "include[]=term&include[]=teachers&include[]=favorites&per_page=50"
+    if st == "active":
+        qs += "&enrollment_state=active"
+    elif st == "completed":
+        qs += "&enrollment_state=completed"
+    raw = _myetl_paginated_list(f"api/v1/courses?{qs}", max_items=120)
+    out = [_normalize_course(c) for c in raw if isinstance(c, dict) and c.get("id")]
+    out.sort(
+        key=lambda x: (
+            0 if not x["access_restricted"] else 1,
+            0 if x["is_favorite"] else 1,
+            -int(x["course_id"]) if isinstance(x["course_id"], int) else 0,
+        )
+    )
+    return out
+
+
+def _resolve_course_target(course: str) -> dict[str, Any]:
+    raw = (course or "").strip()
+    if not raw:
+        raise security.InputValidationError("과목명 또는 과목 ID(course)를 지정해 줘.")
+    if _ASCII_ID_RE.fullmatch(raw):
+        cid = int(raw)
+        try:
+            c_obj = _myetl_get_json(f"api/v1/courses/{cid}?include[]=term&include[]=teachers")
+            if isinstance(c_obj, dict) and c_obj.get("id"):
+                return _normalize_course(c_obj)
+        except Exception:
+            pass
+        return {
+            "course_id": cid,
+            "name": f"과목 #{cid}",
+            "course_code": "",
+            "term": "",
+            "teachers": [],
+            "url": f"{MYETL_HOST}/courses/{cid}",
+        }
+
+    kw = raw.lower()
+    active_courses = _fetch_enrolled_courses(state="active")
+    pool = active_courses or _fetch_enrolled_courses(state="all")
+
+    exact = [
+        c
+        for c in pool
+        if c["name"].lower() == kw or c["course_code"].lower() == kw
+    ]
+    if len(exact) == 1:
+        return exact[0]
+
+    matches = [
+        c
+        for c in pool
+        if kw in c["name"].lower() or kw in c["course_code"].lower()
+    ]
+    if not matches and pool is active_courses:
+        all_courses = _fetch_enrolled_courses(state="all")
+        matches = [
+            c
+            for c in all_courses
+            if kw in c["name"].lower() or kw in c["course_code"].lower()
+        ]
+
+    if not matches:
+        raise security.InputValidationError(
+            f"수강 과목 목록에서 '{raw}'에 해당하는 과목을 찾지 못했어. `snu etl courses`로 과목 ID를 확인해 줘."
+        )
+    if len(matches) > 1:
+        choices = ", ".join(f"{m['name']} (ID: {m['course_id']})" for m in matches[:6])
+        raise security.InputValidationError(
+            f"'{raw}'에 일치하는 과목이 여러 개야. 정확한 과목 ID를 지정해 줘: {choices}"
+        )
+    return matches[0]
+
+
+def etl_courses(*, state: str = "active", query: str = "", limit: int = 30) -> dict[str, Any]:
+    """List enrolled SNU eTL courses (`active`, `completed`, or `all`)."""
+    st = (state or "active").strip().lower()
+    if st not in ("active", "completed", "all"):
+        raise security.InputValidationError("state는 'active', 'completed', 'all' 중 하나여야 해.")
+    clamped = max(1, min(int(limit), 100))
+    courses = _fetch_enrolled_courses(state=st)
+    kw = (query or "").strip().lower()
+    if kw:
+        courses = [
+            c
+            for c in courses
+            if kw in c["name"].lower()
+            or kw in c["course_code"].lower()
+            or kw in c["term"].lower()
+            or any(kw in t.lower() for t in c["teachers"])
+        ]
+    sliced = courses[:clamped]
+    return {
+        "ok": True,
+        "state": st,
+        "query": query.strip(),
+        "count": len(sliced),
+        "courses": sliced,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Assignments, Quizzes & Upcoming Deadlines (`etl_assignments`, `etl_upcoming`)
+# ---------------------------------------------------------------------------
+def _parse_assignment_entry(
+    a: dict[str, Any],
+    *,
+    course_id: int | Any,
+    course_name: str,
+    now_kst: dt.datetime,
+    include_description: bool = True,
+) -> dict[str, Any]:
+    aid = a.get("id")
+    sub = a.get("submission") if isinstance(a.get("submission"), dict) else {}
+    wf = str(sub.get("workflow_state") or "unsubmitted").lower()
+    submitted_at = sub.get("submitted_at")
+    is_submitted = bool(
+        submitted_at
+        or wf in ("submitted", "graded", "pending_review", "complete")
+        or sub.get("excused") is True
+    )
+    sub_types = [str(x) for x in (a.get("submission_types") or []) if x]
+    no_submission_needed = sub_types in (["none"], ["not_graded"]) or "on_paper" in sub_types
+
+    due_dt = parse_iso_datetime(a.get("due_at"))
+    hours_left: float | None = None
+    days_left: int | None = None
+    is_overdue = False
+    if due_dt is not None:
+        delta_sec = (due_dt - now_kst).total_seconds()
+        hours_left = round(delta_sec / 3600.0, 1)
+        days_left = (due_dt.date() - now_kst.date()).days
+        is_overdue = (delta_sec < 0) and (not is_submitted) and (not no_submission_needed)
+
+    desc_html = a.get("description") or ""
+    entry: dict[str, Any] = {
+        "assignment_id": aid,
+        "course_id": course_id,
+        "course_name": course_name,
+        "title": str(a.get("name") or "").strip(),
+        "is_quiz": bool(a.get("quiz_id") or "online_quiz" in sub_types),
+        "due_at": format_kst(a.get("due_at")),
+        "lock_at": format_kst(a.get("lock_at")),
+        "hours_left": hours_left,
+        "days_left": days_left,
+        "points_possible": a.get("points_possible"),
+        "submission_types": sub_types,
+        "submitted": is_submitted,
+        "submission_state": "submitted" if is_submitted else wf,
+        "submitted_at": format_kst(submitted_at),
+        "missing": bool(sub.get("missing")) or is_overdue,
+        "late": bool(sub.get("late")),
+        "score": sub.get("score"),
+        "grade": sub.get("grade"),
+        "attachments": _extract_embedded_canvas_files(desc_html),
+        "url": f"{MYETL_HOST}/courses/{course_id}/assignments/{aid}" if (course_id and aid) else MYETL_HOST,
+    }
+    if include_description:
+        entry["description_text"] = strip_html(desc_html, max_chars=2500)
+    return entry
+
+
+def etl_assignments(
+    course: str,
+    *,
+    bucket: str = "all",
+    limit: int = 30,
+) -> dict[str, Any]:
+    """List assignments & quizzes for a course with submission status, deadlines, and instructions."""
+    b = (bucket or "all").strip().lower()
+    allowed_buckets = ("all", "upcoming", "undated", "past", "unsubmitted", "overdue")
+    if b not in allowed_buckets:
+        raise security.InputValidationError(f"bucket은 {allowed_buckets} 중 하나여야 해.")
+    clamped = max(1, min(int(limit), 100))
+    c_info = _resolve_course_target(course)
+    cid = c_info["course_id"]
+
+    qs = "include[]=submission&order_by=due_at&per_page=50"
+    if b in ("upcoming", "undated", "past", "unsubmitted", "overdue"):
+        qs += f"&bucket={b}"
+    raw_list = _myetl_paginated_list(f"api/v1/courses/{cid}/assignments?{qs}", max_items=clamped)
+    now_kst = dt.datetime.now(KST)
+    parsed = [
+        _parse_assignment_entry(
+            a,
+            course_id=cid,
+            course_name=c_info["name"],
+            now_kst=now_kst,
+            include_description=True,
+        )
+        for a in raw_list
+    ]
+    return {
+        "ok": True,
+        "course": c_info,
+        "bucket": b,
+        "count": len(parsed),
+        "assignments": parsed,
+    }
+
+
+def etl_upcoming(
+    *,
+    days: int = 14,
+    include_submitted: bool = False,
+    course: str = "",
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Unified upcoming assignment/quiz deadline dashboard across active SNU eTL courses."""
+    window_days = max(1, min(int(days), 90))
+    clamped_limit = max(1, min(int(limit), 100))
+    now_kst = dt.datetime.now(KST)
+    recent_overdue_floor = now_kst - dt.timedelta(days=3)
+    horizon = now_kst + dt.timedelta(days=window_days)
+
+    if course.strip():
+        target_courses = [_resolve_course_target(course)]
+    else:
+        target_courses = [
+            c for c in _fetch_enrolled_courses(state="active") if not c.get("access_restricted")
+        ][:12]
+
+    upcoming_items: list[tuple[dt.datetime, dict[str, Any]]] = []
+    skipped_courses: list[dict[str, Any]] = []
+
+    for c_info in target_courses:
+        cid = c_info["course_id"]
+        try:
+            raw_asns = _myetl_paginated_list(
+                f"api/v1/courses/{cid}/assignments?include[]=submission&order_by=due_at&per_page=50",
+                max_items=80,
+            )
+        except _CanvasForbiddenError:
+            skipped_courses.append({"course_id": cid, "name": c_info["name"], "reason": "restricted"})
+            continue
+
+        for a in raw_asns:
+            due_dt = parse_iso_datetime(a.get("due_at"))
+            if due_dt is None:
+                continue
+            item = _parse_assignment_entry(
+                a,
+                course_id=cid,
+                course_name=c_info["name"],
+                now_kst=now_kst,
+                include_description=False,
+            )
+            if item["submitted"] and not include_submitted:
+                continue
+            if due_dt > horizon:
+                continue
+            if due_dt < now_kst and (item["submitted"] or due_dt < recent_overdue_floor):
+                continue
+            upcoming_items.append((due_dt, item))
+
+    upcoming_items.sort(key=lambda pair: pair[0])
+    results = [it for _, it in upcoming_items[:clamped_limit]]
+    return {
+        "ok": True,
+        "checked_at_kst": now_kst.strftime("%Y-%m-%d %H:%M"),
+        "window_days": window_days,
+        "include_submitted": bool(include_submitted),
+        "checked_courses_count": len(target_courses),
+        "skipped_courses": skipped_courses,
+        "count": len(results),
+        "items": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Course Announcements (`etl_notices`)
+# ---------------------------------------------------------------------------
+def etl_notices(*, course: str = "", limit: int = 15) -> dict[str, Any]:
+    """Fetch course announcements across all active courses or a specific course."""
+    clamped = max(1, min(int(limit), 50))
+    if course.strip():
+        target_courses = [_resolve_course_target(course)]
+    else:
+        target_courses = [
+            c for c in _fetch_enrolled_courses(state="active") if not c.get("access_restricted")
+        ][:15]
+
+    if not target_courses:
+        return {"ok": True, "count": 0, "notices": []}
+
+    course_name_map = {str(c["course_id"]): c["name"] for c in target_courses}
+    ctx_params = "&".join(
+        f"context_codes[]={urllib.parse.quote('course_' + str(c['course_id']))}"
+        for c in target_courses
+    )
+    raw_ann = _myetl_paginated_list(
+        f"api/v1/announcements?{ctx_params}&per_page={clamped}",
+        max_items=clamped,
+    )
+
+    notices_out: list[dict[str, Any]] = []
+    for n in raw_ann:
+        ctx_code = str(n.get("context_code") or "")
+        cid_str = ctx_code.removeprefix("course_") if ctx_code.startswith("course_") else ""
+        cid_val: int | str = int(cid_str) if cid_str.isdigit() else cid_str
+        nid = n.get("id")
+        msg_html = n.get("message") or ""
+
+        atts: list[dict[str, Any]] = []
+        seen_fids: set[int] = set()
+        for att in n.get("attachments") or []:
+            if isinstance(att, dict) and att.get("id"):
+                fid = int(att["id"])
+                seen_fids.add(fid)
+                atts.append(
+                    {
+                        "file_id": fid,
+                        "filename": str(att.get("display_name") or att.get("filename") or f"file_{fid}"),
+                        "size": int(att.get("size") or 0),
+                    }
+                )
+        for emb in _extract_embedded_canvas_files(msg_html):
+            if emb["file_id"] not in seen_fids:
+                atts.append(emb)
+
+        author_obj = n.get("author") if isinstance(n.get("author"), dict) else {}
+        notices_out.append(
+            {
+                "id": nid,
+                "course_id": cid_val,
+                "course_name": course_name_map.get(cid_str, f"과목 #{cid_str}" if cid_str else ""),
+                "title": str(n.get("title") or "").strip(),
+                "author": str(author_obj.get("display_name") or n.get("user_name") or "").strip(),
+                "posted_at": format_kst(n.get("posted_at") or n.get("created_at")),
+                "message_text": strip_html(msg_html, max_chars=3000),
+                "attachments": atts,
+                "url": (
+                    f"{MYETL_HOST}/courses/{cid_str}/discussion_topics/{nid}"
+                    if (cid_str and nid)
+                    else MYETL_HOST
+                ),
+            }
+        )
+
+    return {
+        "ok": True,
+        "course": target_courses[0] if course.strip() else None,
+        "count": len(notices_out),
+        "notices": notices_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Weekly Modules & Course Lecture Materials (`etl_materials`)
+# ---------------------------------------------------------------------------
+def etl_materials(
+    course: str,
+    *,
+    query: str = "",
+    include_files: bool = True,
+    limit: int = 60,
+) -> dict[str, Any]:
+    """List weekly modules, lecture items, and downloadable course files for a course."""
+    clamped = max(1, min(int(limit), 150))
+    kw = (query or "").strip().lower()
+    c_info = _resolve_course_target(course)
+    cid = c_info["course_id"]
+
+    modules_out: list[dict[str, Any]] = []
+    downloadable_files: list[dict[str, Any]] = []
+    seen_file_ids: set[int] = set()
+    modules_restricted = False
+
+    try:
+        raw_mods = _myetl_paginated_list(
+            f"api/v1/courses/{cid}/modules?include[]=items&include[]=content_details&per_page=50",
+            max_items=60,
+        )
+    except _CanvasForbiddenError:
+        raw_mods = []
+        modules_restricted = True
+
+    for mod in raw_mods:
+        m_name = str(mod.get("name") or "").strip()
+        raw_items = mod.get("items")
+        if not isinstance(raw_items, list) and mod.get("id"):
+            try:
+                raw_items = _myetl_paginated_list(
+                    f"api/v1/courses/{cid}/modules/{mod['id']}/items?include[]=content_details&per_page=50",
+                    max_items=80,
+                )
+            except Exception:
+                raw_items = []
+
+        parsed_items: list[dict[str, Any]] = []
+        for it in raw_items or []:
+            if not isinstance(it, dict):
+                continue
+            title = str(it.get("title") or "").strip()
+            itype = str(it.get("type") or "").strip()
+            if kw and (kw not in title.lower() and kw not in m_name.lower()):
+                continue
+            details = it.get("content_details") if isinstance(it.get("content_details"), dict) else {}
+            content_id = it.get("content_id")
+            file_id: int | None = None
+            if itype == "File" and (isinstance(content_id, int) or str(content_id or "").isdigit()):
+                file_id = int(content_id)
+            elif isinstance(it.get("url"), str):
+                m_fid = re.search(r"/files/(\d+)", it["url"])
+                if m_fid:
+                    file_id = int(m_fid.group(1))
+
+            entry = {
+                "item_id": it.get("id"),
+                "title": title,
+                "type": itype,
+                "file_id": file_id,
+                "size": details.get("size"),
+                "due_at": format_kst(details.get("due_at")),
+                "url": f"{MYETL_HOST}/courses/{cid}/modules/items/{it.get('id')}" if it.get("id") else MYETL_HOST,
+            }
+            parsed_items.append(entry)
+            if file_id is not None and file_id not in seen_file_ids:
+                seen_file_ids.add(file_id)
+                downloadable_files.append(
+                    {
+                        "file_id": file_id,
+                        "filename": title,
+                        "module": m_name,
+                        "size": details.get("size"),
+                        "updated_at": format_kst(details.get("updated_at"), date_only=True),
+                    }
+                )
+        if parsed_items or not kw:
+            modules_out.append(
+                {
+                    "module_id": mod.get("id"),
+                    "name": m_name,
+                    "state": str(mod.get("state") or ""),
+                    "unlock_at": format_kst(mod.get("unlock_at")),
+                    "items_count": len(parsed_items),
+                    "items": parsed_items,
+                }
+            )
+
+    files_tab_restricted = False
+    if include_files:
+        try:
+            raw_files = _myetl_paginated_list(
+                f"api/v1/courses/{cid}/files?sort=updated_at&order=desc&per_page=50",
+                max_items=clamped,
+            )
+            for fobj in raw_files:
+                fid_raw = fobj.get("id")
+                if not (isinstance(fid_raw, int) or str(fid_raw or "").isdigit()):
+                    continue
+                fid = int(fid_raw)
+                fname = str(fobj.get("display_name") or fobj.get("filename") or f"file_{fid}").strip()
+                if kw and kw not in fname.lower():
+                    continue
+                if fid in seen_file_ids:
+                    continue
+                seen_file_ids.add(fid)
+                downloadable_files.append(
+                    {
+                        "file_id": fid,
+                        "filename": fname,
+                        "module": "",
+                        "size": fobj.get("size"),
+                        "content_type": str(fobj.get("content-type") or fobj.get("mime_class") or ""),
+                        "updated_at": format_kst(fobj.get("updated_at"), date_only=True),
+                    }
+                )
+        except _CanvasForbiddenError:
+            files_tab_restricted = True
+
+    return {
+        "ok": True,
+        "course": c_info,
+        "query": query.strip(),
+        "modules_restricted": modules_restricted,
+        "files_tab_restricted": files_tab_restricted,
+        "modules_count": len(modules_out),
+        "modules": modules_out,
+        "files_count": len(downloadable_files[:clamped]),
+        "files": downloadable_files[:clamped],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Secure Lecture Material Download (`etl_download`)
+# ---------------------------------------------------------------------------
+def _resolve_etl_file_id(target: str, *, course: str = "") -> tuple[int, int | None]:
+    """Resolve `target` (`12345`, `etl:12345`, `https://myetl.snu.ac.kr/.../files/12345`, or query) to `(file_id, course_id)`."""
+    t = (target or "").strip()
+    if not t:
+        raise security.InputValidationError("내려받을 강의자료 file_id, myetl URL, 또는 파일 검색어를 입력해 줘.")
+
+    if t.lower().startswith("etl:"):
+        rest = t[4:].strip()
+        if not _ASCII_ID_RE.fullmatch(rest):
+            raise security.InputValidationError("유효하지 않은 `etl:<file_id>` 형식이야.")
+        cid = int(_resolve_course_target(course)["course_id"]) if course.strip() else None
+        return int(rest), cid
+
+    if _ASCII_ID_RE.fullmatch(t):
+        fid = int(t)
+        cid = int(_resolve_course_target(course)["course_id"]) if course.strip() else None
+        return fid, cid
+
+    if t.startswith(("http://", "https://")):
+        _assert_myetl_https_url(t)
+        m_url = re.search(r"(?:/courses/(\d+))?/files/(\d+)", urllib.parse.urlparse(t).path)
+        if not m_url:
+            raise security.InputValidationError(
+                "myetl.snu.ac.kr URL에서 파일 번호(`/files/<id>`)를 찾지 못했어."
+            )
+        url_cid = int(m_url.group(1)) if m_url.group(1) else None
+        return int(m_url.group(2)), url_cid
+
+    # Reject local filesystem / Windows UNC / device path probes before searching course files
+    if (
+        ".." in t
+        or "\\" in t
+        or "/" in t
+        or ":" in t
+        or security._has_windows_reserved_segment(t)
+    ):
+        raise security.SecurityPolicyError(
+            "강의자료 다운로드 대상에는 로컬 파일 경로나 특수 경로 문자를 사용할 수 없어."
+        )
+
+    if not course.strip():
+        raise security.InputValidationError(
+            "파일 이름으로 검색해 내려받으려면 `course`(과목명 또는 과목 ID)를 함께 지정해 줘."
+        )
+
+    mats = etl_materials(course, query=t, include_files=True)
+    cid_resolved = int(mats["course"]["course_id"])
+    candidates = mats.get("files") or []
+    if not candidates:
+        raise RuntimeError(f"'{mats['course']['name']}' 과목에서 '{t}'에 해당하는 강의자료 파일을 찾지 못했어.")
+    exact = [f for f in candidates if f["filename"].lower() == t.lower()]
+    if len(exact) == 1:
+        return int(exact[0]["file_id"]), cid_resolved
+    if len(candidates) > 1:
+        listing = ", ".join(f"{c['filename']} (file_id: {c['file_id']})" for c in candidates[:6])
+        raise security.InputValidationError(
+            f"'{t}' 검색어에 일치하는 파일이 여러 개야. 정확한 `file_id`를 지정해 줘: {listing}"
+        )
+    return int(candidates[0]["file_id"]), cid_resolved
+
+
+def _determine_safe_extension(display_name: str, content_type: str) -> str:
+    raw_ext = Path(display_name).suffix.lower().strip()
+    if raw_ext in _FORBIDDEN_DOWNLOAD_EXTS:
+        raise security.SecurityPolicyError(
+            f"보안을 위해 실행 파일이나 활성 웹 문서('{raw_ext}')는 내려받을 수 없어."
+        )
+    if raw_ext in paths.SAFE_SERVABLE_DOWNLOAD_EXTS:
+        return raw_ext
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    mapped = _MIME_TO_SAFE_EXT.get(mime)
+    if mapped:
+        return mapped
+    raise security.SecurityPolicyError(
+        f"지원하지 않는 강의자료 파일 형식('{raw_ext or mime or 'unknown'}')이야."
+    )
+
+
+def _write_etl_bytes_atomic(dest: Path, chunks_iter) -> int:
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".part")
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+        with os.fdopen(fd, "wb") as f:
+            for chunk in chunks_iter:
+                total += len(chunk)
+                if total > MAX_ETL_DOWNLOAD_BYTES:
+                    raise ValueError("강의자료 파일 크기가 허용 상한(80 MB)을 초과했어.")
+                f.write(chunk)
+        os.replace(tmp_path, dest)
+        return total
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def etl_download(
+    target: str,
+    *,
+    course: str = "",
+    out_path: str = "",
+    discord_channel: str = "",
+    message: str = "",
+    allow_auto_webhook: bool = False,
+) -> dict[str, Any]:
+    """Download an authenticated SNU eTL lecture material / attachment into `downloads_dir()` (`0600`)."""
+    file_id, course_id = _resolve_etl_file_id(target, course=course)
+
+    meta: dict[str, Any] | None = None
+    for api_path in (
+        ([f"api/v1/courses/{course_id}/files/{file_id}", f"api/v1/files/{file_id}"])
+        if course_id
+        else [f"api/v1/files/{file_id}"]
+    ):
+        try:
+            res = _myetl_get_json(api_path)
+            if isinstance(res, dict) and res.get("id"):
+                meta = res
+                break
+        except _CanvasForbiddenError:
+            continue
+    if meta is None:
+        raise RuntimeError(f"eTL 파일(file_id: {file_id}) 정보를 조회할 수 없거나 접근 권한이 없어.")
+
+    display_name = str(meta.get("display_name") or meta.get("filename") or f"etl_{file_id}.pdf").strip()
+    display_name = urllib.parse.unquote(display_name)
+    content_type = str(meta.get("content-type") or "")
+    ext = _determine_safe_extension(display_name, content_type)
+
+    raw_stem = display_name[: -len(Path(display_name).suffix)] if Path(display_name).suffix else display_name
+    safe_stem = library.sanitize_filename(raw_stem, fallback=f"etl_{file_id}")
+
+    if out_path:
+        dest = security.validate_cli_attachment_output_path(
+            out_path, allowed_exts=paths.SAFE_SERVABLE_DOWNLOAD_EXTS
+        )
+        if dest.suffix.lower() != ext:
+            raise security.InputValidationError(
+                f"원본 강의자료 확장자('{ext}')와 저장 경로 확장자('{dest.suffix.lower()}')가 일치해야 해."
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        dest = paths.downloads_dir() / f"{safe_stem}_etl{file_id}{ext}"
+
+    raw_dl_url = str(meta.get("url") or f"{MYETL_HOST}/files/{file_id}/download?download_frd=1").strip()
+    _assert_myetl_https_url(raw_dl_url)
+
+    tok, _ = auth.get_configured_etl_token()
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
+        "Accept": "*/*",
+    }
+    if tok:
+        opener = _SAFE_OPENER
+        hdrs["Authorization"] = f"Bearer {tok}"
+    else:
+        opener = auth.build_cookie_opener_from_state()
+
+    req = urllib.request.Request(raw_dl_url, headers=hdrs)
+    with opener.open(req, timeout=30) as resp:
+        cl_hdr = resp.headers.get("Content-Length")
+        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > MAX_ETL_DOWNLOAD_BYTES:
+            raise ValueError("원격 강의자료 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
+        resp_ctype = (resp.headers.get("Content-Type") or "").lower()
+        first_chunk = resp.read(8192)
+        head_lower = first_chunk[:512].lstrip().lower()
+        if "text/html" in resp_ctype or head_lower.startswith((b"<!doctype html", b"<html")):
+            raise auth.AuthRequiredError(
+                "강의자료 파일 대신 로그인/웹 안내 페이지가 반환됐어. eTL 로그인 상태를 다시 확인해 줘."
+            )
+        if ext == ".pdf":
+            pdf_pos = first_chunk.find(b"%PDF-")
+            if pdf_pos == -1:
+                raise RuntimeError("내려받은 파일이 유효한 PDF 문서 형식(`%PDF-`)이 아니야.")
+            first_slice = first_chunk[pdf_pos:]
+        else:
+            first_slice = first_chunk
+
+        def _chunks():
+            yield first_slice
+            while True:
+                buf = resp.read(65536)
+                if not buf:
+                    break
+                yield buf
+
+        written_bytes = _write_etl_bytes_atomic(dest, _chunks())
+
+    size_mb = round(written_bytes / (1024 * 1024), 3)
+    out: dict[str, Any] = {
+        "ok": True,
+        "file_id": file_id,
+        "course_id": course_id,
+        "title": display_name,
+        "extension": ext,
+        "is_pdf": ext == ".pdf",
+        "filename": dest.name,
+        "file_path": str(dest),
+        "size_bytes": written_bytes,
+        "size_mb": size_mb,
+        "source_url": f"{MYETL_HOST}/files/{file_id}",
+    }
+    if ext == ".pdf":
+        pdf_meta = pdf.get_pdf_info(dest)
+        out["pdf_path"] = str(dest)
+        out["pdf_filename"] = dest.name
+        out["pages"] = pdf_meta.get("pages")
+
+    if library._should_deliver_discord(discord_channel, allow_auto_webhook=allow_auto_webhook):
+        pages_note = f"{out.get('pages') or '?'}쪽, " if ext == ".pdf" else ""
+        msg = message or f"📎 **{display_name}** ({pages_note}{size_mb} MB)"
+        out["discord_delivery"] = delivery.send_to_discord_if_requested(
+            channel_id=discord_channel, message=msg, files=[dest]
+        )
+
+    return out

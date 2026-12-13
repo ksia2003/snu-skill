@@ -1688,6 +1688,21 @@ def _resolve_local_or_download_pdf(
     if local_p is not None:
         meta = pdf.get_pdf_info(local_p)
         return local_p, (meta.get("title") or local_p.stem), meta
+    t_strip = (target or "").strip()
+    is_myetl_file_url = (
+        t_strip.lower().startswith("https://myetl.snu.ac.kr/") and "/files/" in t_strip.lower()
+    )
+    if t_strip.lower().startswith("etl:") or is_myetl_file_url:
+        from . import etl
+
+        dl_etl = etl.etl_download(t_strip)
+        if not dl_etl.get("is_pdf") or not dl_etl.get("pdf_path"):
+            raise security.InputValidationError(
+                f"해당 강의자료('{dl_etl.get('title')}')는 PDF 문서가 아니야({dl_etl.get('extension')}). "
+                "`etl_download`로 내려받아 확인해 줘."
+            )
+        p_etl = Path(dl_etl["pdf_path"])
+        return p_etl, str(dl_etl["title"]), pdf.get_pdf_info(p_etl)
     dl = library_download(target)
     p = Path(dl["pdf_path"])
     return p, dl["title"], pdf.get_pdf_info(p)

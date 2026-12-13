@@ -185,6 +185,19 @@ def sanitize_remote_result(
         if base_url:
             out.pop("pdf_path", None)
 
+    if isinstance(out.get("file_path"), str):
+        u_f, file_fp = _make_url(out["file_path"])
+        if u_f and file_fp is not None:
+            out["file_download_url"] = u_f
+            out["url_expires_at"] = exp_ts
+            try:
+                if file_fp.stat().st_size <= OPENAI_ACTION_MAX_FILE_BYTES and u_f not in openai_files:
+                    openai_files.append(u_f)
+            except OSError:
+                pass
+        if base_url:
+            out.pop("file_path", None)
+
     if isinstance(out.get("images"), list):
         img_urls = []
         for p in out["images"]:
@@ -542,6 +555,7 @@ def build_openapi_spec(
             "auth_required": {"type": "boolean"},
             "error": {"type": "string"},
             "pdf_download_url": {"type": "string"},
+            "file_download_url": {"type": "string"},
             "image_urls": {"type": "array", "items": {"type": "string"}},
             "openaiFileResponse": {"type": "array", "items": {"type": "string"}},
         },
@@ -589,13 +603,36 @@ def _sanitize_log_path(raw_path: str) -> str:
     return re.sub(r"/files/\d+/[0-9a-fA-F]+/", "/files/<redacted>/", no_query)
 
 
-def _content_disposition_header(filename: str) -> str:
+_SAFE_ATTACHMENT_MIMES = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".zip": "application/zip",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
+}
+
+
+def _content_disposition_header(filename: str, *, disposition: str = "inline") -> str:
+    disp = "inline" if disposition == "inline" else "attachment"
     ascii_fallback = re.sub(r"[^A-Za-z0-9._\-]+", "_", filename).strip("_")
     if not ascii_fallback or ascii_fallback.startswith("."):
         ext = Path(filename).suffix or ".bin"
         ascii_fallback = f"document{ext}"
     utf8_enc = urllib.parse.quote(filename, safe="")
-    return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_enc}"
+    return f"{disp}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_enc}"
+
+
+def _safe_media_headers_for_file(filename: str) -> tuple[str, str]:
+    ext = Path(filename).suffix.lower()
+    ctype = _SAFE_ATTACHMENT_MIMES.get(ext, "application/octet-stream")
+    disp_mode = "inline" if ext in (".pdf", ".png") else "attachment"
+    return ctype, _content_disposition_header(filename, disposition=disp_mode)
 
 
 class _BoundedHTTPServer(ThreadingHTTPServer):
@@ -789,13 +826,14 @@ def create_http_connector_server(
                     if verified_fp is not None:
                         try:
                             file_size = verified_fp.stat().st_size
-                            ctype = mimetypes.guess_type(verified_fp.name)[0] or "application/octet-stream"
+                            ctype, cdisp = _safe_media_headers_for_file(verified_fp.name)
                             self.send_response(200)
                             self._set_cors(origin)
                             self.send_header("Content-Type", ctype)
-                            self.send_header("Content-Disposition", _content_disposition_header(verified_fp.name))
+                            self.send_header("Content-Disposition", cdisp)
                             self.send_header("Cache-Control", "private, no-store")
                             self.send_header("X-Content-Type-Options", "nosniff")
+                            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
                             self.send_header("Content-Length", str(file_size))
                             self.end_headers()
                             with open(verified_fp, "rb") as f:

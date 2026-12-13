@@ -118,6 +118,10 @@ def auth_file() -> Path:
     return get_data_dir() / "auth.json"
 
 
+def etl_auth_file() -> Path:
+    return get_data_dir() / "etl_auth.json"
+
+
 def guest_jwt_file() -> Path:
     return get_data_dir() / "guest_jwt.json"
 
@@ -245,8 +249,30 @@ def browser_operation_lock() -> Iterator[None]:
         yield
 
 
+SAFE_SERVABLE_DOWNLOAD_EXTS = (
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".pptx",
+    ".ppt",
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".xls",
+    ".csv",
+    ".txt",
+    ".md",
+    ".hwp",
+    ".hwpx",
+    ".ipynb",
+    ".py",
+    ".zip",
+)
+
+
 def is_safe_media_file(candidate: Path) -> bool:
-    """Allow public/remote serving ONLY for real non-symlink .pdf/.png inside downloads/ or views/."""
+    """Allow public/remote serving ONLY for real non-symlink safe attachments inside downloads/ or .png in views/."""
     try:
         data_root = get_data_dir()
         dl_root = downloads_dir()
@@ -265,11 +291,14 @@ def is_safe_media_file(candidate: Path) -> bool:
         return False
     if not resolved.is_file():
         return False
-    if resolved.suffix.lower() not in (".pdf", ".png"):
-        return False
     if not resolved.is_relative_to(data_root):
         return False
-    return resolved.is_relative_to(dl_root) or resolved.is_relative_to(vw_root)
+    ext = resolved.suffix.lower()
+    if resolved.is_relative_to(vw_root):
+        return ext == ".png"
+    if resolved.is_relative_to(dl_root):
+        return ext in SAFE_SERVABLE_DOWNLOAD_EXTS
+    return False
 
 
 def write_private_json(path: Path, payload: dict[str, Any]) -> None:

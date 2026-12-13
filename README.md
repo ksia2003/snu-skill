@@ -36,16 +36,18 @@ python3 scripts/snu serve --port 8765 --public-url https://내-터널-주소.exa
 - **ChatGPT Custom GPT Actions**: 스키마 URL에 `https://내-터널-주소.example.com/openapi.json`, 인증은 `API Key (Bearer)` 선택 후 토큰 입력
 - **원격 MCP 클라이언트 (`/mcp`)**: `Authorization: Bearer <토큰>` 헤더 사용 (자세한 안내: [references/connectors.md](references/connectors.md))
 
-## 2. 서울대 통합 로그인 (최초 1회)
+## 2. 서울대 통합 로그인 & eTL 토큰 설정 (최초 1회)
 
 ```bash
-python3 scripts/snu auth login    # Windows: scripts\snu.cmd auth login
+python3 scripts/snu auth login         # Windows: scripts\snu.cmd auth login
+python3 scripts/snu auth etl-token     # 선택: eTL(myetl.snu.ac.kr) 개인 액세스 토큰 등록 (2FA 만료 없이 상시 자동 조회)
 ```
 
-컴퓨터에 브라우저 로그인 창이 열리면 평소 쓰는 방법(모바일 인증, QR, 패스키, 아이디)으로 서울대 통합 로그인을 완료합니다. 도서관 서버 실시간 검증까지 통과한 뒤에만 세션이 저장됩니다.
+컴퓨터에 브라우저 로그인 창이 열리면 평소 쓰는 방법(모바일 인증, QR, 패스키, 아이디)으로 서울대 통합 로그인을 완료합니다. 도서관·eTL 서버 실시간 검증까지 통과한 뒤에만 세션이 저장됩니다.
 
-## 3. 현재 지원 기능 (`중앙도서관` 모듈)
+## 3. 현재 지원 기능 (`중앙도서관` + `강의 사이트 New eTL` 모듈)
 
+### A. 중앙도서관 (`snu library`)
 - **통합 검색**: 소장 종이책(`books`), 온라인 전자책(`ebooks`), 학술논문(`articles`), 서울대 학위논문(`thesis`), 수업 지정도서(`course`) 검색 및 실시간 대출 가능 여부 조회
 - **국내 전자도서관 통합 검색**: 북큐브·예스24·교보 전자도서관 소장 여부 일괄 확인 (`domestic`)
 - **도서관 생활·시설**: 본관·관정관·분관 오늘 실시간 운영시간(`hours`) 및 스터디룸·시설 예약 경로(`facilities`) 조회
@@ -55,6 +57,12 @@ python3 scripts/snu auth login    # Windows: scripts\snu.cmd auth login
   - 긴 문서의 목차(장·절) 추출 및 본문 키워드 등장 쪽수 탐색 (`pdf-toc`)
   - 원하는 페이지 묶음 고화질 이미지 변환 + 지정 쪽 본문 텍스트 추출 (`pdf-view`)
   - 파일 저장이 없는 웹 전용 전자책·열람기 다중 페이지 묶음 캡처 및 본문 추출 (`web-view`)
+
+### B. 서울대 강의 사이트 New eTL (`snu etl`)
+- **비로그인 공개 조회 (`public`)**: New eTL 시스템 공지사항, SNUON 공개 강좌, e-Class 강좌 통합 검색
+- **수강 과목 & 마감 일정 대시보드**: 내 수강 과목 조회(`courses`), 전체 수강 과목의 마감 임박·미제출 과제 및 퀴즈 통합 조회(`upcoming`), 과목별 과제·제출 상태·배점·지시문 조회(`assignments`)
+- **과목 공지 & 주차별 강의자료**: 전체 수강 과목 공지사항 통합 조회(`notices`), 주차별 학습 모듈 및 강의자료 목록(`materials`)
+- **강의자료 다운로드 & 즉시 슬라이드 열람**: 강의안·첨부파일(`.pdf`, `.pptx`, `.docx`, `.hwp`, `.hwpx`, `.ipynb`, `.zip` 등) 안전 다운로드(`download`) 및 PDF 강의안 원스텝 슬라이드 이미지·텍스트 열람(`view`)
 
 ## 4. 자동화 보안·프로토콜 검증 테스트
 

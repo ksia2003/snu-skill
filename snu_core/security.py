@@ -27,8 +27,12 @@ from . import paths
 
 _SAFE_BASENAME_PDF_RE = re.compile(r"^[A-Za-z0-9가-힣._()\-\s]{1,180}\.pdf$", re.I)
 _SAFE_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9_./\-]{3,180}$")
+_SAFE_ETL_FILE_REF_RE = re.compile(r"^etl:[0-9]{1,20}$", re.I)
 _SAFE_MEDIA_REL_RE = re.compile(
-    r"^(downloads|views)/[A-Za-z0-9가-힣._()\-/\s]{1,220}\.(pdf|png)$", re.I
+    r"^(?:views/[A-Za-z0-9가-힣._()\-/\s]{1,220}\.png"
+    r"|downloads/[A-Za-z0-9가-힣._()\-/\s]{1,220}\."
+    r"(?:pdf|png|jpg|jpeg|pptx|ppt|docx|doc|xlsx|xls|csv|txt|md|hwp|hwpx|ipynb|py|zip))$",
+    re.I,
 )
 _WINDOWS_BAD_PATH_RE = re.compile(r"(^\\\\|^[A-Za-z]:|[\x00-\x1f]|:(?!//))")
 _WINDOWS_RESERVED_STEMS = {
@@ -242,6 +246,8 @@ def resolve_pdf_input_target(target: str, *, allow_arbitrary_local: bool = False
     if t.startswith(("http://", "https://")):
         validate_external_url(t)
         return None
+    if _SAFE_ETL_FILE_REF_RE.fullmatch(t):
+        return None
 
     if not allow_arbitrary_local:
         # 1. Pure safe filename inside downloads_dir() (no slashes, backslashes, colons, .., or DOS device names)
@@ -303,6 +309,30 @@ def resolve_pdf_input_target(target: str, *, allow_arbitrary_local: bool = False
     return None
 
 
+def validate_cli_attachment_output_path(
+    out_path: str,
+    *,
+    allowed_exts: tuple[str, ...] = paths.SAFE_SERVABLE_DOWNLOAD_EXTS,
+) -> Path:
+    if out_path.strip().startswith("\\\\") or _has_windows_reserved_segment(out_path):
+        raise SecurityPolicyError("네트워크 공유(UNC) 또는 예약 장치 경로에는 저장할 수 없어.")
+    cand = Path(out_path).expanduser()
+    if cand.exists() and paths._is_link_or_junction(cand):
+        raise SecurityPolicyError("심볼릭 링크 경로에는 덮어쓸 수 없어.")
+    resolved = cand.resolve()
+    ext = resolved.suffix.lower()
+    if not ext or ext not in {e.lower() for e in allowed_exts}:
+        raise SecurityPolicyError(f"허용되지 않는 저장 확장자야: '{ext or '(확장자 없음)'}'")
+    for part in resolved.parts:
+        if part.startswith(".") and part not in (".", ".."):
+            raise SecurityPolicyError("숨김 폴더나 설정 파일 경로에는 저장할 수 없어.")
+    data_root = paths.get_data_dir()
+    dl_root = paths.downloads_dir()
+    if resolved.is_relative_to(data_root) and not resolved.is_relative_to(dl_root):
+        raise SecurityPolicyError("인증 데이터 폴더 내부에는 직접 저장할 수 없어.")
+    return resolved
+
+
 def validate_cli_pdf_output_path(out_path: str) -> Path:
     if out_path.strip().startswith("\\\\") or _has_windows_reserved_segment(out_path):
         raise SecurityPolicyError("네트워크 공유(UNC) 또는 예약 장치 경로에는 저장할 수 없어.")
@@ -323,11 +353,11 @@ def validate_cli_pdf_output_path(out_path: str) -> Path:
 
 
 def sanitize_url_for_remote(url: str) -> str:
-    """Strip sensitive session/token query parameters from URLs returned to remote connectors."""
+    """Strip sensitive session/token/verifier query parameters from URLs returned to remote connectors."""
     if not url:
         return ""
     return re.sub(
-        r"([?&](?:token|key|sig|pds_handle|ticket|jwt|session|access_token)=)[^&\s#]+",
+        r"([?&](?:token|key|sig|pds_handle|ticket|jwt|session|access_token|verifier|authenticity_token|csrf_token|code|state)=)[^&\s#]+",
         r"\1<redacted>",
         str(url),
         flags=re.I,

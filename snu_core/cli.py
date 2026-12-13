@@ -10,11 +10,12 @@ Hardened in Round 2:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sys
 from typing import Any
 
-from . import auth, library, mcp_server, registry, security
+from . import auth, etl, library, mcp_server, registry, security
 
 
 def _ensure_utf8_streams() -> None:
@@ -111,7 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
         if a.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif res["authenticated"]:
-            print(f"서울대 통합 로그인 연결됨: {res['user_name']} (데이터 폴더: {res['data_dir']})")
+            etl_note = (
+                f", eTL 토큰 연결됨({res.get('etl_token_source')})"
+                if res.get("etl_token_configured")
+                else ""
+            )
+            print(f"서울대 통합 로그인 연결됨: {res['user_name']}{etl_note} (데이터 폴더: {res['data_dir']})")
         else:
             print(f"재로그인 필요: {res.get('message')}")
         return 0 if res["authenticated"] else 3
@@ -163,6 +169,37 @@ def build_parser() -> argparse.ArgumentParser:
             lambda d: print(f"인증 토큰 갱신 완료: {d.get('user_name')}"),
         )
     )
+
+    sp_etltok = auth_sub.add_parser(
+        "etl-token",
+        help="eTL(Canvas) 개인 액세스 토큰 등록(표준 입력/프롬프트) 또는 해제 (프로세스 인자 노출 방지)",
+    )
+    sp_etltok.add_argument("--stdin", action="store_true", help="표준 입력(stdin) 첫 줄에서 토큰 읽기")
+    sp_etltok.add_argument("--clear", action="store_true", help="저장된 eTL 개인 액세스 토큰 삭제")
+    sp_etltok.add_argument("--json", action="store_true")
+
+    def _cmd_etltok(a: argparse.Namespace) -> int:
+        if a.clear:
+            return _emit(
+                auth.clear_etl_token(),
+                a.json,
+                lambda d: print(
+                    "저장된 eTL 액세스 토큰을 삭제했어."
+                    if d.get("cleared")
+                    else "저장된 eTL 액세스 토큰이 없어."
+                ),
+            )
+        if a.stdin or not sys.stdin.isatty():
+            raw_tok = sys.stdin.readline().strip()
+        else:
+            raw_tok = getpass.getpass("eTL(myetl.snu.ac.kr) 개인 액세스 토큰 입력: ").strip()
+        return _emit(
+            auth.set_etl_token(raw_tok),
+            a.json,
+            lambda d: print(f"eTL 액세스 토큰 검증 및 저장 완료: {d.get('user_name')} (데이터 폴더: {d.get('data_dir')})"),
+        )
+
+    sp_etltok.set_defaults(func=_cmd_etltok)
 
     # 4. snu library
     p_lib = top.add_parser("library", help="서울대 중앙도서관 검색·운영시간·시설·대출·예약·다운로드·열람")
@@ -529,6 +566,264 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
     )
+
+    # 5. snu etl
+    p_etl = top.add_parser("etl", help="서울대 강의 사이트(New eTL · SNUON · e-Class) 과목·마감·공지·강의자료 조작")
+    etl_sub = p_etl.add_subparsers(dest="action", required=True)
+
+    sp_epub = etl_sub.add_parser("public", help="비로그인 공개 New eTL 공지사항·SNUON·e-Class 강좌 조회")
+    sp_epub.add_argument("query", nargs="?", default="", help="검색어 (선택)")
+    sp_epub.add_argument(
+        "--category",
+        choices=["notices", "snuon", "eclass", "all-open"],
+        default="notices",
+    )
+    sp_epub.add_argument("--post-id", type=int, default=0, help="notices 범주에서 특정 공지글 번호 상세 조회")
+    sp_epub.add_argument("--limit", type=int, default=10)
+    sp_epub.add_argument("--json", action="store_true")
+
+    def _fmt_epub(d: dict[str, Any]) -> None:
+        if d.get("post"):
+            p_obj = d["post"]
+            print(f"[eTL 공개 공지 #{p_obj['id']}] {p_obj['title']}")
+            print(f"- 작성일: {p_obj['created_at']} | 조회수: {p_obj['view_count']} | 링크: {p_obj['url']}")
+            if p_obj.get("attachments"):
+                print("- 첨부파일: " + ", ".join(a["name"] for a in p_obj["attachments"]))
+            print(f"\n{p_obj['content_text']}")
+            return
+        if d["category"] == "notices":
+            print(f"[New eTL 공개 공지사항] {d['count']}건")
+            for idx, it in enumerate(d["items"], 1):
+                pin = "[공지] " if it.get("is_notice") else ""
+                print(f"{idx}. {pin}{it['title']} ({it['created_at']}, ID: {it['id']}) — {it['url']}")
+            return
+        print(f"[New eTL 공개 강좌: {d['category']}] 전체 {d['total']:,}건 중 {d['count']}건 표시")
+        for idx, it in enumerate(d["items"], 1):
+            prof = f" | {it['professors']}" if it.get("professors") else ""
+            cat_lbl = f" [{it['catalog']}]" if it.get("catalog") else ""
+            print(f"{idx}. {it['title']}{prof}{cat_lbl} — {it['url']}")
+
+    sp_epub.set_defaults(
+        func=lambda a: _emit(
+            etl.etl_public(category=a.category, query=a.query, post_id=a.post_id, limit=a.limit),
+            a.json,
+            _fmt_epub,
+        )
+    )
+
+    sp_ecrs = etl_sub.add_parser("courses", help="내 eTL 수강 과목 목록 조회")
+    sp_ecrs.add_argument("--state", choices=["active", "completed", "all"], default="active")
+    sp_ecrs.add_argument("--query", default="", help="과목명·교수명 필터")
+    sp_ecrs.add_argument("--limit", type=int, default=30)
+    sp_ecrs.add_argument("--json", action="store_true")
+    sp_ecrs.set_defaults(
+        func=lambda a: _emit(
+            etl.etl_courses(state=a.state, query=a.query, limit=a.limit),
+            a.json,
+            lambda d: (
+                print(f"[내 eTL 수강 과목 ({d['state']})] 총 {d['count']}과목"),
+                *[
+                    print(
+                        f"{i}. {c['name']} (ID: {c['course_id']}"
+                        + (f", 학기: {c['term']}" if c.get("term") else "")
+                        + (f", 교수: {', '.join(c['teachers'])}" if c.get("teachers") else "")
+                        + ")"
+                    )
+                    for i, c in enumerate(d["courses"], 1)
+                ],
+            ),
+        )
+    )
+
+    sp_eup = etl_sub.add_parser("upcoming", help="다가오는 과제·퀴즈 마감 일정 통합 조회")
+    sp_eup.add_argument("--days", type=int, default=14, help="앞으로 조회할 일수 (기본 14일)")
+    sp_eup.add_argument("--include-submitted", action="store_true", help="제출 완료 항목 포함")
+    sp_eup.add_argument("--course", default="", help="특정 과목명 또는 과목 ID")
+    sp_eup.add_argument("--limit", type=int, default=30)
+    sp_eup.add_argument("--json", action="store_true")
+
+    def _fmt_eup(d: dict[str, Any]) -> None:
+        print(f"[eTL 마감 임박 과제·퀴즈 ({d['window_days']}일 이내)] 기준 {d['checked_at_kst']} — 총 {d['count']}건")
+        if not d["items"]:
+            print("해당 기간에 미제출 마감 일정이 없어!")
+        for idx, it in enumerate(d["items"], 1):
+            st_tag = "제출완료" if it["submitted"] else ("기한경과·미제출" if it["missing"] else "미제출")
+            kind = "퀴즈" if it.get("is_quiz") else "과제"
+            hrs = f" ({it['hours_left']}시간 남음)" if it.get("hours_left") is not None else ""
+            print(f"{idx}. [{st_tag}/{kind}] {it['course_name']} — {it['title']} | 마감: {it['due_at']}{hrs}")
+
+    sp_eup.set_defaults(
+        func=lambda a: _emit(
+            etl.etl_upcoming(
+                days=a.days,
+                include_submitted=a.include_submitted,
+                course=a.course,
+                limit=a.limit,
+            ),
+            a.json,
+            _fmt_eup,
+        )
+    )
+
+    sp_easn = etl_sub.add_parser("assignments", help="특정 과목의 과제·퀴즈 목록 및 제출 상태·안내 조회")
+    sp_easn.add_argument("course", help="과목 ID 또는 과목명")
+    sp_easn.add_argument(
+        "--bucket",
+        choices=["all", "upcoming", "undated", "past", "unsubmitted", "overdue"],
+        default="all",
+    )
+    sp_easn.add_argument("--limit", type=int, default=30)
+    sp_easn.add_argument("--json", action="store_true")
+
+    def _fmt_easn(d: dict[str, Any]) -> None:
+        print(f"[{d['course']['name']} 과제·퀴즈 ({d['bucket']})] 총 {d['count']}건")
+        for idx, it in enumerate(d["assignments"], 1):
+            st_tag = "제출완료" if it["submitted"] else ("미제출·경과" if it["missing"] else "미제출")
+            pts = f" | 배점: {it['points_possible']}" if it.get("points_possible") is not None else ""
+            print(f"{idx}. [{st_tag}] {it['title']} — 마감: {it['due_at'] or '기한 없음'}{pts}")
+            if it.get("attachments"):
+                att_s = ", ".join(f"{att['filename']}(file_id:{att['file_id']})" for att in it["attachments"])
+                print(f"   첨부: {att_s}")
+
+    sp_easn.set_defaults(
+        func=lambda a: _emit(
+            etl.etl_assignments(a.course, bucket=a.bucket, limit=a.limit),
+            a.json,
+            _fmt_easn,
+        )
+    )
+
+    sp_enot = etl_sub.add_parser("notices", help="내 수강 과목 공지사항 조회")
+    sp_enot.add_argument("--course", default="", help="특정 과목 ID 또는 과목명 (비우면 전체 수강 과목)")
+    sp_enot.add_argument("--limit", type=int, default=15)
+    sp_enot.add_argument("--json", action="store_true")
+
+    def _fmt_enot(d: dict[str, Any]) -> None:
+        print(f"[eTL 수강 과목 공지사항] 총 {d['count']}건")
+        for idx, n in enumerate(d["notices"], 1):
+            print(f"\n{idx}. [{n['course_name']}] {n['title']} ({n['posted_at']})")
+            if n.get("attachments"):
+                att_s = ", ".join(f"{att['filename']}(file_id:{att['file_id']})" for att in n["attachments"])
+                print(f"   첨부: {att_s}")
+            if n.get("message_text"):
+                preview = n["message_text"][:300].replace("\n", " ")
+                print(f"   내용: {preview}{'...' if len(n['message_text']) > 300 else ''}")
+
+    sp_enot.set_defaults(
+        func=lambda a: _emit(etl.etl_notices(course=a.course, limit=a.limit), a.json, _fmt_enot)
+    )
+
+    sp_emat = etl_sub.add_parser("materials", help="과목 주차별 학습 모듈 및 강의자료(file_id) 목록 조회")
+    sp_emat.add_argument("course", help="과목 ID 또는 과목명")
+    sp_emat.add_argument("--query", default="", help="주차명·파일명 필터")
+    sp_emat.add_argument("--no-files", action="store_true", help="별도 파일 탭 조회 생략")
+    sp_emat.add_argument("--limit", type=int, default=60)
+    sp_emat.add_argument("--json", action="store_true")
+
+    def _fmt_emat(d: dict[str, Any]) -> None:
+        print(
+            f"[{d['course']['name']} 강의자료·주차 모듈] 모듈 {d['modules_count']}개 / 다운로드 가능 파일 {d['files_count']}개"
+        )
+        for mod in d["modules"]:
+            print(f"\n■ {mod['name']} ({mod['items_count']}개 항목)")
+            for it in mod["items"]:
+                fid_s = f" [file_id: {it['file_id']}]" if it.get("file_id") else ""
+                print(f"  - ({it['type']}) {it['title']}{fid_s}")
+        if d["files"]:
+            print("\n■ 다운로드 가능 파일 요약")
+            for fobj in d["files"][:25]:
+                print(f"  - file_id {fobj['file_id']}: {fobj['filename']}")
+
+    sp_emat.set_defaults(
+        func=lambda a: _emit(
+            etl.etl_materials(
+                a.course,
+                query=a.query,
+                include_files=(not a.no_files),
+                limit=a.limit,
+            ),
+            a.json,
+            _fmt_emat,
+        )
+    )
+
+    sp_edl = etl_sub.add_parser("download", help="eTL 강의자료·첨부파일 다운로드")
+    sp_edl.add_argument("target", help="file_id(또는 etl:file_id), myetl 파일 URL, 또는 파일 검색어")
+    sp_edl.add_argument("--course", default="", help="파일 검색어로 찾을 때 과목명 또는 과목 ID")
+    sp_edl.add_argument("--out", default="", help="로컬 저장 경로 (선택)")
+    sp_edl.add_argument("--discord-channel", default="", help="선택: 디스코드 채널ID 또는 `webhook`")
+    sp_edl.add_argument("--message", default="")
+    sp_edl.add_argument("--json", action="store_true")
+    sp_edl.set_defaults(
+        func=lambda a: _emit(
+            etl.etl_download(
+                a.target,
+                course=a.course,
+                out_path=a.out,
+                discord_channel=a.discord_channel,
+                message=a.message,
+                allow_auto_webhook=True,
+            ),
+            a.json,
+            lambda d: print(
+                f"강의자료 다운로드 완료: {d['title']}\n- 경로: {d['file_path']}\n"
+                + (
+                    f"- 분량: {d.get('pages') or '?'}쪽 ({d['size_mb']} MB, PDF 열람 가능)"
+                    if d.get("is_pdf")
+                    else f"- 크기: {d['size_mb']} MB ({d['extension']})"
+                )
+            ),
+        )
+    )
+
+    sp_evw = etl_sub.add_parser("view", help="eTL PDF 강의자료 원스텝 다운로드 및 페이지 이미지·본문 열람")
+    sp_evw.add_argument("target", help="eTL file_id(또는 etl:file_id), myetl URL, 파일 검색어, 또는 로컬 PDF")
+    sp_evw.add_argument("--course", default="", help="파일 검색어로 찾을 때 과목명 또는 과목 ID")
+    sp_evw.add_argument("--pages", default="1-3")
+    sp_evw.add_argument("--dpi", type=int, default=150)
+    sp_evw.add_argument("--out-dir", default="")
+    sp_evw.add_argument("--no-images", action="store_true")
+    sp_evw.add_argument("--no-text", action="store_true")
+    sp_evw.add_argument("--max-chars", type=int, default=8000)
+    sp_evw.add_argument("--discord-channel", default="")
+    sp_evw.add_argument("--message", default="")
+    sp_evw.add_argument("--json", action="store_true")
+
+    def _cmd_evw(a: argparse.Namespace) -> int:
+        t = a.target.strip()
+        cand_local = security.resolve_pdf_input_target(t, allow_arbitrary_local=True)
+        if cand_local is not None:
+            pdf_target = str(cand_local)
+        else:
+            dl = etl.etl_download(t, course=a.course, allow_auto_webhook=False)
+            if not dl.get("is_pdf") or not dl.get("pdf_path"):
+                raise security.InputValidationError(
+                    f"'{dl.get('title')}' 파일은 PDF 문서가 아니라서({dl.get('extension')}) 페이지 변환 대신 내려받은 파일(`{dl.get('file_path')}`)을 확인해 줘."
+                )
+            pdf_target = str(dl["pdf_path"])
+        return _emit(
+            library.library_pdf_view(
+                pdf_target,
+                pages=a.pages,
+                dpi=a.dpi,
+                include_images=(not a.no_images),
+                include_text=(not a.no_text),
+                max_chars=a.max_chars,
+                out_dir=a.out_dir,
+                discord_channel=a.discord_channel,
+                message=a.message,
+                allow_arbitrary_local=True,
+            ),
+            a.json,
+            lambda d: (
+                print(f"강의안 열람 변환 완료: {d['title']} (전체 {d['total_pages']}쪽 중 {d['rendered_pages']}쪽)"),
+                print(f"- PDF: {d['pdf_path']}"),
+                *[print(f"- 이미지: {im}") for im in d["images"]],
+                print(f"\n{d['text']}") if d.get("text") else None,
+            ),
+        )
+
+    sp_evw.set_defaults(func=_cmd_evw)
 
     return p
 

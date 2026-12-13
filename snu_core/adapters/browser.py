@@ -955,6 +955,7 @@ class LocalCDPBrowserAdapter:
         minutes: int = 15,
         wait_for_completion: bool = True,
         verify_token_fn: Callable[[str], dict[str, Any] | None] | None = None,
+        verify_browser_fn: Callable[[Any], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         safe_u = _validate_nav_url(login_url)
         self.tab_role = "login"
@@ -980,10 +981,8 @@ class LocalCDPBrowserAdapter:
             try:
                 cur_url = self.get_url()
                 parsed_cur = urllib.parse.urlparse(cur_url)
-                if (
-                    parsed_cur.scheme == "https"
-                    and (parsed_cur.hostname or "").lower() == "snu-primo.hosted.exlibrisgroup.com"
-                ):
+                cur_host = (parsed_cur.hostname or "").lower()
+                if parsed_cur.scheme == "https" and cur_host == "snu-primo.hosted.exlibrisgroup.com":
                     jwt_raw = self.eval_js('sessionStorage.getItem("primoExploreJwt")')
                     if isinstance(jwt_raw, str) and "." in jwt_raw:
                         val = json.loads(jwt_raw) if jwt_raw.startswith('"') else jwt_raw
@@ -1003,6 +1002,22 @@ class LocalCDPBrowserAdapter:
                                 "user_name": verified_payload.get("userName"),
                                 "message": f"로그인 완료 및 서버 검증·세션 저장됨: {verified_payload.get('userName')}",
                             }
+                elif (
+                    verify_browser_fn is not None
+                    and parsed_cur.scheme == "https"
+                    and cur_host == "myetl.snu.ac.kr"
+                    and not (parsed_cur.path or "").startswith("/login")
+                ):
+                    verified_etl = verify_browser_fn(self)
+                    if verified_etl:
+                        self.close_role_tab_and_maybe_browser()
+                        return {
+                            "ok": True,
+                            "mode": "local_window",
+                            "authenticated": True,
+                            "user_name": verified_etl.get("userName"),
+                            "message": f"eTL 로그인 완료 및 서버 검증·세션 저장됨: {verified_etl.get('userName')}",
+                        }
             except security.SecurityPolicyError:
                 raise
             except Exception:
@@ -1172,6 +1187,7 @@ class ServerBrowserAdapter:
         minutes: int = 15,
         wait_for_completion: bool = False,
         verify_token_fn: Callable[[str], dict[str, Any] | None] | None = None,
+        verify_browser_fn: Callable[[Any], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         safe_u = _validate_nav_url(login_url)
         _preflight_validate_redirect_chain(safe_u)

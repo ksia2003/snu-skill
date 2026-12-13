@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, library
+from . import auth, etl, library
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -333,7 +333,7 @@ TOOLS: list[ToolSpec] = [
                 "target": {
                     "type": "string",
                     "maxLength": 2000,
-                    "description": "다운로드된 pdf_filename, 도서관 record_id, 또는 공개 논문 URL",
+                    "description": "다운로드된 pdf_filename, eTL 강의자료(`etl:<file_id>`), 도서관 record_id, 또는 공개 논문 URL",
                 },
                 "keyword": {"type": "string", "maxLength": 200, "default": ""},
                 "scan_pages": {"type": "integer", "minimum": 1, "maximum": 60, "default": 25},
@@ -360,7 +360,7 @@ TOOLS: list[ToolSpec] = [
                 "target": {
                     "type": "string",
                     "maxLength": 2000,
-                    "description": "다운로드된 pdf_filename, 도서관 record_id, 또는 공개 논문 URL",
+                    "description": "다운로드된 pdf_filename, eTL 강의자료(`etl:<file_id>`), 도서관 record_id, 또는 공개 논문 URL",
                 },
                 "pages": {"type": "string", "maxLength": 64, "default": "1-3"},
                 "dpi": {"type": "integer", "minimum": 72, "maximum": 300, "default": 150},
@@ -415,6 +415,206 @@ TOOLS: list[ToolSpec] = [
             allow_arbitrary_local=False,
         ),
         returns_images=True,
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_public",
+        summary="서울대 eTL 공개 공지사항·SNUON 공개강좌·e-Class 검색 (비로그인)",
+        description="로그인 없이 서울대 New eTL 시스템 공지사항(`notices`), SNUON 공개 강좌(`snuon`), e-Class(`eclass`), 전체 공개 강좌(`all-open`)를 조회합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["notices", "snuon", "eclass", "all-open"],
+                    "default": "notices",
+                    "description": "조회 범주 (notices: eTL 공지 / snuon: SNUON 강좌 / eclass: e-Class / all-open: 전체 공개강좌)",
+                },
+                "query": {"type": "string", "maxLength": 300, "default": "", "description": "검색어 (선택)"},
+                "post_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000000,
+                    "default": 0,
+                    "description": "notices 범주에서 특정 공지글 번호 본문 상세 조회 시 지정 (0이면 목록 조회)",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl.etl_public(
+            category=a.get("category", "notices"),
+            query=a.get("query", ""),
+            post_id=a.get("post_id", 0),
+            limit=a.get("limit", 10),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="etl_courses",
+        summary="내 서울대 eTL 수강 과목 목록 조회",
+        description="로그인한 사용자의 현재 학기 수강 과목(`active`), 종료 과목(`completed`), 또는 전체 과목(`all`) 목록과 교수진·학기·과목 ID를 조회합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "enum": ["active", "completed", "all"],
+                    "default": "active",
+                },
+                "query": {"type": "string", "maxLength": 200, "default": "", "description": "과목명·교수명 필터"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl.etl_courses(
+            state=a.get("state", "active"),
+            query=a.get("query", ""),
+            limit=a.get("limit", 30),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_upcoming",
+        summary="내 eTL 수강 과목 전체의 다가오는 과제·퀴즈 마감 일정 통합 조회",
+        description="현재 수강 중인 모든 과목(또는 특정 과목)에서 지정한 일수 이내 마감 예정이거나 최근 미제출된 과제·퀴즈 일정을 마감 임박 순으로 조회합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 90,
+                    "default": 14,
+                    "description": "앞으로 며칠 이내의 마감을 조회할지 (기본 14일)",
+                },
+                "include_submitted": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "이미 제출 완료한 과제도 함께 표시할지 여부",
+                },
+                "course": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "default": "",
+                    "description": "특정 과목명 또는 과목 ID로 좁힐 때 지정 (비우면 전체 수강 과목)",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl.etl_upcoming(
+            days=a.get("days", 14),
+            include_submitted=a.get("include_submitted", False),
+            course=a.get("course", ""),
+            limit=a.get("limit", 30),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_assignments",
+        summary="특정 eTL 과목의 과제·퀴즈 목록 및 제출 상태·지시문 조회",
+        description="지정한 과목(과목 ID 또는 과목명)의 과제·퀴즈 목록, 마감 시각, 배점, 제출 여부·점수, 과제 본문 안내와 첨부파일 ID를 조회합니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 200, "description": "과목 ID 또는 과목명"},
+                "bucket": {
+                    "type": "string",
+                    "enum": ["all", "upcoming", "undated", "past", "unsubmitted", "overdue"],
+                    "default": "all",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl.etl_assignments(
+            a["course"],
+            bucket=a.get("bucket", "all"),
+            limit=a.get("limit", 30),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_notices",
+        summary="내 eTL 수강 과목 공지사항 통합 조회",
+        description="전체 수강 과목 또는 특정 과목의 교수·조교 공지사항 본문과 첨부파일 목록을 최신순으로 조회합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "course": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "default": "",
+                    "description": "특정 과목 ID 또는 과목명 (비우면 전체 수강 과목 통합 조회)",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl.etl_notices(
+            course=a.get("course", ""),
+            limit=a.get("limit", 15),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_materials",
+        summary="특정 eTL 과목의 주차별 모듈(강의·자료) 및 파일 목록 조회",
+        description="과목의 주차별 학습 모듈 구성(강의안 파일, 페이지, 동영상, 과제)과 다운로드 가능한 강의자료 `file_id` 목록을 조회합니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 200, "description": "과목 ID 또는 과목명"},
+                "query": {"type": "string", "maxLength": 200, "default": "", "description": "주차명·파일명 검색어"},
+                "include_files": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 150, "default": 60},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl.etl_materials(
+            a["course"],
+            query=a.get("query", ""),
+            include_files=a.get("include_files", True),
+            limit=a.get("limit", 60),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_download",
+        summary="eTL 강의자료·첨부파일 다운로드 (PDF는 즉시 목차·페이지 열람 연동)",
+        description="eTL `file_id`, `myetl.snu.ac.kr/.../files/<id>` URL, 또는 과목 내 파일 검색어로 강의자료를 격리된 다운로드 폴더에 내려받습니다. PDF 강의안은 반환된 `pdf_filename` 또는 `etl:<file_id>`로 `library_pdf_toc`·`library_pdf_view` 열람이 바로 가능합니다.",
+        schema={
+            "type": "object",
+            "required": ["target"],
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "eTL file_id(숫자 또는 etl:숫자), myetl 파일 URL, 또는 파일명 검색어",
+                },
+                "course": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "default": "",
+                    "description": "파일명 검색어로 찾을 때 과목 ID 또는 과목명",
+                },
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl.etl_download(
+            a["target"],
+            course=a.get("course", ""),
+        ),
         read_only=True,
         access_tier="personal-read",
     ),

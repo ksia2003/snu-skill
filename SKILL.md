@@ -1,10 +1,10 @@
 ---
 name: snu
 description: >-
-  서울대학교(SNU) 통합 조작 스킬. 서울대 통합 로그인 세션 관리(`snu auth`)와
-  서울대 중앙도서관(`snu library`)의 자료 검색(소장도서·온라인 전자책·학술논문·학위논문·지정도서·국내 전자도서관),
-  도서관 실시간 운영시간·스터디룸 시설 조회, 내 대출·연장·예약·신청 취소 조작, 그리고 논문·학위논문·전자책의
-  원문 다운로드·목차 및 본문 키워드 탐색·고속 페이지 이미지 및 텍스트 열람을 수행할 때 사용한다.
+  서울대학교(SNU) 통합 조작 스킬. 서울대 통합 로그인 및 eTL 토큰 관리(`snu auth`),
+  서울대 중앙도서관(`snu library`)의 자료 검색·운영시간·시설·대출·연장·예약·원문 PDF 및 웹 전자책 열람,
+  그리고 서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람,
+  SNUON·e-Class 공개 강좌 조회를 수행할 때 사용한다.
 ---
 
 # 서울대학교 (`snu`) 스킬
@@ -30,6 +30,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 "$SNU" auth login           # 로컬 환경: 크롬/엣지 창을 띄워 로그인 완료 및 서버 검증 후 자동 저장
                             # 원격 서버 환경: --for <사용자ID> 지정 시 원격 로그인 화면 호출
 "$SNU" auth save            # 비차단(--no-wait) 또는 원격 로그인 완료 후 서버 검증 및 세션 저장
+"$SNU" auth etl-token       # 선택: eTL(Canvas) 개인 액세스 토큰 보안 등록(2FA 만료 없이 상시 eTL 조회)
 ```
 
 - 로그인이 필요한 명령이 종료 코드 `3`(`AuthRequiredError`)을 반환할 때만 `auth login`을 안내·호출한다.
@@ -73,8 +74,22 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 3. **전용 앱 필수 국내 전자책 (교보·예스24·북큐브)**
    - `library domestic`으로 소장 플랫폼을 즉시 찾아주고, 본문 열람은 해당 전자도서관 앱을 안내한다.
 
-## 4. 세부 레퍼런스
+## 4. 서울대 강의 사이트 New eTL (`snu etl`) 핵심 명령
 
-- 스터디룸·희망도서·상호대차 웹 신청 및 선택형 메신저 전송: [references/library.md](references/library.md)
+| 작업 | 실행 명령 |
+|---|---|
+| 비로그인 eTL 공지 / SNUON / e-Class 검색 | `"$SNU" etl public [--category notices\|snuon\|eclass\|all-open] [검색어]` |
+| 내 수강 과목 목록 조회 | `"$SNU" etl courses [--state active\|completed\|all] [--query "<검색어>"]` |
+| 전체 수강 과목 과제·퀴즈 마감 임박 조회 | `"$SNU" etl upcoming [--days 14] [--include-submitted] [--course "<과목>"]` |
+| 과목별 과제·퀴즈 상세 및 제출 상태 조회 | `"$SNU" etl assignments "<과목명 또는 과목ID>" [--bucket upcoming\|unsubmitted\|all]` |
+| 수강 과목 교수·조교 공지사항 통합 조회 | `"$SNU" etl notices [--course "<과목명 또는 과목ID>"] [--limit 15]` |
+| 주차별 학습 모듈 및 강의자료(`file_id`) 목록 | `"$SNU" etl materials "<과목명 또는 과목ID>" [--query "1주차"]` |
+| 강의자료·첨부파일 다운로드 | `"$SNU" etl download "<file_id 또는 검색어>" [--course "<과목>"]` |
+| PDF 강의슬라이드 즉시 이미지·텍스트 열람 | `"$SNU" etl view "<file_id 또는 검색어>" [--course "<과목>"] --pages 1-5` |
+
+## 5. 세부 레퍼런스
+
+- 중앙도서관 스터디룸·희망도서·상호대차 웹 신청 및 선택형 메신저 전송: [references/library.md](references/library.md)
+- 강의 사이트(New eTL · SNUON · e-Class) 및 eTL 액세스 토큰 안내: [references/etl.md](references/etl.md)
 - 웹사이트 AI 플러그인/커넥터(`snu serve`) 및 로컬 MCP(`snu mcp`): [references/connectors.md](references/connectors.md)
 - 차기 서울대 서비스 모듈 확장 규약: [references/extending.md](references/extending.md)

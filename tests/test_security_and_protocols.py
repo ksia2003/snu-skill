@@ -28,7 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import install as installer  # noqa: E402
-from snu_core import auth, cli, library, mcp_server, paths, registry, security  # noqa: E402
+from snu_core import auth, cli, etl, library, mcp_server, paths, registry, security  # noqa: E402
 from snu_core.adapters import browser as browser_mod  # noqa: E402
 from snu_core.adapters import delivery as delivery_mod  # noqa: E402
 from snu_core.adapters import pdf as pdf_mod  # noqa: E402
@@ -39,6 +39,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._old_data_dir = os.environ.get("SNU_DATA_DIR")
         self._old_conn_tok = os.environ.pop("SNU_CONNECTOR_TOKEN", None)
+        self._old_etl_tok = os.environ.pop("SNU_ETL_TOKEN", None)
         os.environ["SNU_DATA_DIR"] = self._tmp.name
         self._servers: list = []
 
@@ -49,6 +50,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 srv.server_close()
             except Exception:
                 pass
+        if self._old_etl_tok is not None:
+            os.environ["SNU_ETL_TOKEN"] = self._old_etl_tok
+        else:
+            os.environ.pop("SNU_ETL_TOKEN", None)
         if self._old_conn_tok is not None:
             os.environ["SNU_CONNECTOR_TOKEN"] = self._old_conn_tok
         else:
@@ -549,7 +554,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertEqual(lines[0]["error"]["code"], -32700)
         self.assertEqual(lines[1]["result"]["protocolVersion"], "2025-06-18")
         self.assertEqual(lines[2]["error"]["code"], -32600)
-        self.assertEqual(len(lines[3]["result"]["tools"]), 6)
+        self.assertEqual(len(lines[3]["result"]["tools"]), 7)
 
     def test_http_connector_all_guards_version_headers_live_rotation_and_openai_files(self) -> None:
         """Full HTTP suite (restored R4-L06): Host/Origin, `?token=` 401, GET 405, batch 400, 202, rotation -> file 403."""
@@ -922,6 +927,270 @@ class SecurityAndProtocolTests(unittest.TestCase):
             png_bytes = imgs[0].read_bytes()
             w_px, h_px = struct.unpack("!II", png_bytes[16:24])
             self.assertEqual((w_px, h_px), (360, 270))
+
+    def test_stage2_etl_auth_pagination_ssrf_materials_and_attachment_serving(self) -> None:
+        """Stage 2 eTL: token verification, while(1); prefix, Link SSRF guard, disabled Files tab, and safe attachments."""
+        import datetime as dt
+        import io
+
+        # 1. Access mode parity across MCP & OpenAPI (7 public / 20 personal-read / 25 full)
+        for mode, expected_n in (("public", 7), ("personal-read", 20), ("full", 25)):
+            mcp_names = [t["name"] for t in mcp_server.build_mcp_tool_list(access_mode=mode)]
+            oa_paths = list(mcp_server.build_openapi_spec("https://snu.example.com", access_mode=mode)["paths"].keys())
+            self.assertEqual(len(mcp_names), expected_n)
+            self.assertEqual(len(oa_paths), expected_n)
+
+        # 2. Canvas `while(1);` prefix, HTML script stripping, ISO-8601 'Z' parsing, and `?verifier=` redaction
+        self.assertEqual(auth.parse_canvas_json('while(1);{"id": 7, "name": "김서울"}')["name"], "김서울")
+        self.assertEqual(
+            etl.strip_html("<script>alert(1)</script><p>과제 <b>1번</b> 안내</p>"),
+            "과제 1번 안내",
+        )
+        self.assertEqual(etl.format_kst("2026-12-15T14:59:00Z"), "2026-12-15 23:59")
+        self.assertIn(
+            "verifier=<redacted>",
+            security.sanitize_url_for_remote("https://myetl.snu.ac.kr/files/99/download?verifier=SECRET123"),
+        )
+
+        # 3. `set_etl_token` live verification: invalid token must NOT clobber existing `etl_auth.json`
+        with mock.patch.object(auth, "verify_etl_token", return_value={"id": 101, "name": "테스트학생"}):
+            saved_ok = auth.set_etl_token("valid_canvas_tok_1")
+            self.assertTrue(saved_ok["ok"])
+            self.assertNotIn("valid_canvas_tok_1", json.dumps(saved_ok))
+        with mock.patch.object(auth, "verify_etl_token", return_value=None):
+            with self.assertRaises(auth.AuthRequiredError):
+                auth.set_etl_token("bad_tok")
+        self.assertEqual(auth.get_configured_etl_token(), ("valid_canvas_tok_1", "file"))
+
+        # CLI `--stdin` & `--clear` roundtrip without argv token exposure
+        with (
+            mock.patch.object(auth, "verify_etl_token", return_value={"id": 101, "name": "테스트학생"}),
+            mock.patch.object(sys, "stdin", io.StringIO("stdin_tok_2\n")),
+        ):
+            self.assertEqual(cli.main(["auth", "etl-token", "--stdin", "--json"]), 0)
+        self.assertEqual(auth.get_configured_etl_token(), ("stdin_tok_2", "file"))
+        self.assertEqual(cli.main(["auth", "etl-token", "--clear", "--json"]), 0)
+        self.assertEqual(auth.get_configured_etl_token(), (None, "none"))
+
+        # 4. Link pagination header pointing off `myetl.snu.ac.kr` MUST raise SecurityPolicyError
+        with self.assertRaises(security.SecurityPolicyError):
+            etl._parse_next_link_header('<https://evil.example.com/api/v1/courses?page=2>; rel="next"')
+        self.assertEqual(
+            etl._parse_next_link_header('<https://myetl.snu.ac.kr/api/v1/courses?page=2>; rel="next"'),
+            "https://myetl.snu.ac.kr/api/v1/courses?page=2",
+        )
+
+        # 5. Ambiguous course match & Unicode superscript digit safety (`"²"`)
+        fake_courses = [
+            {"id": 11, "name": "공학수학 1", "course_code": "M101", "term": {"name": "2026-2"}},
+            {"id": 12, "name": "이산수학", "course_code": "M102", "term": {"name": "2026-2"}},
+            {"id": 13, "name": "자료구조", "course_code": "CS201", "term": {"name": "2026-2"}},
+        ]
+        with mock.patch.object(etl, "_myetl_paginated_list", return_value=fake_courses):
+            with self.assertRaises(security.InputValidationError):
+                etl._resolve_course_target("수학")
+            with self.assertRaises(security.InputValidationError):
+                etl._resolve_course_target("²")
+            resolved_ds = etl._resolve_course_target("자료구조")
+            self.assertEqual(resolved_ds["course_id"], 13)
+
+        # 6. Upcoming deadlines + disabled Files tab (403) graceful fallback in `etl_materials`
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        due_soon = (now_utc + dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        due_done = (now_utc + dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _fake_paginated(path_q: str, *, max_items: int = 100):
+            if path_q.startswith("api/v1/courses?"):
+                return [{"id": 13, "name": "자료구조", "course_code": "CS201", "term": {"name": "2026-2"}}]
+            if "/assignments?" in path_q:
+                return [
+                    {
+                        "id": 901,
+                        "name": "트리 구현 과제",
+                        "due_at": due_soon,
+                        "points_possible": 100,
+                        "submission_types": ["online_upload"],
+                        "description": '<p>첨부 참고: <a href="https://myetl.snu.ac.kr/courses/13/files/555?verifier=TOPSECRET">과제명세.pdf</a></p>',
+                        "submission": {"workflow_state": "unsubmitted"},
+                    },
+                    {
+                        "id": 902,
+                        "name": "완료된 퀴즈",
+                        "due_at": due_done,
+                        "quiz_id": 55,
+                        "submission_types": ["online_quiz"],
+                        "submission": {"workflow_state": "submitted", "submitted_at": due_done},
+                    },
+                ]
+            if "/modules?" in path_q:
+                return [
+                    {
+                        "id": 1,
+                        "name": "1주차 강의",
+                        "items": [
+                            {
+                                "id": 100,
+                                "title": "1주차_강의안.pdf",
+                                "type": "File",
+                                "content_id": 555,
+                                "content_details": {"size": 2048},
+                            },
+                            {
+                                "id": 101,
+                                "title": "1주차_실습슬라이드.pptx",
+                                "type": "File",
+                                "content_id": 556,
+                                "content_details": {"size": 4096},
+                            },
+                        ],
+                    }
+                ]
+            if "/files?" in path_q:
+                raise etl._CanvasForbiddenError("Files tab disabled")
+            return []
+
+        with mock.patch.object(etl, "_myetl_paginated_list", side_effect=_fake_paginated):
+            up = etl.etl_upcoming(days=7, include_submitted=False)
+            self.assertEqual(up["count"], 1)
+            self.assertEqual(up["items"][0]["title"], "트리 구현 과제")
+            # Ensure `?verifier=` token was NOT leaked into attachment metadata
+            self.assertNotIn("TOPSECRET", json.dumps(up))
+
+            asns = etl.etl_assignments("자료구조")
+            self.assertNotIn("TOPSECRET", json.dumps(asns))
+            self.assertEqual(asns["assignments"][0]["attachments"][0]["file_id"], 555)
+
+            mats = etl.etl_materials("자료구조")
+            self.assertTrue(mats["files_tab_restricted"])
+            self.assertEqual(mats["files_count"], 2)
+            self.assertEqual([f["file_id"] for f in mats["files"]], [555, 556])
+
+        # 7. `etl_download` security blocks (foreign URL, path traversal, active .html, HTML login confusion)
+        for bad_target in (
+            "https://evil.example.com/files/555",
+            "../auth.json",
+            r"\\attacker\share\slide.pdf",
+            "CON.pdf",
+        ):
+            with self.assertRaises((security.SecurityPolicyError, security.InputValidationError)):
+                etl.etl_download(bad_target)
+
+        with mock.patch.object(
+            etl,
+            "_myetl_get_json",
+            return_value={
+                "id": 557,
+                "display_name": "xss_payload.html",
+                "content-type": "text/html",
+                "url": "https://myetl.snu.ac.kr/files/557/download?download_frd=1",
+            },
+        ):
+            with self.assertRaises(security.SecurityPolicyError):
+                etl.etl_download("557")
+
+        # 8. Real download + remote `/files/...` serving headers (`attachment` + CSP sandbox) + `etl:555` PDF TOC
+        os.environ["SNU_ETL_TOKEN"] = "mock_token_ok"
+
+        class _FakeDownloadResp:
+            def __init__(self, body: bytes, ctype: str) -> None:
+                self._buf = io.BytesIO(body)
+                self.headers = {"Content-Type": ctype, "Content-Length": str(len(body))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        pdf_bytes = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n"
+        pptx_bytes = b"PK\x03\x04fake_pptx_archive_bytes"
+
+        # HTML login page disguised as PDF download MUST raise AuthRequiredError
+        with (
+            mock.patch.object(
+                etl,
+                "_myetl_get_json",
+                return_value={
+                    "id": 555,
+                    "display_name": "1주차_강의안.pdf",
+                    "content-type": "application/pdf",
+                    "url": "https://myetl.snu.ac.kr/files/555/download?download_frd=1",
+                },
+            ),
+            mock.patch.object(
+                etl._SAFE_OPENER,
+                "open",
+                return_value=_FakeDownloadResp(b"<!DOCTYPE html><html>SSO Login</html>", "text/html"),
+            ),
+        ):
+            with self.assertRaises(auth.AuthRequiredError):
+                etl.etl_download("555")
+
+        # Valid PDF lecture download + `library_pdf_toc(target="etl:555")` integration
+        with (
+            mock.patch.object(
+                etl,
+                "_myetl_get_json",
+                return_value={
+                    "id": 555,
+                    "display_name": "1주차, 강의안...최종.pdf",
+                    "content-type": "application/pdf",
+                    "url": "https://myetl.snu.ac.kr/files/555/download?download_frd=1&verifier=HIDDEN",
+                },
+            ),
+            mock.patch.object(
+                etl._SAFE_OPENER,
+                "open",
+                return_value=_FakeDownloadResp(pdf_bytes, "application/pdf"),
+            ),
+        ):
+            toc_res = library.library_pdf_toc("etl:555", allow_arbitrary_local=False)
+            self.assertTrue(toc_res["ok"])
+            self.assertTrue(toc_res["pdf_filename"].endswith("_etl555.pdf"))
+
+        # Valid PPTX lecture download + `/files/...` HTTP serving (`attachment` + `CSP: default-src 'none'; sandbox`)
+        with (
+            mock.patch.object(
+                etl,
+                "_myetl_get_json",
+                return_value={
+                    "id": 556,
+                    "display_name": "1주차_실습슬라이드.pptx",
+                    "content-type": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    "url": "https://myetl.snu.ac.kr/files/556/download?download_frd=1&verifier=HIDDEN",
+                },
+            ),
+            mock.patch.object(
+                etl._SAFE_OPENER,
+                "open",
+                return_value=_FakeDownloadResp(pptx_bytes, "application/octet-stream"),
+            ),
+        ):
+            dl_pptx = etl.etl_download("556")
+            self.assertTrue(dl_pptx["ok"])
+            self.assertFalse(dl_pptx["is_pdf"])
+
+        sec = mcp_server.get_or_create_connector_secrets()
+        base, _ = self._start_test_server(require_auth=True, access_mode="personal-read")
+        remote_pptx = mcp_server.sanitize_remote_result(
+            dl_pptx,
+            base_url=base,
+            file_secret=sec["file_secret"],
+            include_openai_files=True,
+        )
+        self.assertNotIn("file_path", remote_pptx)
+        self.assertIn("file_download_url", remote_pptx)
+        self.assertEqual(len(remote_pptx["openaiFileResponse"]), 1)
+
+        with urllib.request.urlopen(remote_pptx["file_download_url"], timeout=5) as r_att:
+            cd_hdr = r_att.headers.get("Content-Disposition") or ""
+            csp_hdr = r_att.headers.get("Content-Security-Policy") or ""
+            self.assertTrue(cd_hdr.startswith("attachment;"))
+            self.assertIn("sandbox", csp_hdr)
+            self.assertEqual(r_att.read(), pptx_bytes)
 
 
 if __name__ == "__main__":
