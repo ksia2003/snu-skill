@@ -606,17 +606,39 @@ def build_openapi_spec(
     return spec
 
 
+def _sanitize_log_target_token(target: str) -> str:
+    base = target.split("?", 1)[0].split("#", 1)[0]
+    if base in ("/health", "/openapi.json", "/mcp") and "%" not in base:
+        return base
+    if base.startswith("/files/"):
+        return "/files/<redacted>"
+    if base.startswith("/api/tools/"):
+        cand = base[len("/api/tools/") :].strip("/")
+        if (
+            cand in TOOL_MAP
+            and "?" not in target
+            and "#" not in target
+            and "%" not in target
+            and "'" not in target
+            and '"' not in target
+        ):
+            return f"/api/tools/{cand}"
+        return "/api/tools/<unknown>"
+    return "/<unknown>"
+
+
 def _sanitize_log_path(raw_path: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_path))
-    no_query = re.sub(r"(?:\?|%(?:25)*3[fF])[^\s\"']*", "", cleaned, flags=re.I)
-    no_files = re.sub(r"/files/\d+/[0-9a-fA-F]+/[^\s\"']*", "/files/<redacted>", no_query)
-
-    def _mask_unknown_tool(m: re.Match[str]) -> str:
-        cand = m.group(1).strip("/")
-        return f"/api/tools/{cand}" if cand in TOOL_MAP else "/api/tools/<unknown>"
-
-    masked_tools = re.sub(r"/api/tools/([^\s\"']+)", _mask_unknown_tool, no_files)
-    return security.sanitize_urls_in_text(masked_tools)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_path)).strip()
+    m = re.match(r"^([A-Z]{2,12})\s+(\S+)(?:\s+(HTTP/\d(?:\.\d)?))?$", cleaned)
+    if m:
+        method_tok, target_tok, proto_tok = m.group(1), m.group(2), m.group(3)
+        safe_target = _sanitize_log_target_token(target_tok)
+        return f"{method_tok} {safe_target} {proto_tok}" if proto_tok else f"{method_tok} {safe_target}"
+    if cleaned.startswith("/"):
+        parts = cleaned.split(None, 1)
+        safe_t = _sanitize_log_target_token(parts[0])
+        return safe_t
+    return security.sanitize_urls_in_text(cleaned)
 
 
 _SAFE_ATTACHMENT_MIMES = {

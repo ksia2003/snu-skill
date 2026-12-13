@@ -336,12 +336,31 @@ def read_private_json(path: Path) -> dict[str, Any] | None:
 
 
 def is_valid_browser_state_file(fp: Path) -> bool:
-    """Return True only if `fp` is a non-empty regular JSON file containing a `cookies` list."""
+    """Return True only if `fp` is a non-empty regular JSON file containing well-formed cookie objects."""
     try:
         if not fp.exists() or _is_link_or_junction(fp) or fp.stat().st_size <= 0:
             return False
         data = json.loads(fp.read_text(encoding="utf-8"))
-        return isinstance(data, dict) and isinstance(data.get("cookies"), list)
+        if not isinstance(data, dict):
+            return False
+        cookies = data.get("cookies")
+        if not isinstance(cookies, list):
+            return False
+        for item in cookies:
+            if not isinstance(item, dict):
+                return False
+            name = item.get("name")
+            val = item.get("value")
+            dom = item.get("domain")
+            if not (
+                isinstance(name, str)
+                and bool(name.strip())
+                and isinstance(val, str)
+                and isinstance(dom, str)
+                and bool(dom.strip())
+            ):
+                return False
+        return True
     except Exception:
         return False
 

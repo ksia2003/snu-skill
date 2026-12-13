@@ -1064,11 +1064,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("Fake User", win_err)
         self.assertNotIn("auth.json", win_err)
 
-    def test_s2_h03_m02_m07_auth_save_atomic_url_verification_and_headless_token_status(self) -> None:
-        """Stage 2 H-03, M-02, M-07: Never clobber browser_state.json before verify; strict /users/self; no-Chrome status."""
-        import io
-
-        # H-03: Pre-populate valid browser_state.json; simulate close_role_tab_and_maybe_browser raising!
+    def test_s2_h03_auth_save_never_clobbers_browser_state_before_verify(self) -> None:
+        """Stage 2 H-03: Candidate temp cookies never replace `browser_state.json` if tab close or verification fails."""
         orig_cookies = {"cookies": [{"name": "_normandy_session", "value": "KEEP_ME", "domain": "myetl.snu.ac.kr"}]}
         paths.write_private_json(paths.browser_state_file(), orig_cookies)
 
@@ -1088,7 +1085,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 auth.auth_save()
         self.assertEqual(paths.read_private_json(paths.browser_state_file()), orig_cookies)
 
-        # M-02: `verify_etl_token` must reject http:// downgrade or non-`/api/v1/users/self` final path
+    def test_s2_m02_verify_etl_token_enforces_exact_https_users_self(self) -> None:
+        """Stage 2 M-02: `verify_etl_token` rejects HTTP downgrades or non-`/api/v1/users/self` final URLs."""
+        import io
+
         class _FakeSelfResp:
             def __init__(self, final_url: str, body: str, ctype: str = "application/json") -> None:
                 self._url = final_url
@@ -1129,7 +1129,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertIsNotNone(prof)
             self.assertEqual((prof or {})["name"], "김서울")
 
-        # M-07: `auth_status()` with `SNU_ETL_TOKEN` must succeed even when Primo raises `RuntimeError("no Chrome")`!
+    def test_s2_m07_auth_status_succeeds_with_etl_token_without_chrome(self) -> None:
+        """Stage 2 M-07: `auth_status()` with `SNU_ETL_TOKEN` succeeds even when Primo raises `RuntimeError`."""
         os.environ["SNU_ETL_TOKEN"] = "good_tok"
         with (
             mock.patch.object(auth, "authed_primo_call", side_effect=RuntimeError("no Chrome installed")),
@@ -1170,16 +1171,15 @@ class SecurityAndProtocolTests(unittest.TestCase):
             with self.assertRaises(auth.AuthRequiredError):
                 etl._resolve_course_target("13")
 
-    def test_s2_m05_l04_l06_upcoming_truncation_buckets_notices_window_and_file_search(self) -> None:
-        """Stage 2 M-05, L-04, L-06: Course cap truncation flags, server buckets, start_date in notices, 61st file search."""
+    def test_s2_m05_upcoming_course_cap_truncation_and_server_buckets(self) -> None:
+        """Stage 2 M-05: `etl_upcoming` sets `truncated`/`partial` above 25 courses and uses `bucket=upcoming`."""
         import datetime as dt
 
         now_utc = dt.datetime.now(dt.timezone.utc)
         due_soon = (now_utc + dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
         many_courses = [
             {"id": i, "name": f"과목 {i}", "course_code": f"C{i}", "term": {"name": "2026-2"}}
-            for i in range(1, 28)  # 27 active courses > MAX_UPCOMING_COURSES (25)
+            for i in range(1, 28)
         ]
         seen_queries: list[str] = []
 
@@ -1201,23 +1201,9 @@ class SecurityAndProtocolTests(unittest.TestCase):
                     ],
                     False,
                 )
-            if "api/v1/announcements?" in path_q:
-                return ([], False)
-            if "/modules?" in path_q:
-                return ([], False)
-            if "/files?" in path_q:
-                # 70 files where the 65th file matches query="기말기출"
-                files_70 = [
-                    {"id": 1000 + idx, "display_name": (f"기말기출_{idx}.pdf" if idx == 65 else f"자료_{idx}.pdf")}
-                    for idx in range(1, 71)
-                ]
-                return (files_70, False)
             return ([], False)
 
-        with (
-            mock.patch.object(etl, "_myetl_paginated_list_with_meta", side_effect=_fake_paginated_meta),
-            mock.patch.object(etl, "_myetl_get_json", return_value={"id": 1, "name": "과목 1"}),
-        ):
+        with mock.patch.object(etl, "_myetl_paginated_list_with_meta", side_effect=_fake_paginated_meta):
             up = etl.etl_upcoming(days=7, include_submitted=False)
             self.assertEqual(up["checked_courses_count"], 25)
             self.assertEqual(len(up["unchecked_courses"]), 2)
@@ -1226,10 +1212,40 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(up["count"], 1)
             self.assertTrue(any("bucket=upcoming" in q for q in seen_queries))
 
+    def test_s2_l04_notices_time_window_and_course_truncation(self) -> None:
+        """Stage 2 L-04: `etl_notices` passes `start_date`/`end_date` and flags `truncated` when >25 courses."""
+        many_courses = [{"id": i, "name": f"과목 {i}"} for i in range(1, 28)]
+        seen_queries: list[str] = []
+
+        def _fake_paginated_meta(path_q: str, *, max_items: int = 100):
+            seen_queries.append(path_q)
+            if path_q.startswith("api/v1/courses?"):
+                return (many_courses, False)
+            return ([], False)
+
+        with mock.patch.object(etl, "_myetl_paginated_list_with_meta", side_effect=_fake_paginated_meta):
             noti = etl.etl_notices(days=90)
             self.assertTrue(noti["truncated"])
             self.assertTrue(any("start_date=" in q and "end_date=" in q for q in seen_queries))
 
+    def test_s2_l06_materials_query_finds_files_beyond_60th_entry(self) -> None:
+        """Stage 2 L-06: `etl_materials(..., query=...)` locates matching files beyond the 60th entry."""
+        files_70 = [
+            {"id": 1000 + idx, "display_name": (f"기말기출_{idx}.pdf" if idx == 65 else f"자료_{idx}.pdf")}
+            for idx in range(1, 71)
+        ]
+        seen_queries: list[str] = []
+
+        def _fake_paginated_meta(path_q: str, *, max_items: int = 100):
+            seen_queries.append(path_q)
+            if "/files?" in path_q:
+                return (files_70, False)
+            return ([], False)
+
+        with (
+            mock.patch.object(etl, "_myetl_paginated_list_with_meta", side_effect=_fake_paginated_meta),
+            mock.patch.object(etl, "_myetl_get_json", return_value={"id": 1, "name": "과목 1"}),
+        ):
             mats = etl.etl_materials("1", query="기말기출", limit=10)
             self.assertEqual(mats["files_count"], 1)
             self.assertEqual(mats["files"][0]["file_id"], 1065)
@@ -1862,10 +1878,13 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 require_auth=False,
             )
 
-    def test_s2_r2_unknown_access_mode_and_null_mcp_arguments_rejected(self) -> None:
-        """Stage 2 L2-02 & L2-06: Unknown access mode raises `ValueError`; `arguments: null` returns `-32602`."""
+    def test_s2_r2_unknown_access_mode_raises_value_error(self) -> None:
+        """Stage 2 L2-02: Unknown access mode raises `ValueError`."""
         with self.assertRaises(ValueError):
             registry.is_tool_allowed_in_mode(registry.TOOL_MAP["etl_public"], "bogus")
+
+    def test_s2_r2_null_mcp_tool_arguments_returns_invalid_params(self) -> None:
+        """Stage 2 L2-06: `tools/call` with `arguments: null` returns `-32602` instead of substituting `{}`."""
         r_null_args = mcp_server.handle_jsonrpc_message(
             {
                 "jsonrpc": "2.0",
@@ -1993,17 +2012,32 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
 
     def test_s2_r5_l5_01_empty_or_invalid_temp_browser_state_rejected(self) -> None:
-        """Stage 2 Round 5 L5-01: Empty or non-JSON temp state files are rejected without writing new `auth.json`."""
+        """Stage 2 Round 5 L5-01 & Round 6 L6-02: Empty, malformed JSON, or invalid cookie element state files are rejected."""
         auth_a = {"jwt": "account_A.jwt.token", "saved_at": 1}
         cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": ".snu.ac.kr"}]}
         paths.write_private_json(paths.auth_file(), auth_a)
         paths.write_private_json(paths.browser_state_file(), cookies_a)
 
-        b_empty = mock.MagicMock()
-        b_empty.save_state.return_value = True  # leaves 0-byte mkstemp file untouched!
-        self.assertFalse(paths.commit_primo_session_pair(b_empty, "account_B.jwt.token"))
-        self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
-        self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
+        for raw_invalid in (
+            None,  # 0-byte file untouched
+            "{",
+            "[]",
+            "{}",
+            '{"cookies": {}}',
+            '{"cookies": [null]}',
+            '{"cookies": [{}]}',
+            '{"cookies": [{"name": "", "value": "x", "domain": ".snu.ac.kr"}]}',
+        ):
+            b_bad = mock.MagicMock()
+            if raw_invalid is None:
+                b_bad.save_state.return_value = True
+            else:
+                b_bad.save_state.side_effect = (
+                    lambda p, content=raw_invalid: Path(p).write_text(content, encoding="utf-8") or True
+                )
+            self.assertFalse(paths.commit_primo_session_pair(b_bad, "account_B.jwt.token"), msg=str(raw_invalid))
+            self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
+            self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
 
     def test_s2_r5_l5_02_http_log_and_error_responses_mask_encoded_tool_paths_and_headers(self) -> None:
         """Stage 2 Round 5 L5-02: HTTP access logs and 400/404 responses never echo encoded secrets or Bearer tokens."""
@@ -2046,6 +2080,54 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("LOG_SECRET", body_404)
         self.assertNotIn("LOG_SECRET", stderr_buf.getvalue())
         self.assertNotIn("VER_SECRET", body_400)
+
+    def test_s2_r6_m6_01_semicolon_inside_secret_value_completely_redacted(self) -> None:
+        """Stage 2 Round 6 M6-01: Semicolons inside parameter values never truncate secret redaction."""
+        for semi_url in (
+            "https://example.org/a?safe=a&verifier%3Dabc%3BTEST_SECRET",
+            "https://example.org/a?safe=a&verifier%3D%3BTEST_SECRET==%23section",
+            "?safe=a&verifier%3Dabc%3BTEST_SECRET",
+            "?safe=a&verifier%3D%3BTEST_SECRET==%23section",
+            "https://example.org/a?safe=a&amp;verifier=abc;TEST_SECRET",
+            "https://example.org/app;jsessionid=TEST_SECRET/home?safe=1",
+        ):
+            self.assertNotIn("TEST_SECRET", security.sanitize_url_for_remote(semi_url), msg=semi_url)
+            self.assertNotIn("TEST_SECRET", security.deep_sanitize_output({"u": semi_url})["u"], msg=semi_url)
+
+    def test_s2_r6_l6_01_http_log_masks_single_quote_and_arbitrary_chars_in_unknown_routes(self) -> None:
+        """Stage 2 Round 6 L6-01: Single quotes or arbitrary characters in HTTP request paths never leak into logs."""
+        import io
+
+        for raw_line in (
+            "POST /api/tools/x%3Fverifier%3D'Bearer%20QUOTE_SECRET HTTP/1.1",
+            'POST /api/tools/x"QUOTE_SECRET HTTP/1.1',
+            "GET /random/path'QUOTE_SECRET?token=QUOTE_SECRET HTTP/1.1",
+        ):
+            masked = mcp_server._sanitize_log_path(raw_line)
+            self.assertNotIn("QUOTE_SECRET", masked, msg=f"{raw_line} -> {masked}")
+
+        sec = mcp_server.get_or_create_connector_secrets()
+        base, _ = self._start_test_server(require_auth=True, access_mode="public")
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr_buf):
+            req = urllib.request.Request(
+                f"{base}/api/tools/x%3Fverifier%3D'Bearer%20QUOTE_SECRET",
+                data=b"{}",
+                headers={"Authorization": f"Bearer {sec['bearer_token']}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+        self.assertNotIn("QUOTE_SECRET", stderr_buf.getvalue())
+
+    def test_s2_r6_l6_03_repeated_hash_fragments_never_trigger_recursion_error(self) -> None:
+        """Stage 2 Round 6 L6-03: Arbitrary repeated `#` fragments complete linearly without `RecursionError`."""
+        heavy_hashes = "https://example.org/a?safe=1" + ("#sec" * 2000) + "#access_token=HASH_SECRET"
+        out = security.sanitize_url_for_remote(heavy_hashes)
+        self.assertNotIn("HASH_SECRET", out)
+        pure_hashes = "#" * 5000
+        self.assertEqual(security.sanitize_url_for_remote(pure_hashes), pure_hashes)
 
 
 if __name__ == "__main__":
