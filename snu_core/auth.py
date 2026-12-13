@@ -182,12 +182,13 @@ def _extract_jwt_from_adapter(browser: Any) -> str | None:
     return raw if isinstance(raw, str) and "." in raw else None
 
 
-def refresh_user_jwt() -> str:
+def refresh_user_jwt(*, state_file: Path | None = None) -> str:
+    source_state = state_file if state_file is not None else paths.browser_state_file()
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         wait_fn = getattr(browser, "wait", time.sleep)
         try:
-            browser.load_state(paths.browser_state_file())
+            browser.load_state(source_state)
             browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
 
             clicked_sso = False
@@ -253,11 +254,11 @@ def auth_status() -> dict[str, Any]:
     has_state = paths.browser_state_file().exists()
     etl_tok, etl_src = get_configured_etl_token()
     saved_etl = paths.read_private_json(paths.etl_auth_file()) or {}
-    etl_info = {
-        "etl_token_configured": bool(etl_tok),
-        "etl_token_source": etl_src,
-        "etl_user_name": saved_etl.get("user_name") if etl_src == "file" else None,
-    }
+
+    primo_ok = False
+    primo_name: str | None = None
+    primo_group: str | None = None
+    primo_err = ""
     try:
         res = authed_primo_call("myaccount/counters?lang=ko_KR")
         status_ok = isinstance(res, dict) and (
@@ -267,53 +268,44 @@ def auth_status() -> dict[str, Any]:
             raise AuthRequiredError("도서관 계정 응답 검증에 실패했어. 다시 로그인해 줘.")
         cached = paths.read_private_json(paths.auth_file()) or {}
         payload = decode_jwt_payload(cached.get("jwt", ""))
-        return {
-            "ok": True,
-            "authenticated": True,
-            "user_name": payload.get("userName"),
-            "user_group": payload.get("userGroup"),
-            "browser_state_saved": has_state,
-            "data_dir": str(paths.get_data_dir()),
-            **etl_info,
-        }
-    except AuthRequiredError as e:
-        if etl_tok:
-            verified_etl = verify_etl_token(etl_tok)
-            if verified_etl:
-                return {
-                    "ok": True,
-                    "authenticated": True,
-                    "primo_authenticated": False,
-                    "etl_authenticated": True,
-                    "user_name": verified_etl.get("name"),
-                    "browser_state_saved": has_state,
-                    "data_dir": str(paths.get_data_dir()),
-                    **etl_info,
-                    "etl_user_name": verified_etl.get("name"),
-                }
-        if has_state:
-            verified_cookie_etl = verify_etl_cookie_opener(build_cookie_opener_from_state())
-            if verified_cookie_etl:
-                return {
-                    "ok": True,
-                    "authenticated": True,
-                    "primo_authenticated": False,
-                    "etl_authenticated": True,
-                    "user_name": verified_cookie_etl.get("name"),
-                    "browser_state_saved": has_state,
-                    "data_dir": str(paths.get_data_dir()),
-                    **etl_info,
-                    "etl_token_source": "sso_cookie",
-                    "etl_user_name": verified_cookie_etl.get("name"),
-                }
-        return {
-            "ok": False,
-            "authenticated": False,
-            "browser_state_saved": has_state,
-            "data_dir": str(paths.get_data_dir()),
-            "message": str(e),
-            **etl_info,
-        }
+        primo_ok = True
+        primo_name = payload.get("userName")
+        primo_group = payload.get("userGroup")
+    except Exception as e:
+        primo_err = str(e)
+
+    etl_ok = False
+    etl_name: str | None = saved_etl.get("user_name") if etl_src == "file" else None
+    effective_etl_src = etl_src
+    if etl_tok:
+        verified_etl = verify_etl_token(etl_tok)
+        if verified_etl is not None:
+            etl_ok = True
+            etl_name = str(verified_etl.get("name") or etl_name or "")
+    elif has_state:
+        verified_cookie_etl = verify_etl_cookie_opener(build_cookie_opener_from_state())
+        if verified_cookie_etl is not None:
+            etl_ok = True
+            effective_etl_src = "sso_cookie"
+            etl_name = str(verified_cookie_etl.get("name") or "")
+
+    overall_ok = primo_ok or etl_ok
+    out: dict[str, Any] = {
+        "ok": overall_ok,
+        "authenticated": overall_ok,
+        "primo_authenticated": primo_ok,
+        "etl_authenticated": etl_ok,
+        "user_name": primo_name if primo_ok else etl_name,
+        "user_group": primo_group,
+        "browser_state_saved": has_state,
+        "data_dir": str(paths.get_data_dir()),
+        "etl_token_configured": bool(etl_tok),
+        "etl_token_source": effective_etl_src,
+        "etl_user_name": etl_name,
+    }
+    if not overall_ok:
+        out["message"] = primo_err or "서울대 통합 로그인 또는 eTL 액세스 토큰 설정이 필요해."
+    return out
 
 
 class StrictHostCookiePolicy(http.cookiejar.DefaultCookiePolicy):
@@ -378,10 +370,22 @@ def build_cookie_opener_from_state(state_file: Path | None = None) -> urllib.req
 
 
 def parse_canvas_json(raw_text: str) -> Any:
-    """Parse Canvas LMS JSON while stripping `while(1);` / `for(;;);` CSRF hijack prefixes."""
+    """Parse non-empty Canvas LMS JSON while stripping `while(1);` / `for(;;);` CSRF hijack prefixes."""
     txt = (raw_text or "").lstrip("\ufeff \t\r\n")
-    txt = re.sub(r"^(?:while\s*\(\s*1\s*\)\s*;|for\s*\(\s*;\s*;\s*\)\s*;)\s*", "", txt)
-    return json.loads(txt) if txt else {}
+    txt = re.sub(r"^(?:while\s*\(\s*1\s*\)\s*;|for\s*\(\s*;\s*;\s*\)\s*;)\s*", "", txt).strip()
+    if not txt:
+        raise ValueError("eTL(Canvas) 서버가 빈 JSON 본문을 반환했어.")
+    return json.loads(txt)
+
+
+def _is_exact_myetl_self_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse((url or "").strip())
+    return (
+        parsed.scheme.lower() == "https"
+        and (parsed.hostname or "").lower() == "myetl.snu.ac.kr"
+        and parsed.port in (None, 443)
+        and (parsed.path or "").rstrip("/") == "/api/v1/users/self"
+    )
 
 
 def get_configured_etl_token() -> tuple[str | None, str]:
@@ -416,8 +420,10 @@ def verify_etl_token(token: str | None) -> dict[str, Any] | None:
     )
     try:
         with _SAFE_OPENER.open(req, timeout=15) as resp:
-            final_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
-            if final_host != "myetl.snu.ac.kr":
+            if not _is_exact_myetl_self_url(resp.geturl()):
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "html" in ctype:
                 return None
             data = parse_canvas_json(resp.read(1_000_000).decode("utf-8", "replace"))
     except Exception:
@@ -475,12 +481,7 @@ def verify_etl_cookie_opener(opener: urllib.request.OpenerDirector) -> dict[str,
     )
     try:
         with opener.open(req, timeout=15) as resp:
-            final_parsed = urllib.parse.urlparse(resp.geturl())
-            if (
-                final_parsed.scheme.lower() != "https"
-                or (final_parsed.hostname or "").lower() != "myetl.snu.ac.kr"
-                or (final_parsed.path or "").startswith("/login")
-            ):
+            if not _is_exact_myetl_self_url(resp.geturl()):
                 return None
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "html" in ctype:
@@ -608,28 +609,17 @@ def auth_save() -> dict[str, Any]:
                         "data_dir": str(paths.get_data_dir()),
                     }
                 data_dir = paths.get_data_dir()
-                state_fp = paths.browser_state_file()
-                prev_bytes = state_fp.read_bytes() if state_fp.exists() else None
                 fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".cand_state.", suffix=".json")
                 os.close(fd)
                 tmp_path = Path(tmp_name)
                 try:
                     has_cand = browser.save_state(tmp_path)
-                    if has_cand:
-                        os.replace(tmp_path, state_fp)
+                    browser.close_role_tab_and_maybe_browser()
+                    token = refresh_user_jwt(state_file=(tmp_path if has_cand else None))
+                    verified = decode_jwt_payload(token)
+                    saved_state = paths.browser_state_file().exists()
                 finally:
                     tmp_path.unlink(missing_ok=True)
-                browser.close_role_tab_and_maybe_browser()
-                try:
-                    token = refresh_user_jwt()
-                except Exception:
-                    if prev_bytes is not None:
-                        paths.write_private_json(state_fp, json.loads(prev_bytes.decode("utf-8")))
-                    else:
-                        state_fp.unlink(missing_ok=True)
-                    raise
-                verified = decode_jwt_payload(token)
-                saved_state = state_fp.exists()
             return {
                 "ok": True,
                 "authenticated": True,

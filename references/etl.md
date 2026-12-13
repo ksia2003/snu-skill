@@ -33,6 +33,7 @@
 
 ## 3. 강의안 다운로드 및 즉시 열람 흐름
 
-- 교수자가 과목 좌측의 `파일(Files)` 탭을 비활성화해 둔 과목에서도 `etl_materials`는 **주차별 학습 모듈(`modules`)** 및 공지·과제 본문 링크에서 다운로드 가능한 `file_id`를 자동 추출한다.
+- 교수자가 과목 좌측의 `파일(Files)` 탭을 비활성화해 둔 과목에서도 `etl_materials`는 **주차별 학습 모듈(`modules`)** 항목에서 다운로드 가능한 `file_id`를 자동 추출하며, 공지·과제 본문에 삽입된 첨부 파일 링크는 `etl_notices`·`etl_assignments` 응답의 `attachments` 목록에서 확인할 수 있다.
+- 명령행 프로세스 목록(`ps`)에 일회용 파일 검증 토큰(`?verifier=...`)이 남지 않도록 `snu etl download`와 `snu etl view`에는 원본 다운로드 URL 대신 숫자 `file_id`(또는 `etl:<file_id>`)를 전달하는 것을 권장한다.
 - PDF 강의자료는 내려받는 즉시 `pdf_filename`이 부여되며, 원격 커넥터에서도 `library_pdf_toc(target="etl:<file_id>")` 또는 `library_pdf_view(target="etl:<file_id>", pages="1-5")`로 바로 목차 탐색과 슬라이드 이미지·본문 텍스트 열람이 가능하다.
-- 비-PDF 첨부파일(`.pptx`, `.docx`, `.xlsx`, `.hwp`, `.hwpx`, `.ipynb`, `.py`, `.zip`, `.txt`, `.csv` 등)도 격리된 `downloads/` 폴더에 `0600` 권한으로 저장되며, 원격 커넥터(`/files/...`)에서는 `Content-Disposition: attachment`와 `Content-Security-Policy: default-src 'none'; sandbox` 헤더로 안전하게 전달된다.
+- 원격 커넥터(`/files/...`)는 직접 렌더링한 `views/*.png` 페이지 이미지와 `.pdf` 문서만 `inline`으로 제공하며, 그 외 다운로드된 강의 첨부파일(`downloads/*.png`, `.pptx`, `.docx`, `.xlsx`, `.hwp`, `.hwpx`, `.ipynb`, `.py`, `.zip`, `.txt`, `.csv` 등)은 모두 `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` 헤더로 안전하게 전달된다.

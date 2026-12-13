@@ -46,7 +46,9 @@ CATALOG_IDS = {
 SYSTEM_NOTICE_BOARD_ID = 4
 
 MAX_ETL_DOWNLOAD_BYTES = 80 * 1024 * 1024  # 80 MB cap
-MAX_PAGINATED_PAGES = 4
+MAX_PAGINATED_PAGES = 6
+MAX_UPCOMING_COURSES = 25
+MAX_NOTICE_COURSES = 25
 
 _MIME_TO_SAFE_EXT = {
     "application/pdf": ".pdf",
@@ -116,7 +118,7 @@ def strip_html(raw: Any, *, max_chars: int = 2500) -> str:
             compact.append(ln)
         elif compact and compact[-1] != "":
             compact.append("")
-    out = "\n".join(compact).strip()
+    out = security.sanitize_urls_in_text("\n".join(compact).strip())
     if max_chars > 0 and len(out) > max_chars:
         return out[:max_chars].rstrip() + "..."
     return out
@@ -162,7 +164,7 @@ def _extract_embedded_canvas_files(html_text: Any) -> list[dict[str, Any]]:
         if fid in seen:
             continue
         seen.add(fid)
-        label = strip_html(m.group(3), max_chars=160) or f"file_{fid}"
+        label = security.sanitize_urls_in_text(strip_html(m.group(3), max_chars=160)) or f"file_{fid}"
         found.append(
             {
                 "file_id": fid,
@@ -258,7 +260,9 @@ def etl_public(
         req = urllib.request.Request(f"{base_board}?page=1&page_size={fetch_size}", headers=hdrs)
         with opener.open(req, timeout=12) as resp:
             payload = json.loads(resp.read(2_000_000).decode("utf-8", "replace"))
-        raw_items = payload.get("items") if isinstance(payload, dict) else []
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise RuntimeError("eTL 공개 공지사항 목록 응답 형식이 올바르지 않아.")
+        raw_items = payload["items"]
         items_out: list[dict[str, Any]] = []
         for it in raw_items or []:
             if not isinstance(it, dict):
@@ -304,9 +308,11 @@ def etl_public(
     with opener.open(req, timeout=15) as resp:
         total_hdr = resp.headers.get("X-Total-Count")
         raw_courses = json.loads(resp.read(3_000_000).decode("utf-8", "replace"))
+    if not isinstance(raw_courses, list):
+        raise RuntimeError("eTL 공개 강좌 검색 응답 형식이 올바르지 않아.")
 
     courses_out: list[dict[str, Any]] = []
-    for c in (raw_courses if isinstance(raw_courses, list) else []):
+    for c in raw_courses:
         if not isinstance(c, dict):
             continue
         cid_str = str(c.get("course_id") or "")
@@ -468,25 +474,52 @@ def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple
     raise auth.AuthRequiredError("서울대 eTL 인증 세션을 확인하지 못했어.")
 
 
+def _extract_canvas_error_detail(payload: Any) -> str:
+    if isinstance(payload, dict):
+        errs = payload.get("errors")
+        if isinstance(errs, list) and errs:
+            first = errs[0]
+            if isinstance(first, dict) and first.get("message"):
+                return str(first["message"])
+            return str(first)
+        if isinstance(errs, dict):
+            return json.dumps(errs, ensure_ascii=False)[:200]
+        for k in ("message", "error", "status"):
+            if isinstance(payload.get(k), str) and payload[k].strip():
+                return payload[k].strip()
+    return f"예상치 못한 응답 형식({type(payload).__name__})"
+
+
 def _myetl_get_json(path_and_query: str) -> Any:
     data, _ = _myetl_request_raw(path_and_query)
     return data
 
 
-def _myetl_paginated_list(path_and_query: str, *, max_items: int = 100) -> list[dict[str, Any]]:
+def _myetl_paginated_list_with_meta(
+    path_and_query: str, *, max_items: int = 100
+) -> tuple[list[dict[str, Any]], bool]:
     items: list[dict[str, Any]] = []
     next_target: str | None = path_and_query
     pages = 0
+    hit_item_cap = False
     while next_target and pages < MAX_PAGINATED_PAGES and len(items) < max_items:
         pages += 1
         batch, next_target = _myetl_request_raw(next_target)
         if not isinstance(batch, list):
-            break
-        for entry in batch:
+            raise RuntimeError(f"eTL 목록 조회 응답 오류: {_extract_canvas_error_detail(batch)}")
+        for idx, entry in enumerate(batch):
             if isinstance(entry, dict):
                 items.append(entry)
                 if len(items) >= max_items:
+                    if idx + 1 < len(batch) or next_target is not None:
+                        hit_item_cap = True
                     break
+    truncated = hit_item_cap or (next_target is not None)
+    return items, truncated
+
+
+def _myetl_paginated_list(path_and_query: str, *, max_items: int = 100) -> list[dict[str, Any]]:
+    items, _ = _myetl_paginated_list_with_meta(path_and_query, max_items=max_items)
     return items
 
 
@@ -519,14 +552,14 @@ def _normalize_course(c: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _fetch_enrolled_courses(*, state: str = "active") -> list[dict[str, Any]]:
+def _fetch_enrolled_courses_with_meta(*, state: str = "active") -> tuple[list[dict[str, Any]], bool]:
     st = (state or "active").strip().lower()
     qs = "include[]=term&include[]=teachers&include[]=favorites&per_page=50"
     if st == "active":
         qs += "&enrollment_state=active"
     elif st == "completed":
         qs += "&enrollment_state=completed"
-    raw = _myetl_paginated_list(f"api/v1/courses?{qs}", max_items=120)
+    raw, truncated = _myetl_paginated_list_with_meta(f"api/v1/courses?{qs}", max_items=200)
     out = [_normalize_course(c) for c in raw if isinstance(c, dict) and c.get("id")]
     out.sort(
         key=lambda x: (
@@ -535,7 +568,12 @@ def _fetch_enrolled_courses(*, state: str = "active") -> list[dict[str, Any]]:
             -int(x["course_id"]) if isinstance(x["course_id"], int) else 0,
         )
     )
-    return out
+    return out, truncated
+
+
+def _fetch_enrolled_courses(*, state: str = "active") -> list[dict[str, Any]]:
+    courses, _ = _fetch_enrolled_courses_with_meta(state=state)
+    return courses
 
 
 def _resolve_course_target(course: str) -> dict[str, Any]:
@@ -548,16 +586,20 @@ def _resolve_course_target(course: str) -> dict[str, Any]:
             c_obj = _myetl_get_json(f"api/v1/courses/{cid}?include[]=term&include[]=teachers")
             if isinstance(c_obj, dict) and c_obj.get("id"):
                 return _normalize_course(c_obj)
-        except Exception:
-            pass
-        return {
-            "course_id": cid,
-            "name": f"과목 #{cid}",
-            "course_code": "",
-            "term": "",
-            "teachers": [],
-            "url": f"{MYETL_HOST}/courses/{cid}",
-        }
+            raise RuntimeError(f"eTL 과목(ID: {cid}) 조회 응답 오류: {_extract_canvas_error_detail(c_obj)}")
+        except _CanvasForbiddenError:
+            return {
+                "course_id": cid,
+                "name": f"과목 #{cid}",
+                "course_code": "",
+                "term": "",
+                "teachers": [],
+                "url": f"{MYETL_HOST}/courses/{cid}",
+            }
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise security.InputValidationError(f"eTL에서 과목 ID {cid}를 찾을 수 없어.") from e
+            raise
 
     kw = raw.lower()
     active_courses = _fetch_enrolled_courses(state="active")
@@ -602,7 +644,7 @@ def etl_courses(*, state: str = "active", query: str = "", limit: int = 30) -> d
     if st not in ("active", "completed", "all"):
         raise security.InputValidationError("state는 'active', 'completed', 'all' 중 하나여야 해.")
     clamped = max(1, min(int(limit), 100))
-    courses = _fetch_enrolled_courses(state=st)
+    courses, api_truncated = _fetch_enrolled_courses_with_meta(state=st)
     kw = (query or "").strip().lower()
     if kw:
         courses = [
@@ -618,6 +660,7 @@ def etl_courses(*, state: str = "active", query: str = "", limit: int = 30) -> d
         "ok": True,
         "state": st,
         "query": query.strip(),
+        "truncated": bool(api_truncated or len(courses) > clamped),
         "count": len(sliced),
         "courses": sliced,
     }
@@ -702,7 +745,9 @@ def etl_assignments(
     qs = "include[]=submission&order_by=due_at&per_page=50"
     if b in ("upcoming", "undated", "past", "unsubmitted", "overdue"):
         qs += f"&bucket={b}"
-    raw_list = _myetl_paginated_list(f"api/v1/courses/{cid}/assignments?{qs}", max_items=clamped)
+    raw_list, truncated = _myetl_paginated_list_with_meta(
+        f"api/v1/courses/{cid}/assignments?{qs}", max_items=clamped
+    )
     now_kst = dt.datetime.now(KST)
     parsed = [
         _parse_assignment_entry(
@@ -718,6 +763,7 @@ def etl_assignments(
         "ok": True,
         "course": c_info,
         "bucket": b,
+        "truncated": truncated,
         "count": len(parsed),
         "assignments": parsed,
     }
@@ -737,23 +783,53 @@ def etl_upcoming(
     recent_overdue_floor = now_kst - dt.timedelta(days=3)
     horizon = now_kst + dt.timedelta(days=window_days)
 
+    unchecked_courses: list[dict[str, Any]] = []
+    courses_truncated = False
     if course.strip():
         target_courses = [_resolve_course_target(course)]
+        total_eligible_courses = 1
     else:
-        target_courses = [
-            c for c in _fetch_enrolled_courses(state="active") if not c.get("access_restricted")
-        ][:12]
+        fetched_active, courses_truncated = _fetch_enrolled_courses_with_meta(state="active")
+        eligible = [c for c in fetched_active if not c.get("access_restricted")]
+        total_eligible_courses = len(eligible)
+        target_courses = eligible[:MAX_UPCOMING_COURSES]
+        for extra in eligible[MAX_UPCOMING_COURSES:]:
+            unchecked_courses.append(
+                {"course_id": extra["course_id"], "name": extra["name"], "reason": "course_cap"}
+            )
 
     upcoming_items: list[tuple[dt.datetime, dict[str, Any]]] = []
     skipped_courses: list[dict[str, Any]] = []
+    assignments_truncated = False
 
     for c_info in target_courses:
         cid = c_info["course_id"]
         try:
-            raw_asns = _myetl_paginated_list(
-                f"api/v1/courses/{cid}/assignments?include[]=submission&order_by=due_at&per_page=50",
-                max_items=80,
-            )
+            if include_submitted:
+                raw_asns, c_trunc = _myetl_paginated_list_with_meta(
+                    f"api/v1/courses/{cid}/assignments?include[]=submission&order_by=due_at&per_page=50",
+                    max_items=200,
+                )
+                assignments_truncated = assignments_truncated or c_trunc
+            else:
+                up_asns, up_trunc = _myetl_paginated_list_with_meta(
+                    f"api/v1/courses/{cid}/assignments?include[]=submission&bucket=upcoming&order_by=due_at&per_page=50",
+                    max_items=120,
+                )
+                ov_asns, ov_trunc = _myetl_paginated_list_with_meta(
+                    f"api/v1/courses/{cid}/assignments?include[]=submission&bucket=overdue&order_by=due_at&per_page=50",
+                    max_items=120,
+                )
+                assignments_truncated = assignments_truncated or up_trunc or ov_trunc
+                seen_aids: set[Any] = set()
+                raw_asns = []
+                for cand_a in (*up_asns, *ov_asns):
+                    aid_key = cand_a.get("id")
+                    if aid_key is not None and aid_key in seen_aids:
+                        continue
+                    if aid_key is not None:
+                        seen_aids.add(aid_key)
+                    raw_asns.append(cand_a)
         except _CanvasForbiddenError:
             skipped_courses.append({"course_id": cid, "name": c_info["name"], "reason": "restricted"})
             continue
@@ -779,13 +855,24 @@ def etl_upcoming(
 
     upcoming_items.sort(key=lambda pair: pair[0])
     results = [it for _, it in upcoming_items[:clamped_limit]]
+    is_truncated = bool(
+        courses_truncated
+        or unchecked_courses
+        or assignments_truncated
+        or len(upcoming_items) > clamped_limit
+    )
+    is_partial = bool(skipped_courses or is_truncated)
     return {
         "ok": True,
         "checked_at_kst": now_kst.strftime("%Y-%m-%d %H:%M"),
         "window_days": window_days,
         "include_submitted": bool(include_submitted),
+        "total_eligible_courses": total_eligible_courses,
         "checked_courses_count": len(target_courses),
         "skipped_courses": skipped_courses,
+        "unchecked_courses": unchecked_courses,
+        "truncated": is_truncated,
+        "partial": is_partial,
         "count": len(results),
         "items": results,
     }
@@ -794,26 +881,37 @@ def etl_upcoming(
 # ---------------------------------------------------------------------------
 # 5. Course Announcements (`etl_notices`)
 # ---------------------------------------------------------------------------
-def etl_notices(*, course: str = "", limit: int = 15) -> dict[str, Any]:
-    """Fetch course announcements across all active courses or a specific course."""
+def etl_notices(*, course: str = "", days: int = 120, limit: int = 15) -> dict[str, Any]:
+    """Fetch course announcements across active courses or a specific course (`days` default 120)."""
     clamped = max(1, min(int(limit), 50))
+    window_days = max(1, min(int(days), 365))
+    now_kst = dt.datetime.now(KST)
+    start_date = (now_kst - dt.timedelta(days=window_days)).strftime("%Y-%m-%d")
+    end_date = (now_kst + dt.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    unchecked_courses: list[dict[str, Any]] = []
+    courses_truncated = False
     if course.strip():
         target_courses = [_resolve_course_target(course)]
     else:
-        target_courses = [
-            c for c in _fetch_enrolled_courses(state="active") if not c.get("access_restricted")
-        ][:15]
+        fetched_active, courses_truncated = _fetch_enrolled_courses_with_meta(state="active")
+        eligible = [c for c in fetched_active if not c.get("access_restricted")]
+        target_courses = eligible[:MAX_NOTICE_COURSES]
+        for extra in eligible[MAX_NOTICE_COURSES:]:
+            unchecked_courses.append(
+                {"course_id": extra["course_id"], "name": extra["name"], "reason": "course_cap"}
+            )
 
     if not target_courses:
-        return {"ok": True, "count": 0, "notices": []}
+        return {"ok": True, "window_days": window_days, "truncated": False, "count": 0, "notices": []}
 
     course_name_map = {str(c["course_id"]): c["name"] for c in target_courses}
     ctx_params = "&".join(
         f"context_codes[]={urllib.parse.quote('course_' + str(c['course_id']))}"
         for c in target_courses
     )
-    raw_ann = _myetl_paginated_list(
-        f"api/v1/announcements?{ctx_params}&per_page={clamped}",
+    raw_ann, ann_truncated = _myetl_paginated_list_with_meta(
+        f"api/v1/announcements?{ctx_params}&start_date={start_date}&end_date={end_date}&per_page={clamped}",
         max_items=clamped,
     )
 
@@ -834,7 +932,9 @@ def etl_notices(*, course: str = "", limit: int = 15) -> dict[str, Any]:
                 atts.append(
                     {
                         "file_id": fid,
-                        "filename": str(att.get("display_name") or att.get("filename") or f"file_{fid}"),
+                        "filename": security.sanitize_urls_in_text(
+                            str(att.get("display_name") or att.get("filename") or f"file_{fid}")
+                        ),
                         "size": int(att.get("size") or 0),
                     }
                 )
@@ -864,6 +964,9 @@ def etl_notices(*, course: str = "", limit: int = 15) -> dict[str, Any]:
     return {
         "ok": True,
         "course": target_courses[0] if course.strip() else None,
+        "window_days": window_days,
+        "unchecked_courses": unchecked_courses,
+        "truncated": bool(courses_truncated or unchecked_courses or ann_truncated),
         "count": len(notices_out),
         "notices": notices_out,
     }
@@ -881,7 +984,8 @@ def etl_materials(
 ) -> dict[str, Any]:
     """List weekly modules, lecture items, and downloadable course files for a course."""
     clamped = max(1, min(int(limit), 150))
-    kw = (query or "").strip().lower()
+    raw_kw = (query or "").strip()
+    kw = raw_kw.lower()
     c_info = _resolve_course_target(course)
     cid = c_info["course_id"]
 
@@ -889,11 +993,13 @@ def etl_materials(
     downloadable_files: list[dict[str, Any]] = []
     seen_file_ids: set[int] = set()
     modules_restricted = False
+    restricted_modules: list[dict[str, Any]] = []
+    modules_truncated = False
 
     try:
-        raw_mods = _myetl_paginated_list(
+        raw_mods, modules_truncated = _myetl_paginated_list_with_meta(
             f"api/v1/courses/{cid}/modules?include[]=items&include[]=content_details&per_page=50",
-            max_items=60,
+            max_items=80,
         )
     except _CanvasForbiddenError:
         raw_mods = []
@@ -904,18 +1010,20 @@ def etl_materials(
         raw_items = mod.get("items")
         if not isinstance(raw_items, list) and mod.get("id"):
             try:
-                raw_items = _myetl_paginated_list(
+                raw_items, item_trunc = _myetl_paginated_list_with_meta(
                     f"api/v1/courses/{cid}/modules/{mod['id']}/items?include[]=content_details&per_page=50",
-                    max_items=80,
+                    max_items=120,
                 )
-            except Exception:
+                modules_truncated = modules_truncated or item_trunc
+            except _CanvasForbiddenError:
                 raw_items = []
+                restricted_modules.append({"module_id": mod.get("id"), "name": m_name})
 
         parsed_items: list[dict[str, Any]] = []
         for it in raw_items or []:
             if not isinstance(it, dict):
                 continue
-            title = str(it.get("title") or "").strip()
+            title = security.sanitize_urls_in_text(str(it.get("title") or "").strip())
             itype = str(it.get("type") or "").strip()
             if kw and (kw not in title.lower() and kw not in m_name.lower()):
                 continue
@@ -963,18 +1071,25 @@ def etl_materials(
             )
 
     files_tab_restricted = False
+    files_api_truncated = False
     if include_files:
         try:
-            raw_files = _myetl_paginated_list(
-                f"api/v1/courses/{cid}/files?sort=updated_at&order=desc&per_page=50",
-                max_items=clamped,
+            files_qs = "sort=updated_at&order=desc&per_page=50"
+            if raw_kw:
+                files_qs += f"&search_term={urllib.parse.quote(raw_kw)}"
+            fetch_cap = max(clamped, 200) if kw else clamped
+            raw_files, files_api_truncated = _myetl_paginated_list_with_meta(
+                f"api/v1/courses/{cid}/files?{files_qs}",
+                max_items=fetch_cap,
             )
             for fobj in raw_files:
                 fid_raw = fobj.get("id")
                 if not (isinstance(fid_raw, int) or str(fid_raw or "").isdigit()):
                     continue
                 fid = int(fid_raw)
-                fname = str(fobj.get("display_name") or fobj.get("filename") or f"file_{fid}").strip()
+                fname = security.sanitize_urls_in_text(
+                    str(fobj.get("display_name") or fobj.get("filename") or f"file_{fid}").strip()
+                )
                 if kw and kw not in fname.lower():
                     continue
                 if fid in seen_file_ids:
@@ -993,12 +1108,22 @@ def etl_materials(
         except _CanvasForbiddenError:
             files_tab_restricted = True
 
+    files_truncated = bool(files_api_truncated or len(downloadable_files) > clamped)
     return {
         "ok": True,
         "course": c_info,
-        "query": query.strip(),
+        "query": raw_kw,
         "modules_restricted": modules_restricted,
+        "restricted_modules": restricted_modules,
         "files_tab_restricted": files_tab_restricted,
+        "files_truncated": files_truncated,
+        "partial": bool(
+            modules_restricted
+            or restricted_modules
+            or files_tab_restricted
+            or modules_truncated
+            or files_truncated
+        ),
         "modules_count": len(modules_out),
         "modules": modules_out,
         "files_count": len(downloadable_files[:clamped]),
@@ -1087,7 +1212,26 @@ def _determine_safe_extension(display_name: str, content_type: str) -> str:
     )
 
 
-def _write_etl_bytes_atomic(dest: Path, chunks_iter) -> int:
+def _validate_attachment_magic_bytes(ext: str, head: bytes) -> None:
+    if not head:
+        raise RuntimeError("빈 파일 응답(0 bytes)이라 저장을 중단했어.")
+    if ext == ".png" and not head.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("내려받은 파일이 유효한 PNG 이미지 시그니처가 아니야.")
+    if ext in (".jpg", ".jpeg") and not head.startswith(b"\xff\xd8\xff"):
+        raise RuntimeError("내려받은 파일이 유효한 JPEG 이미지 시그니처가 아니야.")
+    if ext in (".zip", ".pptx", ".docx", ".xlsx", ".hwpx") and not head.startswith(
+        (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+    ):
+        raise RuntimeError(f"내려받은 파일이 유효한 {ext} (ZIP 컨테이너) 형식이 아니야.")
+    if ext in (".ppt", ".doc", ".xls") and not head.startswith(b"\xd0\xcf\x11\xe0"):
+        raise RuntimeError(f"내려받은 파일이 유효한 {ext} (OLE2 문서) 형식이 아니야.")
+    if ext == ".hwp" and not head.startswith((b"\xd0\xcf\x11\xe0", b"HWP Document File")):
+        raise RuntimeError("내려받은 파일이 유효한 HWP 문서 형식이 아니야.")
+
+
+def _write_etl_bytes_atomic(
+    dest: Path, chunks_iter, *, expected_length: int | None = None
+) -> int:
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".part")
     tmp_path = Path(tmp_name)
@@ -1104,6 +1248,12 @@ def _write_etl_bytes_atomic(dest: Path, chunks_iter) -> int:
                 if total > MAX_ETL_DOWNLOAD_BYTES:
                     raise ValueError("강의자료 파일 크기가 허용 상한(80 MB)을 초과했어.")
                 f.write(chunk)
+        if total <= 0:
+            raise RuntimeError("빈 강의자료 응답(0 bytes)이라 저장을 중단했어.")
+        if expected_length is not None and total != expected_length:
+            raise RuntimeError(
+                f"강의자료 다운로드가 중간에 끊겼어 ({total}/{expected_length} bytes). 기존 파일을 보존하고 중단했어."
+            )
         os.replace(tmp_path, dest)
         return total
     except Exception:
@@ -1140,7 +1290,7 @@ def etl_download(
         raise RuntimeError(f"eTL 파일(file_id: {file_id}) 정보를 조회할 수 없거나 접근 권한이 없어.")
 
     display_name = str(meta.get("display_name") or meta.get("filename") or f"etl_{file_id}.pdf").strip()
-    display_name = urllib.parse.unquote(display_name)
+    display_name = security.sanitize_urls_in_text(urllib.parse.unquote(display_name))
     content_type = str(meta.get("content-type") or "")
     ext = _determine_safe_extension(display_name, content_type)
 
@@ -1175,9 +1325,20 @@ def etl_download(
 
     req = urllib.request.Request(raw_dl_url, headers=hdrs)
     with opener.open(req, timeout=30) as resp:
+        status_code = getattr(resp, "status", None) or getattr(resp, "code", 200)
+        if status_code == 206:
+            raise RuntimeError("부분 응답(HTTP 206)은 전체 파일로 저장할 수 없어.")
         cl_hdr = resp.headers.get("Content-Length")
-        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > MAX_ETL_DOWNLOAD_BYTES:
-            raise ValueError("원격 강의자료 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
+        declared_len: int | None = None
+        if cl_hdr is not None:
+            cl_s = cl_hdr.strip()
+            if not (cl_s.isascii() and cl_s.isdigit()):
+                raise RuntimeError(f"유효하지 않은 Content-Length 헤더야: {cl_s!r}")
+            declared_len = int(cl_s)
+            if declared_len <= 0:
+                raise RuntimeError("원격 파일 크기가 0 바이트야.")
+            if declared_len > MAX_ETL_DOWNLOAD_BYTES:
+                raise ValueError("원격 강의자료 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
         resp_ctype = (resp.headers.get("Content-Type") or "").lower()
         first_chunk = resp.read(8192)
         head_lower = first_chunk[:512].lstrip().lower()
@@ -1185,13 +1346,17 @@ def etl_download(
             raise auth.AuthRequiredError(
                 "강의자료 파일 대신 로그인/웹 안내 페이지가 반환됐어. eTL 로그인 상태를 다시 확인해 줘."
             )
+        expected_body_len = declared_len
         if ext == ".pdf":
             pdf_pos = first_chunk.find(b"%PDF-")
             if pdf_pos == -1:
                 raise RuntimeError("내려받은 파일이 유효한 PDF 문서 형식(`%PDF-`)이 아니야.")
             first_slice = first_chunk[pdf_pos:]
+            if expected_body_len is not None and expected_body_len >= pdf_pos:
+                expected_body_len -= pdf_pos
         else:
             first_slice = first_chunk
+            _validate_attachment_magic_bytes(ext, first_slice)
 
         def _chunks():
             yield first_slice
@@ -1201,7 +1366,7 @@ def etl_download(
                     break
                 yield buf
 
-        written_bytes = _write_etl_bytes_atomic(dest, _chunks())
+        written_bytes = _write_etl_bytes_atomic(dest, _chunks(), expected_length=expected_body_len)
 
     size_mb = round(written_bytes / (1024 * 1024), 3)
     out: dict[str, Any] = {

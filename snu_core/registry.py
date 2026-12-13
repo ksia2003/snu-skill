@@ -544,7 +544,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="etl_notices",
         summary="내 eTL 수강 과목 공지사항 통합 조회",
-        description="전체 수강 과목 또는 특정 과목의 교수·조교 공지사항 본문과 첨부파일 목록을 최신순으로 조회합니다.",
+        description="전체 수강 과목 또는 특정 과목의 교수·조교 공지사항 본문과 첨부파일 목록을 최신순으로 조회합니다(기본 최근 120일).",
         schema={
             "type": "object",
             "properties": {
@@ -554,12 +554,20 @@ TOOLS: list[ToolSpec] = [
                     "default": "",
                     "description": "특정 과목 ID 또는 과목명 (비우면 전체 수강 과목 통합 조회)",
                 },
+                "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 365,
+                    "default": 120,
+                    "description": "최근 며칠 이내의 공지사항을 조회할지 (기본 120일 = 한 학기)",
+                },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
             },
             "additionalProperties": False,
         },
         handler=lambda a: etl.etl_notices(
             course=a.get("course", ""),
+            days=a.get("days", 120),
             limit=a.get("limit", 15),
         ),
         read_only=True,

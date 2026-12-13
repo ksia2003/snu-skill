@@ -644,8 +644,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     def _fmt_eup(d: dict[str, Any]) -> None:
         print(f"[eTL 마감 임박 과제·퀴즈 ({d['window_days']}일 이내)] 기준 {d['checked_at_kst']} — 총 {d['count']}건")
+        if d.get("skipped_courses") or d.get("unchecked_courses") or d.get("truncated"):
+            skipped_n = len(d.get("skipped_courses") or []) + len(d.get("unchecked_courses") or [])
+            print(
+                f"  [주의] 일부 과목 또는 항목이 접근 제한·조회 상한으로 생략됐어(제외 과목 {skipped_n}개). "
+                "특정 과목은 `--course`로 직접 확인해 줘."
+            )
         if not d["items"]:
-            print("해당 기간에 미제출 마감 일정이 없어!")
+            if d.get("partial") or d.get("truncated"):
+                print("조회된 범위 내에서는 미제출 마감 일정이 없어(생략된 과목은 개별 조회 권장).")
+            else:
+                print("해당 기간에 미제출 마감 일정이 없어!")
         for idx, it in enumerate(d["items"], 1):
             st_tag = "제출완료" if it["submitted"] else ("기한경과·미제출" if it["missing"] else "미제출")
             kind = "퀴즈" if it.get("is_quiz") else "과제"
@@ -695,11 +704,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_enot = etl_sub.add_parser("notices", help="내 수강 과목 공지사항 조회")
     sp_enot.add_argument("--course", default="", help="특정 과목 ID 또는 과목명 (비우면 전체 수강 과목)")
+    sp_enot.add_argument("--days", type=int, default=120, help="조회 기간(일, 기본 120일)")
     sp_enot.add_argument("--limit", type=int, default=15)
     sp_enot.add_argument("--json", action="store_true")
 
     def _fmt_enot(d: dict[str, Any]) -> None:
-        print(f"[eTL 수강 과목 공지사항] 총 {d['count']}건")
+        print(f"[eTL 수강 과목 공지사항 (최근 {d.get('window_days', 120)}일)] 총 {d['count']}건")
+        if d.get("truncated"):
+            print("  [안내] 조회 상한으로 일부 과목 또는 이전 공지가 생략됐어(`--course` 또는 `--limit` 조정 가능).")
         for idx, n in enumerate(d["notices"], 1):
             print(f"\n{idx}. [{n['course_name']}] {n['title']} ({n['posted_at']})")
             if n.get("attachments"):
@@ -710,7 +722,7 @@ def build_parser() -> argparse.ArgumentParser:
                 print(f"   내용: {preview}{'...' if len(n['message_text']) > 300 else ''}")
 
     sp_enot.set_defaults(
-        func=lambda a: _emit(etl.etl_notices(course=a.course, limit=a.limit), a.json, _fmt_enot)
+        func=lambda a: _emit(etl.etl_notices(course=a.course, days=a.days, limit=a.limit), a.json, _fmt_enot)
     )
 
     sp_emat = etl_sub.add_parser("materials", help="과목 주차별 학습 모듈 및 강의자료(file_id) 목록 조회")

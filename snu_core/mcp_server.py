@@ -50,9 +50,11 @@ TRUSTED_WEB_AI_ORIGINS = {
 
 
 def _resolve_effective_access_mode(access_mode: str = "full", read_only_mode: bool = False) -> str:
+    if access_mode not in ACCESS_MODES:
+        raise ValueError(f"알 수 없는 access_mode야: {access_mode!r} (허용: {ACCESS_MODES})")
     if read_only_mode and access_mode == "full":
         return "personal-read"
-    return access_mode if access_mode in ACCESS_MODES else "full"
+    return access_mode
 
 
 def get_or_create_connector_secrets(*, rotate: bool = False) -> dict[str, str]:
@@ -150,6 +152,20 @@ def verify_media_signature(rel_path: str, exp_str: str, sig: str, secret: str) -
     return None
 
 
+def _deep_sanitize_value(val: Any, *, strip_data_dir: bool) -> Any:
+    if isinstance(val, str):
+        return security.sanitize_urls_in_text(val)
+    if isinstance(val, list):
+        return [_deep_sanitize_value(item, strip_data_dir=strip_data_dir) for item in val]
+    if isinstance(val, dict):
+        return {
+            k: _deep_sanitize_value(v, strip_data_dir=strip_data_dir)
+            for k, v in val.items()
+            if not (strip_data_dir and k == "data_dir")
+        }
+    return val
+
+
 def sanitize_remote_result(
     result: dict[str, Any],
     *,
@@ -157,8 +173,13 @@ def sanitize_remote_result(
     file_secret: str = "",
     include_openai_files: bool = False,
 ) -> dict[str, Any]:
-    """Strip host-local filesystem paths and attach expiring signed media URLs if remote."""
-    out = dict(result)
+    """Recursively redact sensitive URL tokens/paths and attach expiring signed media URLs if remote."""
+    raw_pdf_path = result.get("pdf_path") if isinstance(result.get("pdf_path"), str) else None
+    raw_file_path = result.get("file_path") if isinstance(result.get("file_path"), str) else None
+    raw_images = list(result.get("images")) if isinstance(result.get("images"), list) else None
+
+    out = _deep_sanitize_value(dict(result), strip_data_dir=bool(base_url))
+    assert isinstance(out, dict)
     exp_ts = int(time.time()) + SIGNED_FILE_TTL_SEC
 
     def _make_url(p_str: str) -> tuple[str | None, Path | None]:
@@ -172,8 +193,8 @@ def sanitize_remote_result(
         return f"{base_url.rstrip('/')}/files/{exp_ts}/{sig}/{urllib.parse.quote(rel)}", fp
 
     openai_files: list[str] = []
-    if isinstance(out.get("pdf_path"), str):
-        u, pdf_fp = _make_url(out["pdf_path"])
+    if raw_pdf_path is not None:
+        u, pdf_fp = _make_url(raw_pdf_path)
         if u and pdf_fp is not None:
             out["pdf_download_url"] = u
             out["url_expires_at"] = exp_ts
@@ -185,8 +206,8 @@ def sanitize_remote_result(
         if base_url:
             out.pop("pdf_path", None)
 
-    if isinstance(out.get("file_path"), str):
-        u_f, file_fp = _make_url(out["file_path"])
+    if raw_file_path is not None:
+        u_f, file_fp = _make_url(raw_file_path)
         if u_f and file_fp is not None:
             out["file_download_url"] = u_f
             out["url_expires_at"] = exp_ts
@@ -198,9 +219,9 @@ def sanitize_remote_result(
         if base_url:
             out.pop("file_path", None)
 
-    if isinstance(out.get("images"), list):
+    if raw_images is not None:
         img_urls = []
-        for p in out["images"]:
+        for p in raw_images:
             if isinstance(p, str):
                 u, _ = _make_url(p)
                 if u:
@@ -210,18 +231,6 @@ def sanitize_remote_result(
             out["url_expires_at"] = exp_ts
         if base_url:
             out.pop("images", None)
-
-    if base_url:
-        out.pop("data_dir", None)
-        for url_key in ("source_url", "url"):
-            if isinstance(out.get(url_key), str):
-                out[url_key] = security.sanitize_url_for_remote(out[url_key])
-        for list_key in ("direct_urls", "access_urls"):
-            if isinstance(out.get(list_key), list):
-                out[list_key] = [
-                    security.sanitize_url_for_remote(x) if isinstance(x, str) else x
-                    for x in out[list_key]
-                ]
 
     if include_openai_files and openai_files:
         out["openaiFileResponse"] = openai_files[:10]
@@ -628,11 +637,26 @@ def _content_disposition_header(filename: str, *, disposition: str = "inline") -
     return f"{disp}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_enc}"
 
 
-def _safe_media_headers_for_file(filename: str) -> tuple[str, str]:
-    ext = Path(filename).suffix.lower()
+def _has_png_magic(fp: Path) -> bool:
+    try:
+        with open(fp, "rb") as f:
+            return f.read(8) == b"\x89PNG\r\n\x1a\n"
+    except OSError:
+        return False
+
+
+def _safe_media_headers_for_file(verified_fp: Path) -> tuple[str, str]:
+    ext = verified_fp.suffix.lower()
     ctype = _SAFE_ATTACHMENT_MIMES.get(ext, "application/octet-stream")
-    disp_mode = "inline" if ext in (".pdf", ".png") else "attachment"
-    return ctype, _content_disposition_header(filename, disposition=disp_mode)
+    is_rendered_view_png = (
+        ext == ".png"
+        and verified_fp.resolve().is_relative_to(paths.views_dir())
+        and _has_png_magic(verified_fp)
+    )
+    if ext == ".png" and not _has_png_magic(verified_fp):
+        ctype = "application/octet-stream"
+    disp_mode = "inline" if (ext == ".pdf" or is_rendered_view_png) else "attachment"
+    return ctype, _content_disposition_header(verified_fp.name, disposition=disp_mode)
 
 
 class _BoundedHTTPServer(ThreadingHTTPServer):
@@ -826,7 +850,7 @@ def create_http_connector_server(
                     if verified_fp is not None:
                         try:
                             file_size = verified_fp.stat().st_size
-                            ctype, cdisp = _safe_media_headers_for_file(verified_fp.name)
+                            ctype, cdisp = _safe_media_headers_for_file(verified_fp)
                             self.send_response(200)
                             self._set_cors(origin)
                             self.send_header("Content-Type", ctype)

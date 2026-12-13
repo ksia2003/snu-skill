@@ -464,11 +464,11 @@ def library_resolve(target: str) -> dict[str, Any]:
     proxied_urls = [_to_snu_proxy_url(u) for u in direct_urls]
     return {
         "ok": True,
-        "input": target,
+        "input": security.sanitize_urls_in_text(target),
         "title": title,
         "record": rec_info,
-        "direct_urls": direct_urls,
-        "access_urls": proxied_urls,
+        "direct_urls": [security.sanitize_url_for_remote(u) for u in direct_urls],
+        "access_urls": [security.sanitize_url_for_remote(u) for u in proxied_urls],
     }
 
 
@@ -477,7 +477,11 @@ def library_proxy(url: str) -> dict[str, Any]:
     if not re.match(r"^https?://", target, re.I):
         target = "https://" + target
     security.validate_external_url(target)
-    return {"ok": True, "original": target, "proxied": _to_snu_proxy_url(target)}
+    return {
+        "ok": True,
+        "original": security.sanitize_url_for_remote(target),
+        "proxied": security.sanitize_url_for_remote(_to_snu_proxy_url(target)),
+    }
 
 
 def library_domestic(
@@ -1285,65 +1289,11 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 원문 PDF 다운로드 · 목차 탐색 · 페이지 열람 · 웹 열람기
 # ---------------------------------------------------------------------------
-class _StrictHostCookiePolicy(http.cookiejar.DefaultCookiePolicy):
-    """RFC 6265 cookie policy using `cookie.domain_specified` to isolate host-only cookies."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            rfc2965=False,
-            strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain,
-        )
-
-    def return_ok_domain(self, cookie: http.cookiejar.Cookie, request: urllib.request.Request) -> bool:
-        req_host = (urllib.parse.urlparse(request.full_url).hostname or "").lower().rstrip(".")
-        c_dom = (cookie.domain or "").lower().rstrip(".")
-        if not req_host or not c_dom:
-            return False
-        if not cookie.domain_specified:
-            return req_host == c_dom.lstrip(".")
-        base_dom = c_dom.lstrip(".")
-        return req_host == base_dom or req_host.endswith("." + base_dom)
+_StrictHostCookiePolicy = auth.StrictHostCookiePolicy
 
 
 def _build_cookie_opener() -> urllib.request.OpenerDirector:
-    jar = http.cookiejar.CookieJar(policy=_StrictHostCookiePolicy())
-    sf = paths.browser_state_file()
-    if sf.exists():
-        try:
-            st = json.loads(sf.read_text(encoding="utf-8"))
-            for c in st.get("cookies") or []:
-                domain = str(c.get("domain") or "").strip()
-                name = str(c.get("name") or "").strip()
-                value = str(c.get("value") or "")
-                if not domain or not name:
-                    continue
-                is_wildcard = domain.startswith(".")
-                exp = c.get("expires")
-                expires = int(exp) if isinstance(exp, (int, float)) and exp > 0 else None
-                jar.set_cookie(
-                    http.cookiejar.Cookie(
-                        version=0,
-                        name=name,
-                        value=value,
-                        port=None,
-                        port_specified=False,
-                        domain=domain.lower(),
-                        domain_specified=is_wildcard,
-                        domain_initial_dot=is_wildcard,
-                        path=c.get("path") or "/",
-                        path_specified=True,
-                        secure=bool(c.get("secure")),
-                        expires=expires,
-                        discard=expires is None,
-                        comment=None,
-                        comment_url=None,
-                        rest={},
-                        rfc2109=False,
-                    )
-                )
-        except Exception:
-            pass
-    return security.build_safe_opener(urllib.request.HTTPCookieProcessor(jar))
+    return auth.build_cookie_opener_from_state()
 
 
 def _normalize_known_pdf_url(url: str) -> str:
@@ -1388,7 +1338,9 @@ def _extract_pdf_candidates_from_html(
     return candidates
 
 
-def _write_private_bytes_atomic(dest: Path, chunks_iter) -> int:
+def _write_private_bytes_atomic(
+    dest: Path, chunks_iter, *, expected_length: int | None = None
+) -> int:
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".part")
     tmp_path = Path(tmp_name)
@@ -1405,6 +1357,10 @@ def _write_private_bytes_atomic(dest: Path, chunks_iter) -> int:
                 if total > MAX_PDF_DOWNLOAD_BYTES:
                     raise ValueError("PDF 파일 크기가 허용 상한(80 MB)을 초과했어.")
                 f.write(chunk)
+        if total <= 0:
+            raise RuntimeError("빈 PDF 응답이라 저장을 중단했어.")
+        if expected_length is not None and total != expected_length:
+            raise RuntimeError(f"PDF 다운로드가 중간에 끊겼어 ({total}/{expected_length} bytes).")
         os.replace(tmp_path, dest)
         return total
     except Exception:
@@ -1430,11 +1386,17 @@ def _try_http_pdf_download(
     with opener.open(req, timeout=25) as resp:
         final_u = resp.geturl()
         cl_hdr = resp.headers.get("Content-Length")
-        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > MAX_PDF_DOWNLOAD_BYTES:
-            raise ValueError("원격 파일 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
+        declared_len: int | None = None
+        if cl_hdr is not None:
+            cl_s = cl_hdr.strip()
+            if cl_s.isascii() and cl_s.isdigit():
+                declared_len = int(cl_s)
+                if declared_len > MAX_PDF_DOWNLOAD_BYTES:
+                    raise ValueError("원격 파일 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
         first_chunk = resp.read(8192)
         if first_chunk.startswith(b"%PDF-") or b"%PDF-" in first_chunk[:1024]:
             idx = first_chunk.find(b"%PDF-")
+            exp_pdf_len = (declared_len - idx) if (declared_len is not None and declared_len >= idx) else None
 
             def _stream_gen():
                 yield first_chunk[idx:]
@@ -1444,7 +1406,7 @@ def _try_http_pdf_download(
                         break
                     yield buf
 
-            _write_private_bytes_atomic(dest, _stream_gen())
+            _write_private_bytes_atomic(dest, _stream_gen(), expected_length=exp_pdf_len)
             return (True, final_u, "")
         rest = resp.read(512_000)
         return (False, final_u, (first_chunk + rest).decode("utf-8", "ignore"))

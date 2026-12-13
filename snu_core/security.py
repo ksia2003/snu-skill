@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import os
 import re
 import socket
 import ssl
@@ -34,14 +35,32 @@ _SAFE_MEDIA_REL_RE = re.compile(
     r"(?:pdf|png|jpg|jpeg|pptx|ppt|docx|doc|xlsx|xls|csv|txt|md|hwp|hwpx|ipynb|py|zip))$",
     re.I,
 )
-_WINDOWS_BAD_PATH_RE = re.compile(r"(^\\\\|^[A-Za-z]:|[\x00-\x1f]|:(?!//))")
+_WINDOWS_BAD_PATH_RE = re.compile(r"(^\\\\|^//|^[A-Za-z]:|[\x00-\x1f]|:(?!//))")
 _WINDOWS_RESERVED_STEMS = {
     "CON",
     "PRN",
     "AUX",
     "NUL",
-    *{f"COM{i}" for i in range(1, 10)},
-    *{f"LPT{i}" for i in range(1, 10)},
+    "CONIN$",
+    "CONOUT$",
+    "CLOCK$",
+    *{f"COM{i}" for i in range(0, 10)},
+    *{f"LPT{i}" for i in range(0, 10)},
+    "COM\u00b9",
+    "COM\u00b2",
+    "COM\u00b3",
+    "LPT\u00b9",
+    "LPT\u00b2",
+    "LPT\u00b3",
+}
+_SENSITIVE_REDIRECT_HEADERS = {
+    "authorization",
+    "cookie",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "referer",
+    "origin",
+    "proxy-authorization",
 }
 
 
@@ -55,9 +74,23 @@ class SecurityPolicyError(PermissionError):
 
 def _has_windows_reserved_segment(rel_or_name: str) -> bool:
     for seg in re.split(r"[/\\]", rel_or_name):
-        stem = seg.split(".", 1)[0].strip().upper()
+        stem = seg.split(".", 1)[0].rstrip(" .").upper()
         if stem in _WINDOWS_RESERVED_STEMS:
             return True
+    return False
+
+
+def _is_bad_local_win_or_unc_path(raw: str) -> bool:
+    s = (raw or "").strip()
+    if not s:
+        return True
+    if s.startswith(("\\\\", "//")) or any(ord(ch) < 32 for ch in s):
+        return True
+    if _has_windows_reserved_segment(s):
+        return True
+    tail = s[2:] if re.match(r"^[A-Za-z]:[/\\]", s) else s
+    if ":" in tail:
+        return True
     return False
 
 
@@ -189,26 +222,46 @@ class SafeHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
 
 
+def _normalized_origin(url: str) -> tuple[str, str, int]:
+    p = urllib.parse.urlparse(url)
+    sch = p.scheme.lower()
+    host = (p.hostname or "").lower().rstrip(".")
+    port = p.port or (443 if sch == "https" else 80)
+    return (sch, host, port)
+
+
+def _req_has_header_ci(req: urllib.request.Request, lower_names: set[str]) -> bool:
+    for hdr_dict in (req.headers, req.unredirected_hdrs):
+        for k in hdr_dict:
+            if k.lower() in lower_names:
+                return True
+    return False
+
+
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Validates every redirect target against SSRF and strips credentials across origins."""
+    """Validates every redirect target against SSRF, blocks auth downgrades, and strips cross-origin secrets."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         abs_new = urllib.parse.urljoin(req.full_url, newurl)
         validate_external_url(abs_new)
+        old_orig = _normalized_origin(req.full_url)
+        new_orig = _normalized_origin(abs_new)
+        if old_orig[0] == "https" and new_orig[0] != "https" and _req_has_header_ci(req, {"authorization"}):
+            raise SecurityPolicyError("인증 토큰이 포함된 요청은 비보안 http:// 주소로 리디렉션할 수 없어.")
         new_req = super().redirect_request(req, fp, code, msg, headers, abs_new)
         if new_req is None:
             return None
-        old_origin = urllib.parse.urlparse(req.full_url)[:2]
-        new_origin = urllib.parse.urlparse(abs_new)[:2]
-        if old_origin != new_origin:
-            for sensitive in ("Authorization", "authorization", "Cookie", "cookie"):
-                new_req.headers.pop(sensitive, None)
-                new_req.unredirected_hdrs.pop(sensitive, None)
+        if old_orig != new_orig:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for k in [hk for hk in hdr_dict if hk.lower() in _SENSITIVE_REDIRECT_HEADERS]:
+                    hdr_dict.pop(k, None)
         return new_req
 
 
 def build_safe_opener(*extra_handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
+    """Build DNS-pinned opener with implicit OS/environment proxies disabled (prevents Bearer proxy leaks)."""
     return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
         SafeHTTPHandler(),
         SafeHTTPSHandler(),
         SafeRedirectHandler(),
@@ -284,8 +337,8 @@ def resolve_pdf_input_target(target: str, *, allow_arbitrary_local: bool = False
         return None
 
     # Local CLI mode (`allow_arbitrary_local=True`)
-    if t.startswith("\\\\") or _has_windows_reserved_segment(t):
-        raise SecurityPolicyError("네트워크 공유(UNC) 또는 예약 장치 경로는 지원하지 않아.")
+    if _is_bad_local_win_or_unc_path(t):
+        raise SecurityPolicyError("네트워크 공유(UNC), 대체 데이터 스트림, 또는 예약 장치 경로는 지원하지 않아.")
     cand = Path(t).expanduser()
     if cand.exists():
         if paths._is_link_or_junction(cand):
@@ -314,8 +367,8 @@ def validate_cli_attachment_output_path(
     *,
     allowed_exts: tuple[str, ...] = paths.SAFE_SERVABLE_DOWNLOAD_EXTS,
 ) -> Path:
-    if out_path.strip().startswith("\\\\") or _has_windows_reserved_segment(out_path):
-        raise SecurityPolicyError("네트워크 공유(UNC) 또는 예약 장치 경로에는 저장할 수 없어.")
+    if _is_bad_local_win_or_unc_path(out_path):
+        raise SecurityPolicyError("네트워크 공유(UNC), 대체 데이터 스트림, 또는 예약 장치 경로에는 저장할 수 없어.")
     cand = Path(out_path).expanduser()
     if cand.exists() and paths._is_link_or_junction(cand):
         raise SecurityPolicyError("심볼릭 링크 경로에는 덮어쓸 수 없어.")
@@ -334,41 +387,54 @@ def validate_cli_attachment_output_path(
 
 
 def validate_cli_pdf_output_path(out_path: str) -> Path:
-    if out_path.strip().startswith("\\\\") or _has_windows_reserved_segment(out_path):
-        raise SecurityPolicyError("네트워크 공유(UNC) 또는 예약 장치 경로에는 저장할 수 없어.")
-    cand = Path(out_path).expanduser()
-    if cand.exists() and paths._is_link_or_junction(cand):
-        raise SecurityPolicyError("심볼릭 링크 경로에는 덮어쓸 수 없어.")
-    resolved = cand.resolve()
-    if resolved.suffix.lower() != ".pdf":
-        raise SecurityPolicyError("저장 파일 경로는 반드시 `.pdf` 확장자여야 해.")
-    for part in resolved.parts:
-        if part.startswith(".") and part not in (".", ".."):
-            raise SecurityPolicyError("숨김 폴더나 설정 파일 경로에는 저장할 수 없어.")
-    data_root = paths.get_data_dir()
-    dl_root = paths.downloads_dir()
-    if resolved.is_relative_to(data_root) and not resolved.is_relative_to(dl_root):
-        raise SecurityPolicyError("인증 데이터 폴더 내부에는 직접 저장할 수 없어.")
-    return resolved
+    return validate_cli_attachment_output_path(out_path, allowed_exts=(".pdf",))
+
+
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"([?&](?:token|key|sig|pds_handle|ticket|jwt|session|access_token|verifier|authenticity_token|csrf_token|code|state)=)[^&\s#\"'<>]+",
+    re.I,
+)
 
 
 def sanitize_url_for_remote(url: str) -> str:
     """Strip sensitive session/token/verifier query parameters from URLs returned to remote connectors."""
     if not url:
         return ""
-    return re.sub(
-        r"([?&](?:token|key|sig|pds_handle|ticket|jwt|session|access_token|verifier|authenticity_token|csrf_token|code|state)=)[^&\s#]+",
-        r"\1<redacted>",
-        str(url),
-        flags=re.I,
-    )
+    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1<redacted>", str(url))
+
+
+def sanitize_urls_in_text(text: str) -> str:
+    """Redact sensitive query parameters inside any URLs embedded in plain text or labels."""
+    if not text:
+        return ""
+    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1<redacted>", str(text))
 
 
 def sanitize_error_text(text: str) -> str:
-    """Redact local filesystem paths and query tokens from remote error responses."""
-    s = sanitize_url_for_remote(str(text or ""))
-    s = re.sub(r"(/[A-Za-z0-9가-힣._\-\[\]()]+){2,}", "<local-path>", s)
-    s = re.sub(r"[A-Za-z]:\\[A-Za-z0-9가-힣._\-\\\[\]()]+", "<local-path>", s)
+    """Redact local filesystem paths (including macOS/Windows paths with spaces) and query tokens."""
+    s = sanitize_urls_in_text(str(text or ""))
+    for known_p in (
+        str(paths._real_user_home()),
+        os.environ.get("SNU_DATA_DIR", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("XDG_DATA_HOME", ""),
+    ):
+        kp = (known_p or "").strip()
+        if len(kp) > 3 and kp in s:
+            s = s.replace(kp, "<local-path>")
+    # Windows drive / UNC paths (allowing single spaces inside folder/account names)
+    s = re.sub(
+        r"(?:[A-Za-z]:\\|\\\\)[A-Za-z0-9가-힣._\-\\\[\]()]+(?: [A-Za-z0-9가-힣._\-\\\[\]()]+)*",
+        "<local-path>",
+        s,
+    )
+    # POSIX multi-segment paths (allowing single spaces inside folder/account names like `Application Support`)
+    s = re.sub(
+        r"(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
+        "<local-path>",
+        s,
+    )
+    s = re.sub(r"(?:<local-path>[/\\]?)+", "<local-path>", s)
     return s[:400]
 
 
@@ -396,12 +462,16 @@ def validate_tool_arguments(schema: dict[str, Any], arguments: Any) -> dict[str,
 
     validated: dict[str, Any] = {}
     for key, pspec in props.items():
-        if key not in arguments or arguments[key] is None:
+        if key not in arguments:
             if "default" in pspec:
                 validated[key] = pspec["default"]
             continue
         val = arguments[key]
         expected_type = pspec.get("type")
+        if val is None:
+            raise InputValidationError(
+                f"'{key}' 인자에는 null 값을 사용할 수 없어(생략하거나 {expected_type} 값을 지정해 줘)."
+            )
 
         if expected_type == "boolean":
             if not isinstance(val, bool):

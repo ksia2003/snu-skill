@@ -38,6 +38,7 @@ from .. import paths, security
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _BROWSER_LOCK = threading.RLock()
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_WS_HANDSHAKE_BYTES = 16_384
 MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024
 
@@ -458,7 +459,7 @@ class LocalCDPBrowserAdapter:
     @staticmethod
     def _cdp_alive(port: int) -> bool:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.2) as r:
+            with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/json/version", timeout=1.2) as r:
                 return r.status == 200
         except Exception:
             return False
@@ -638,7 +639,7 @@ class LocalCDPBrowserAdapter:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/json/new?about:blank", method=method
                 )
-                with urllib.request.urlopen(req, timeout=5) as r:
+                with _LOOPBACK_OPENER.open(req, timeout=5) as r:
                     return json.loads(r.read().decode("utf-8"))
             except Exception:
                 continue
@@ -648,7 +649,7 @@ class LocalCDPBrowserAdapter:
         if not port or not target_id:
             return
         try:
-            with urllib.request.urlopen(
+            with _LOOPBACK_OPENER.open(
                 f"http://127.0.0.1:{port}/json/close/{target_id}", timeout=3
             ):
                 pass
@@ -657,7 +658,7 @@ class LocalCDPBrowserAdapter:
 
     def _resolve_page_ws_url(self) -> str:
         port = self._ensure_started()
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
+        with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
             targets = json.loads(r.read().decode("utf-8"))
         pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
 
