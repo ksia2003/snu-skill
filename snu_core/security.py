@@ -1070,7 +1070,7 @@ _QUOTE_CLOSE_DELIMS = frozenset({",", ";", ":", ".", "!", "?", ")", "]", "}", ">
 _QUOTE_OPEN_PREFIX_DELIMS = frozenset({"(", "[", "{", "<", ":", ",", ";"})
 _TIGHT_OPEN_AFTER_EQ_DELIMS = frozenset({">", ")", "]", "}"})
 _QUOTE_PAIR_COUNT_BONUS = 6
-_UNMATCHED_SECRET_PENALTY = 20
+_UNMATCHED_SECRET_PENALTY = 24
 
 
 def _match_key_before_quote(s: str) -> re.Match[str] | None:
@@ -1188,8 +1188,8 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
         return line, False
 
     if m_cnt == 1:
-        op = q_pos[0]
-        if is_secret[0] and op + 1 < n and not line[op + 1].isspace() and line[op + 1] not in _QUOTE_CLOSE_DELIMS:
+        if is_secret[0]:
+            op = q_pos[0]
             tag_lt = line.find("<", op + 1)
             end_p = tag_lt if tag_lt >= 0 else n
             return f"{line[:key_starts[0]]}{canon_keys[0]}=<redacted>{line[end_p:]}", True
@@ -1209,6 +1209,17 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
             nxt_same[idx] = last_sq
             last_sq = idx
 
+    prev_same = [-1] * m_cnt
+    prev_dq = -1
+    prev_sq = -1
+    for idx in range(m_cnt):
+        if q_ch[idx] == '"':
+            prev_same[idx] = prev_dq
+            prev_dq = idx
+        else:
+            prev_same[idx] = prev_sq
+            prev_sq = idx
+
     aff_arr = [0] * m_cnt
     for idx in range(m_cnt):
         j = nxt_same[idx]
@@ -1223,11 +1234,11 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
 
         if is_secret[idx]:
             if cp == op + 1:
-                o_sc = 10
+                o_sc = 12
             elif not op_next.isspace():
-                o_sc = 8 if op_next in _TIGHT_OPEN_AFTER_EQ_DELIMS else 10
+                o_sc = 10 if op_next in _TIGHT_OPEN_AFTER_EQ_DELIMS else 12
             else:
-                o_sc = 8
+                o_sc = 10
         elif has_eq[idx]:
             if cp == op + 1:
                 o_sc = 6
@@ -1251,6 +1262,15 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
                 else:
                     o_sc = -6
 
+        empty_before_next_secret = (
+            op_next.isspace()
+            and is_secret[j]
+            and (
+                j > idx + 1
+                or line[op + 1 : key_starts[j]].strip() == ""
+                or (nxt_same[j] < 0 and cp_next not in ("", "<"))
+            )
+        )
         glued_secret_next = (
             op_next.isspace()
             and is_secret[j]
@@ -1262,19 +1282,45 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
             c_sc = 4 if (cp_next == "" or cp_next.isspace() or cp_next in _QUOTE_CLOSE_DELIMS) else 1
         else:
             if cp_next == "" or cp_next.isspace() or cp_next in _QUOTE_CLOSE_DELIMS:
-                c_sc = 4 if not cp_prev.isspace() else (3 if (is_secret[idx] and not op_next.isspace()) else 1)
-                if op_next.isspace() and is_secret[j]:
-                    c_sc -= 10 if has_eq[idx] else 3
+                if not cp_prev.isspace():
+                    c_sc = 5 if is_secret[idx] else 4
+                elif is_secret[idx]:
+                    c_sc = 3 if not op_next.isspace() else 2
+                else:
+                    c_sc = 1
+                if empty_before_next_secret:
+                    c_sc = -20
+                elif op_next.isspace() and is_secret[j]:
+                    if is_secret[idx]:
+                        prev_i = prev_same[idx]
+                        prev_glued_open = prev_i >= 0 and (q_pos[prev_i] + 1 < n and not line[q_pos[prev_i] + 1].isspace())
+                        c_sc -= 10 if (canon_keys[idx] == canon_keys[j] or prev_glued_open) else 3
+                    else:
+                        c_sc -= 3
             else:
-                if glued_secret_next:
+                if empty_before_next_secret or glued_secret_next:
                     c_sc = -20
                 else:
                     c_sc = (-2 if is_secret[idx] else -6) if cp_prev.isspace() else -1
 
         raw_aff = o_sc + c_sc
-        if is_secret[idx] and raw_aff <= 0 and not glued_secret_next:
+        if is_secret[idx] and raw_aff <= 0 and not glued_secret_next and not empty_before_next_secret:
             raw_aff = 2
-        aff_arr[idx] = (_QUOTE_PAIR_COUNT_BONUS + raw_aff) if raw_aff > 0 else 0
+
+        if raw_aff <= 0:
+            aff_arr[idx] = 0
+        elif (
+            is_secret[idx]
+            and op_next != ""
+            and op_next.isspace()
+            and cp_prev.isspace()
+            and (cp_next == "" or cp_next.isspace() or cp_next in _QUOTE_CLOSE_DELIMS)
+        ):
+            aff_arr[idx] = 17
+        elif not is_secret[idx] and op_next != "" and op_next.isspace():
+            aff_arr[idx] = raw_aff
+        else:
+            aff_arr[idx] = _QUOTE_PAIR_COUNT_BONUS + raw_aff
 
     memo_range: dict[tuple[int, int], tuple[int, list[Any]]] = {}
 
@@ -1332,12 +1378,15 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
 
     unclosed_tails: list[tuple[int, int, str]] = []
     for idx in range(m_cnt):
-        if is_secret[idx] and idx not in matched_indices and nxt_same[idx] < 0:
+        if is_secret[idx] and idx not in matched_indices:
             op = q_pos[idx]
-            if op + 1 < n and not line[op + 1].isspace() and line[op + 1] not in _QUOTE_CLOSE_DELIMS:
+            j = nxt_same[idx]
+            if j >= 0:
+                end_p = q_pos[j] + 1
+            else:
                 tag_lt = line.find("<", op + 1)
                 end_p = tag_lt if tag_lt >= 0 else n
-                unclosed_tails.append((key_starts[idx], end_p, canon_keys[idx]))
+            unclosed_tails.append((key_starts[idx], end_p, canon_keys[idx]))
 
     def emit_pairs(span_start: int, span_end: int, pairs: list[Any]) -> tuple[str, bool]:
         if not pairs and not unclosed_tails:

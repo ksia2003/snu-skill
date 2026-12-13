@@ -2592,7 +2592,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
             ),
             (
                 '<p>예시 "password=" stray " https://example.org/?password="TEST_SECRET SECOND_SECRET"</p>',
-                '예시 "password=<redacted>" stray " https://example.org/?password=<redacted>',
+                '예시 "password=<redacted> https://example.org/?password=<redacted>',
             ),
             (
                 '<p>stray " monitor password="TEST_SECRET SECOND_SECRET" stray2 "</p>',
@@ -2781,6 +2781,85 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 base_url="https://example.org",
             )
             self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r19_m19_01_url_adjacent_stray_quote_with_both_leading_and_trailing_space_secret_redacted(self) -> None:
+        """Stage 2 Round 19 M19-01: `stray \"https://.../?password=\" TEST SECRET \"` redacts completely (double & single quotes)."""
+        for html_in, expected in (
+            (
+                '<p>stray "https://example.org/?password=" TEST_SECRET SECOND_SECRET "</p>',
+                'stray "https://example.org/?password=<redacted>',
+            ),
+            (
+                "<p>stray 'https://example.org/?password=' TEST_SECRET SECOND_SECRET '</p>",
+                "stray 'https://example.org/?password=<redacted>",
+            ),
+            (
+                '<p>"앞문구" stray "https://example.org/?password=" TEST_SECRET SECOND_SECRET "</p>',
+                '"앞문구" stray "https://example.org/?password=<redacted>',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r19_m19_02_sensitive_key_inside_secret_value_between_front_and_back_stray_quotes_redacted(self) -> None:
+        """Stage 2 Round 19 M19-02: `stray \" password=\" TEST TOKEN=\" 다음 \"` and URL-combined variant redact completely."""
+        for html_in, expected in (
+            (
+                '<p>stray " password=" TEST_SECRET TOKEN=" 다음 "</p>',
+                'stray " password=<redacted> 다음 "',
+            ),
+            (
+                '<p>stray " monitor password=" TEST_SECRET=" 다음 "</p>',
+                'stray " monitor password=<redacted> 다음 "',
+            ),
+            (
+                '<p>stray "https://example.org/?password=" TEST_SECRET=" 다음 "</p>',
+                'stray "https://example.org/?password=<redacted> 다음 "',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r19_m19_03_unclosed_secret_starting_with_whitespace_or_punctuation_redacted(self) -> None:
+        """Stage 2 Round 19 M19-03: unclosed secrets starting with space or `!`/punctuation redact completely."""
+        for html_in, expected in (
+            (
+                '<p>password=" TEST_SECRET SECOND_SECRET</p>',
+                'password=<redacted>',
+            ),
+            (
+                "<p>password=' TEST_SECRET SECOND_SECRET</p>",
+                "password=<redacted>",
+            ),
+            (
+                '<p>password="!TEST_SECRET SECOND_SECRET</p>',
+                'password=<redacted>',
+            ),
+            (
+                "<p>password='!TEST_SECRET SECOND_SECRET</p>",
+                "password=<redacted>",
+            ),
+            (
+                '<p>password="FIRST_SECRET "다음 password=" SECOND_SECRET</p>',
+                'password=<redacted> password=<redacted>',
+            ),
+            (
+                "<p>password='FIRST_SECRET '다음 password=' SECOND_SECRET</p>",
+                "password=<redacted> password=<redacted>",
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+            self.assertNotIn("SECRET", security.sanitize_urls_in_text(html_in))
 
 
 if __name__ == "__main__":
