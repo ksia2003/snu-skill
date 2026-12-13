@@ -1,11 +1,13 @@
 """
 Unified Tool Registry (`snu_core.registry`).
 
-Hardened after Opus & Astra review:
+Hardened in Round 2:
+- Three-tier access control (`access_tier`: `"public"`, `"personal-read"`, `"full"`):
+  - `public`: unauthenticated public catalog/hours/facilities/proxy tools ONLY (zero personal data).
+  - `personal-read`: adds personal loan status & authenticated PDF/web viewing (no mutations).
+  - `full`: adds interactive auth save/login, loan renewal, hold submission, and request cancellation.
 - Removed `out_path` from remote `library_download` schema (no arbitrary remote file writes).
 - Remote PDF tools (`library_pdf_toc`, `library_pdf_view`) enforce `allow_arbitrary_local=False`.
-- `auth_login` runs non-blocking (`wait_for_completion=False`) so MCP/HTTP clients never time out.
-- Strict integer bounds (`minimum`, `maximum`) and MCP tool annotations (`readOnlyHint`, `destructiveHint`).
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import auth, library
+
+ACCESS_MODES = ("public", "personal-read", "full")
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,15 @@ class ToolSpec:
     returns_images: bool = False
     read_only: bool = True
     destructive: bool = False
+    access_tier: str = "personal-read"  # "public" | "personal-read" | "full"
+
+
+def is_tool_allowed_in_mode(spec: ToolSpec, access_mode: str) -> bool:
+    if access_mode == "public":
+        return spec.access_tier == "public"
+    if access_mode == "personal-read":
+        return spec.access_tier in ("public", "personal-read")
+    return True
 
 
 TOOLS: list[ToolSpec] = [
@@ -36,6 +49,7 @@ TOOLS: list[ToolSpec] = [
         schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _a: auth.auth_status(),
         read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="auth_login",
@@ -47,7 +61,7 @@ TOOLS: list[ToolSpec] = [
                 "target_url": {
                     "type": "string",
                     "maxLength": 1024,
-                    "description": "로그인 후 이동할 서울대 공식 URL (생략 시 도서관 내 서재)",
+                    "description": "로그인 후 이동할 서울대 공식 https URL (생략 시 도서관 내 서재)",
                 },
                 "user_id": {
                     "type": "string",
@@ -71,14 +85,16 @@ TOOLS: list[ToolSpec] = [
             wait_for_completion=False,
         ),
         read_only=False,
+        access_tier="full",
     ),
     ToolSpec(
         name="auth_save",
         summary="브라우저 로그인 세션 저장 및 검증",
-        description="열려 있는 브라우저에서 서울대 통합 로그인 완료 상태를 확인하고 쿠키와 세션을 안전하게 저장합니다.",
+        description="열려 있는 브라우저에서 서울대 통합 로그인 완료 상태를 확인하고 서버 검증 후 세션을 저장합니다.",
         schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _a: auth.auth_save(),
         read_only=False,
+        access_tier="full",
     ),
     ToolSpec(
         name="library_search",
@@ -116,6 +132,7 @@ TOOLS: list[ToolSpec] = [
             available_only=a.get("available_only", False),
         ),
         read_only=True,
+        access_tier="public",
     ),
     ToolSpec(
         name="library_resolve",
@@ -131,6 +148,7 @@ TOOLS: list[ToolSpec] = [
         },
         handler=lambda a: library.library_resolve(a["target"]),
         read_only=True,
+        access_tier="public",
     ),
     ToolSpec(
         name="library_domestic",
@@ -156,6 +174,7 @@ TOOLS: list[ToolSpec] = [
             limit=a.get("limit", 5),
         ),
         read_only=True,
+        access_tier="public",
     ),
     ToolSpec(
         name="library_hours",
@@ -170,6 +189,7 @@ TOOLS: list[ToolSpec] = [
         },
         handler=lambda a: library.library_hours(branch=a.get("branch", "")),
         read_only=True,
+        access_tier="public",
     ),
     ToolSpec(
         name="library_facilities",
@@ -178,6 +198,7 @@ TOOLS: list[ToolSpec] = [
         schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _a: library.library_facilities(),
         read_only=True,
+        access_tier="public",
     ),
     ToolSpec(
         name="library_status",
@@ -186,6 +207,7 @@ TOOLS: list[ToolSpec] = [
         schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _a: library.library_status(),
         read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="library_loans",
@@ -204,6 +226,7 @@ TOOLS: list[ToolSpec] = [
             limit=a.get("limit", 50),
         ),
         read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="library_renew",
@@ -223,6 +246,7 @@ TOOLS: list[ToolSpec] = [
         ),
         read_only=False,
         destructive=False,
+        access_tier="full",
     ),
     ToolSpec(
         name="library_requests",
@@ -246,6 +270,7 @@ TOOLS: list[ToolSpec] = [
         ),
         read_only=False,
         destructive=True,
+        access_tier="full",
     ),
     ToolSpec(
         name="library_hold",
@@ -265,6 +290,7 @@ TOOLS: list[ToolSpec] = [
         ),
         read_only=False,
         destructive=True,
+        access_tier="full",
     ),
     ToolSpec(
         name="library_proxy",
@@ -278,6 +304,7 @@ TOOLS: list[ToolSpec] = [
         },
         handler=lambda a: library.library_proxy(a["url"]),
         read_only=True,
+        access_tier="public",
     ),
     ToolSpec(
         name="library_download",
@@ -293,6 +320,7 @@ TOOLS: list[ToolSpec] = [
         },
         handler=lambda a: library.library_download(a["target"]),
         read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="library_pdf_toc",
@@ -319,6 +347,7 @@ TOOLS: list[ToolSpec] = [
             allow_arbitrary_local=False,
         ),
         read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="library_pdf_view",
@@ -352,6 +381,7 @@ TOOLS: list[ToolSpec] = [
         ),
         returns_images=True,
         read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="library_web_view",
@@ -386,6 +416,7 @@ TOOLS: list[ToolSpec] = [
         ),
         returns_images=True,
         read_only=True,
+        access_tier="personal-read",
     ),
 ]
 

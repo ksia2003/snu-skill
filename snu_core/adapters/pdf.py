@@ -1,26 +1,30 @@
 """
 Cross-platform PDF adapter (macOS / Windows / Linux).
 
-Hardened after Opus & Astra review:
+Hardened in Round 2:
 - Global `_PDFIUM_LOCK` serializes all `pypdfium2` calls (PDFium C library is not thread-safe).
-- Fixed `pypdfium2` v4+ bookmark API (`get_title()`, `get_dest()`) alongside legacy attributes.
-- Exact per-page text extraction (`extract_pdf_pages_text`) so non-contiguous page specs
-  like `1,4,6` only extract those exact pages.
-- Verifies `%PDF-` magic bytes, closes handles in `try/finally`, clamps DPI (72..300),
-  and isolates child `stdin=subprocess.DEVNULL` with explicit UTF-8 decoding.
+- Accurate capability reporting: checks `PIL` (`Pillow`) before advertising `pypdfium2` image
+  rendering, and reports macOS Quick Look (`qlmanage`) cover-only support separately.
+- Caps maximum rendered pixels per page (`MAX_PAGE_PIXELS = 25_000_000`) and bounds fallback
+  pure-Python regex scan bytes (`16 MB`) to prevent memory exhaustion on oversized PDFs.
+- Atomic PNG writes via `.tmp` replacement so concurrent readers never see partial files.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
 _PDFIUM_LOCK = threading.RLock()
+MAX_PAGE_PIXELS = 25_000_000        # ~5000 x 5000 pixels per page ceiling
+MAX_FALLBACK_SCAN_BYTES = 16_777_216  # 16 MB cap on pure-Python fallback header/page count scan
 
 
 def assert_valid_pdf_file(pdf_path: Path) -> None:
@@ -36,16 +40,13 @@ def _has_poppler() -> bool:
     return bool(shutil.which("pdftoppm") and shutil.which("pdfinfo"))
 
 
-def detect_pdf_capabilities() -> dict[str, bool]:
-    has_pdfium = _try_pypdfium2() is not None
-    has_poppler_render = bool(shutil.which("pdftoppm") and shutil.which("pdfinfo"))
-    has_poppler_text = bool(shutil.which("pdftotext"))
-    return {
-        "render_images": has_pdfium or has_poppler_render,
-        "extract_text": has_pdfium or has_poppler_text,
-        "engine_pdfium": has_pdfium,
-        "engine_poppler": has_poppler_render or has_poppler_text,
-    }
+def _has_pillow() -> bool:
+    try:
+        import PIL  # type: ignore  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
 
 
 def _try_pypdfium2():
@@ -55,6 +56,24 @@ def _try_pypdfium2():
         return pdfium
     except ImportError:
         return None
+
+
+def detect_pdf_capabilities() -> dict[str, bool]:
+    has_pdfium = _try_pypdfium2() is not None
+    has_pillow = _has_pillow()
+    pdfium_render = has_pdfium and has_pillow
+    has_poppler_render = _has_poppler()
+    has_poppler_text = bool(shutil.which("pdftotext"))
+    has_quicklook = sys.platform == "darwin" and bool(shutil.which("qlmanage"))
+    return {
+        "render_images": pdfium_render or has_poppler_render,
+        "render_cover_only": (not (pdfium_render or has_poppler_render)) and has_quicklook,
+        "extract_text": has_pdfium or has_poppler_text,
+        "engine_pdfium": has_pdfium,
+        "engine_pillow": has_pillow,
+        "engine_poppler": has_poppler_render or has_poppler_text,
+        "engine_quicklook": has_quicklook,
+    }
 
 
 def get_pdf_info(pdf_path: Path) -> dict[str, Any]:
@@ -107,11 +126,15 @@ def get_pdf_info(pdf_path: Path) -> dict[str, Any]:
                 return info
 
     try:
-        raw = pdf_path.read_bytes()
+        with open(pdf_path, "rb") as f:
+            raw = f.read(MAX_FALLBACK_SCAN_BYTES)
+            if size_b > MAX_FALLBACK_SCAN_BYTES:
+                f.seek(max(0, size_b - 2_097_152))
+                raw += b"\n" + f.read(2_097_152)
         counts = [int(m) for m in re.findall(rb"/Type\s*/Pages\b[^>]{0,200}?/Count\s+(\d+)", raw)]
         if counts:
             info["pages"] = max(counts)
-        else:
+        elif size_b <= MAX_FALLBACK_SCAN_BYTES:
             leaves = len(re.findall(rb"/Type\s*/Page\b(?!s)", raw))
             if leaves:
                 info["pages"] = leaves
@@ -158,7 +181,6 @@ def extract_pdf_pages_text(pdf_path: Path, pages: list[int]) -> str:
                         pass
 
     if shutil.which("pdftotext"):
-        # Group contiguous ranges so `1,4,6` only extracts 1, 4, and 6 while `1-50` runs in 1 call
         ranges: list[tuple[int, int]] = []
         for p in pages:
             if ranges and p == ranges[-1][1] + 1:
@@ -214,25 +236,39 @@ def render_pdf_pages(
 ) -> list[Path]:
     assert_valid_pdf_file(pdf_path)
     clamped_dpi = max(72, min(int(dpi), 300))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     rendered: list[Path] = []
 
     pdfium = _try_pypdfium2()
-    if pdfium is not None:
+    if pdfium is not None and _has_pillow():
         with _PDFIUM_LOCK:
             doc = None
             try:
                 doc = pdfium.PdfDocument(str(pdf_path))
-                scale = max(1.0, clamped_dpi / 72.0)
+                base_scale = max(1.0, clamped_dpi / 72.0)
                 for p in pages[:10]:
                     if 1 <= p <= len(doc):
                         page = doc[p - 1]
                         bmp = None
                         try:
-                            bmp = page.render(scale=scale)
+                            w_pt = max(1.0, float(page.get_width()))
+                            h_pt = max(1.0, float(page.get_height()))
+                            eff_scale = base_scale
+                            if (w_pt * eff_scale) * (h_pt * eff_scale) > MAX_PAGE_PIXELS:
+                                eff_scale = (MAX_PAGE_PIXELS / (w_pt * h_pt)) ** 0.5
+                            bmp = page.render(scale=eff_scale)
                             pil_img = bmp.to_pil()
                             dest = out_dir / f"p{p:04d}.png"
-                            pil_img.save(str(dest))
+                            fd, tmp_name = tempfile.mkstemp(
+                                dir=str(out_dir), prefix=f".p{p:04d}.", suffix=".png"
+                            )
+                            os.close(fd)
+                            try:
+                                pil_img.save(tmp_name, format="PNG")
+                                os.replace(tmp_name, dest)
+                            except Exception:
+                                Path(tmp_name).unlink(missing_ok=True)
+                                raise
                             rendered.append(dest)
                         finally:
                             if bmp is not None and hasattr(bmp, "close"):
@@ -254,28 +290,39 @@ def render_pdf_pages(
 
     if _has_poppler():
         for p in pages[:10]:
-            prefix = out_dir / f"p{p:04d}"
-            proc = subprocess.run(
-                [
-                    "pdftoppm",
-                    "-png",
-                    "-r",
-                    str(clamped_dpi),
-                    "-singlefile",
-                    "-f",
-                    str(p),
-                    "-l",
-                    str(p),
-                    str(pdf_path),
-                    str(prefix),
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=25,
-            )
-            dest = Path(f"{prefix}.png")
-            if proc.returncode == 0 and dest.exists():
-                rendered.append(dest)
+            fd, tmp_prefix_raw = tempfile.mkstemp(dir=str(out_dir), prefix=f".ppm{p:04d}.")
+            os.close(fd)
+            Path(tmp_prefix_raw).unlink(missing_ok=True)
+            tmp_png = Path(f"{tmp_prefix_raw}.png")
+            dest = out_dir / f"p{p:04d}.png"
+            try:
+                proc = subprocess.run(
+                    [
+                        "pdftoppm",
+                        "-png",
+                        "-r",
+                        str(clamped_dpi),
+                        "-singlefile",
+                        "-f",
+                        str(p),
+                        "-l",
+                        str(p),
+                        str(pdf_path),
+                        tmp_prefix_raw,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=25,
+                )
+                if proc.returncode == 0 and tmp_png.exists():
+                    # Guard against oversized raster output (> 25 MB single PNG)
+                    if tmp_png.stat().st_size > 25 * 1024 * 1024:
+                        tmp_png.unlink(missing_ok=True)
+                        raise ValueError("렌더링된 페이지 이미지 크기가 안전 한도를 초과했어.")
+                    os.replace(tmp_png, dest)
+                    rendered.append(dest)
+            finally:
+                tmp_png.unlink(missing_ok=True)
         if rendered:
             return rendered
 
@@ -289,7 +336,7 @@ def render_pdf_pages(
         ql_png = out_dir / f"{pdf_path.name}.png"
         if ql_png.exists():
             dest = out_dir / "p0001.png"
-            ql_png.replace(dest)
+            os.replace(ql_png, dest)
             return [dest]
 
     raise RuntimeError(

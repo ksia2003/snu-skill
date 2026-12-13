@@ -2,7 +2,13 @@
 """
 Cross-platform installer for `snu-skill` (macOS / Windows / Linux).
 
-Safely installs `snu` without deleting unrelated directories or corrupting existing MCP configs.
+Hardened in Round 2:
+- Protects existing symlinks/junctions pointing elsewhere AND existing `mcpServers.snu` entries
+  unless `--force` is explicitly passed.
+- Validates `mcpServers` JSON structure before modifying and writes atomically with `.bak` backup.
+- Copies an explicit allowlist of distribution files into a temporary directory first, then swaps
+  into place (restoring backup automatically if copy fails).
+- Registers the copied launcher path in MCP configs when `--copy` is used.
 """
 
 from __future__ import annotations
@@ -28,50 +34,107 @@ for _s in (sys.stdout, sys.stderr):
 
 REPO_ROOT = Path(__file__).resolve().parent
 LAUNCHER = REPO_ROOT / "scripts" / "snu"
+DIST_ITEMS = (
+    "SKILL.md",
+    "README.md",
+    "pyproject.toml",
+    "install.py",
+    "scripts",
+    "snu_core",
+    "references",
+    "tests",
+)
 
 
-def _link_or_copy_skill(dest: Path, *, copy_mode: bool = False, force: bool = False) -> str:
+def _is_link(p: Path) -> bool:
+    try:
+        if p.is_symlink():
+            return True
+        is_junc = getattr(p, "is_junction", None)
+        return bool(callable(is_junc) and is_junc())
+    except OSError:
+        return False
+
+
+def _stage_clean_copy(staging_dir: Path) -> None:
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    ignore_fn = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store", "*.bak*")
+    for item_name in DIST_ITEMS:
+        src = REPO_ROOT / item_name
+        if not src.exists():
+            continue
+        dst = staging_dir / item_name
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=ignore_fn)
+        else:
+            shutil.copy2(src, dst)
+    (staging_dir / ".snu-skill-managed").write_text("snu-skill\n", encoding="utf-8")
+
+
+def _link_or_copy_skill(
+    dest: Path, *, copy_mode: bool = False, force: bool = False
+) -> tuple[str, Path | None]:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    exists_or_link = dest.exists() or _is_link(dest)
 
-    # Guard 1: never delete the repository itself if cloned directly into the target skill path!
-    if dest.exists():
+    # Guard 1: never delete the repository itself if cloned directly into the target skill path
+    if exists_or_link:
         try:
             if dest.resolve() == REPO_ROOT.resolve():
-                if dest.is_symlink():
-                    return f"already linked -> {dest}"
-                return f"in-place repository detected -> {dest}"
+                if _is_link(dest) and not copy_mode:
+                    return f"already linked -> {dest}", dest / "scripts" / "snu"
+                if not _is_link(dest):
+                    return f"in-place repository detected -> {dest}", LAUNCHER
         except OSError:
             pass
 
-    if dest.is_symlink():
-        dest.unlink()
-    elif dest.exists():
         if not force:
+            kind = "symlink" if _is_link(dest) else "folder"
             return (
-                f"skipped (existing folder at {dest}; re-run with `--force` to back up and replace)"
+                f"skipped (existing {kind} at {dest}; re-run with `--force` to back up and replace)",
+                None,
             )
-        backup = dest.with_name(f"{dest.name}.bak.{int(time.time())}")
-        dest.rename(backup)
 
     if not copy_mode:
+        backup_link: Path | None = None
+        if exists_or_link:
+            backup_link = dest.with_name(f"{dest.name}.bak.{int(time.time())}")
+            dest.rename(backup_link)
         try:
             dest.symlink_to(REPO_ROOT, target_is_directory=True)
-            return f"symlinked -> {dest}"
+            return f"symlinked -> {dest}", LAUNCHER
         except OSError:
-            pass
+            if backup_link is not None and backup_link.exists() and not dest.exists():
+                backup_link.rename(dest)
+                exists_or_link = True
 
-    shutil.copytree(
-        REPO_ROOT,
-        dest,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".state"),
-    )
-    return f"copied -> {dest}"
+    # Safe staged copy -> atomic swap (restores backup on failure)
+    tmp_stage = Path(tempfile.mkdtemp(dir=str(dest.parent), prefix=f".{dest.name}.stage."))
+    backup_dir: Path | None = None
+    try:
+        stage_target = tmp_stage / "snu"
+        _stage_clean_copy(stage_target)
+        if exists_or_link:
+            backup_dir = dest.with_name(f"{dest.name}.bak.{int(time.time())}")
+            dest.rename(backup_dir)
+        stage_target.rename(dest)
+        return f"copied -> {dest}", dest / "scripts" / "snu"
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not dest.exists():
+            try:
+                backup_dir.rename(dest)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(tmp_stage, ignore_errors=True)
 
 
-def _register_mcp_json(config_path: Path) -> str:
+def _register_mcp_json(config_path: Path, *, launcher_path: Path, force: bool = False) -> str:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     data: dict = {}
-    if config_path.exists():
+    had_existing = config_path.exists()
+    if had_existing:
         raw = config_path.read_text(encoding="utf-8").strip()
         if raw:
             try:
@@ -81,12 +144,25 @@ def _register_mcp_json(config_path: Path) -> str:
                 data = parsed
             except json.JSONDecodeError as e:
                 return f"skipped (failed to parse existing {config_path}: {e}; refused to overwrite)"
-        shutil.copy2(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
+
+    if "mcpServers" in data and not isinstance(data["mcpServers"], dict):
+        return f"skipped (`mcpServers` in {config_path} is not a JSON object)"
 
     servers = data.setdefault("mcpServers", {})
+    desired_args = ["-B", str(launcher_path), "mcp"]
+    if "snu" in servers and not force:
+        cur_entry = servers["snu"]
+        if not (isinstance(cur_entry, dict) and cur_entry.get("args") == desired_args):
+            return (
+                f"skipped (existing `mcpServers.snu` in {config_path}; re-run with `--force` to replace)"
+            )
+
+    if had_existing:
+        shutil.copy2(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
+
     servers["snu"] = {
         "command": sys.executable,
-        "args": ["-B", str(LAUNCHER), "mcp"],
+        "args": desired_args,
         "env": {"PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"},
     }
 
@@ -113,7 +189,7 @@ def _claude_desktop_config() -> Path:
     return home / ".config/Claude/claude_desktop_config.json"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Install snu-skill for CLI AIs and MCP clients")
     ap.add_argument(
         "--target",
@@ -122,8 +198,8 @@ def main() -> int:
         help="설치 대상 (기본 auto: 현재 컴퓨터에 있는 AI 도구 폴더에 자동 설치)",
     )
     ap.add_argument("--copy", action="store_true", help="심볼릭 링크 대신 파일 복사로 설치")
-    ap.add_argument("--force", action="store_true", help="기존 폴더가 있을 때 .bak 백업 후 교체")
-    args = ap.parse_args()
+    ap.add_argument("--force", action="store_true", help="기존 폴더/설정이 있을 때 .bak 백업 후 교체")
+    args = ap.parse_args(argv)
 
     home = Path.home()
     skill_targets = {
@@ -135,30 +211,42 @@ def main() -> int:
     }
 
     actions: list[str] = []
+    effective_launcher = LAUNCHER
+
     if args.target in ("auto", "all", "claude", "agents", "codex", "gemini", "antigravity"):
         for key, (root_dir, skill_dest) in skill_targets.items():
             if args.target == key or args.target == "all" or (args.target == "auto" and root_dir.exists()):
-                actions.append(
-                    f"[{key}] {_link_or_copy_skill(skill_dest, copy_mode=args.copy, force=args.force)}"
+                msg, installed_launcher = _link_or_copy_skill(
+                    skill_dest, copy_mode=args.copy, force=args.force
                 )
+                actions.append(f"[{key}] {msg}")
+                if args.copy and installed_launcher is not None and installed_launcher.exists():
+                    effective_launcher = installed_launcher
 
         if args.target == "auto" and not actions:
             for key in ("claude", "agents"):
-                actions.append(
-                    f"[{key}] {_link_or_copy_skill(skill_targets[key][1], copy_mode=args.copy, force=args.force)}"
+                msg, installed_launcher = _link_or_copy_skill(
+                    skill_targets[key][1], copy_mode=args.copy, force=args.force
                 )
+                actions.append(f"[{key}] {msg}")
+                if args.copy and installed_launcher is not None and installed_launcher.exists():
+                    effective_launcher = installed_launcher
 
     if args.target in ("all", "claude-desktop"):
-        actions.append(f"[claude-desktop] {_register_mcp_json(_claude_desktop_config())}")
+        actions.append(
+            f"[claude-desktop] {_register_mcp_json(_claude_desktop_config(), launcher_path=effective_launcher, force=args.force)}"
+        )
 
     if args.target in ("all", "cursor") or (args.target == "auto" and (home / ".cursor").exists()):
-        actions.append(f"[cursor] {_register_mcp_json(home / '.cursor/mcp.json')}")
+        actions.append(
+            f"[cursor] {_register_mcp_json(home / '.cursor/mcp.json', launcher_path=effective_launcher, force=args.force)}"
+        )
 
     print("snu-skill 설치 처리 결과:")
     for line in actions:
         print(f"  - {line}")
     print("\n웹사이트 AI(Claude 웹 커스텀 커넥터 / ChatGPT Actions) 연결은 아래 명령으로 실행할 수 있어:")
-    print(f'  "{sys.executable}" -B "{LAUNCHER}" serve --port 8765')
+    print(f'  "{sys.executable}" -B "{effective_launcher}" serve --port 8765')
     return 0
 
 

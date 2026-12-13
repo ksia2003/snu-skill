@@ -1,13 +1,17 @@
 """
 Universal SNU Central Library Engine (`snu_core.library`).
 
-Hardened after Opus & Astra review:
-- Strict SSRF & SafeRedirectHandler on all outbound requests, download byte cap (80 MB),
-  and atomic `0600` `.part` writes.
-- Remote calls cannot touch arbitrary local filesystem paths or pass `out_path`.
-- Fixed multi-author `$$Q` cleaning, `DDMMYYYY` dates starting with `20`, `no_fulltext` online flag,
-  midnight-crossing library hours, exact non-contiguous `pdf-view` text pages, persistent local
-  `web-view` tab session, DoS-safe `parse_page_spec`, and strict `record_id` matching for holds.
+Hardened in Round 2:
+- DNS-pinned `security.build_safe_opener()` on all HTTP/HTTPS requests and cookie-jar downloads.
+- Cross-process `paths.browser_operation_lock()` + `ephemeral` / `reader` tab-role isolation on
+  `library_hold`, `library_download`, and `library_web_view`.
+- Browser `fetch()` streams via `ReadableStream` with a hard 20 MB byte ceiling (no `arrayBuffer`
+  pre-check OOM) and validates post-redirect `r.url` against SSRF in Python.
+- Strict `record_id` verification on BOTH direct and fallback lookups in `fetch_record_by_id`,
+  pre-click page identity check in `library_hold`, and exact new-hold matching on confirmation.
+- Accurate `ok: False` + `status: "failed"` + `error` propagation on failed `renew`, `cancel`, and `hold`.
+- Unique per-render output directories in `library_pdf_view` so concurrent renders never collide
+  or invalidate existing `mtime_ns`-bound signed URLs.
 """
 
 from __future__ import annotations
@@ -78,6 +82,8 @@ AVAIL_LABELS: dict[str, str] = {
     "no_inventory": "소장 정보 없음",
 }
 
+_SAFE_TEXT_OPENER = security.build_safe_opener()
+
 
 def _clean_single_pnx_item(item: Any) -> str:
     s = str(item or "")
@@ -143,8 +149,6 @@ def parse_due_days(date_str: str) -> tuple[str, int | None]:
         ("%d/%m/%Y", raw[:10]),
     ]
     if len(digits) == 8:
-        # Try YYYYMMDD if first 4 digits are a plausible year AND month is 01..12;
-        # also add DDMMYYYY so dates like "20012026" (20 Jan 2026) parse accurately!
         y_first = int(digits[:4])
         m_first = int(digits[4:6])
         if 1990 <= y_first <= 2100 and 1 <= m_first <= 12:
@@ -171,7 +175,6 @@ def sanitize_filename(name: str, fallback: str = "document") -> str:
     clean = re.sub(r"\s+", "_", clean).strip("._ ")
     if not clean or clean.upper().split(".")[0] in WINDOWS_RESERVED_NAMES:
         clean = fallback
-    # Cap UTF-8 byte length safely under filesystem 255-byte limits
     encoded = clean.encode("utf-8")[:120]
     clean = encoded.decode("utf-8", "ignore").strip("._ ")
     return clean or fallback
@@ -179,11 +182,10 @@ def sanitize_filename(name: str, fallback: str = "document") -> str:
 
 def _safe_http_get_text(url: str, timeout: int = 12) -> tuple[str, str]:
     security.validate_external_url(url)
-    opener = urllib.request.build_opener(security.SafeRedirectHandler())
     req = urllib.request.Request(
         url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
     )
-    with opener.open(req, timeout=timeout) as resp:
+    with _SAFE_TEXT_OPENER.open(req, timeout=timeout) as resp:
         final_u = resp.geturl()
         body = resp.read(2_000_000).decode("utf-8", "ignore")
         return final_u, body
@@ -301,6 +303,8 @@ def parse_doc_entry(doc: dict[str, Any], tab: str, scope: str) -> dict[str, Any]
 
 def fetch_record_by_id(record_id: str, *, strict: bool = False) -> dict[str, Any] | None:
     rid = record_id.strip()
+    if not rid:
+        return None
     is_pc = rid.startswith("TN_")
     ctx = "PC" if is_pc else "L"
     tab = "articles" if is_pc else "all"
@@ -313,7 +317,9 @@ def fetch_record_by_id(record_id: str, *, strict: bool = False) -> dict[str, Any
         doc = auth.guest_primo_call(direct_url)
         if isinstance(doc, dict) and doc.get("pnx"):
             doc.setdefault("context", ctx)
-            return parse_doc_entry(doc, tab, scope)
+            parsed = parse_doc_entry(doc, tab, scope)
+            if (not strict) or parsed.get("record_id") == rid:
+                return parsed
     except Exception:
         pass
 
@@ -388,7 +394,13 @@ def library_search(
 
 
 def _to_snu_proxy_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
+    """Build SNU N2S off-campus proxy URL.
+
+    Note: `libproxy.snu.ac.kr/link.n2s?url=` reads the raw query tail after `url=` and
+    double-encodes `%3A` if `://` is pre-quoted; we normalize unsafe characters/whitespace
+    while keeping RFC-3986 URL delimiters intact and placing `#fragment` at the end.
+    """
+    parsed = urllib.parse.urlsplit(url.strip())
     host = (parsed.hostname or "").lower()
     if (
         host == "libproxy.snu.ac.kr"
@@ -396,8 +408,11 @@ def _to_snu_proxy_url(url: str) -> str:
         or host.endswith(".snu.ac.kr")
         or host in ("arxiv.org", "www.arxiv.org", "doaj.org", "www.doaj.org")
     ):
-        return url
-    return f"{PROXY_PREFIX}{url}"
+        return url.strip()
+    no_frag = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+    normalized = urllib.parse.quote(no_frag, safe=":/?&=%+@~-._!$'()*,;")
+    frag_suffix = f"#{urllib.parse.quote(parsed.fragment, safe=':@/-._~!$&\'()*+,;=')}" if parsed.fragment else ""
+    return f"{PROXY_PREFIX}{normalized}{frag_suffix}"
 
 
 def library_resolve(target: str) -> dict[str, Any]:
@@ -490,7 +505,7 @@ def library_domestic(
                         titles.append(entry)
             results["bookcube"] = {"search_url": u, "items": titles[:clamped_limit]}
         except Exception as e:
-            results["bookcube"] = {"search_url": u, "error": str(e), "items": []}
+            results["bookcube"] = {"search_url": u, "error": security.sanitize_error_text(str(e)), "items": []}
 
     if platform in ("all", "yes24"):
         u = f"https://snu.yes24library.com/search/?srch_order=total&src_key={enc}"
@@ -509,7 +524,7 @@ def library_domestic(
                         titles.append(entry)
             results["yes24"] = {"search_url": u, "items": titles[:clamped_limit]}
         except Exception as e:
-            results["yes24"] = {"search_url": u, "error": str(e), "items": []}
+            results["yes24"] = {"search_url": u, "error": security.sanitize_error_text(str(e)), "items": []}
 
     if platform in ("all", "kyobo"):
         search_u = f"https://snu.dkyobobook.co.kr/search/searchList.ink?schTxt={enc}"
@@ -525,12 +540,31 @@ def library_domestic(
             ]
             results["kyobo"] = {"search_url": search_u, "items": k_items[:clamped_limit]}
         except Exception as e:
-            results["kyobo"] = {"search_url": search_u, "error": str(e), "items": []}
+            results["kyobo"] = {"search_url": search_u, "error": security.sanitize_error_text(str(e)), "items": []}
 
     return {"ok": True, "query": kw, "platforms": results}
 
 
-def _check_room_open_status(open_t: str, close_t: str, cur_hhmm: int) -> str:
+def _check_room_open_status(
+    open_t: str,
+    close_t: str,
+    cur_hhmm: int,
+    *,
+    prev_open_t: str | None = None,
+    prev_close_t: str | None = None,
+) -> str:
+    # Early-morning carryover from yesterday's midnight-crossing shift (e.g. 07:00 - 02:00)
+    p_open = open_t if prev_open_t is None else prev_open_t
+    p_close = close_t if prev_close_t is None else prev_close_t
+    if p_open and p_close and p_open != "-" and p_close != "-":
+        try:
+            pst = int(p_open.replace(":", ""))
+            pen = int(p_close.replace(":", ""))
+            if pst > pen and cur_hhmm <= pen:
+                return "운영 중"
+        except ValueError:
+            pass
+
     if not open_t or not close_t or open_t == "-" or close_t == "-":
         return "휴실/안내확인"
     if open_t == "00:00" and close_t in ("00:00", "24:00"):
@@ -540,8 +574,8 @@ def _check_room_open_status(open_t: str, close_t: str, cur_hhmm: int) -> str:
         en = int(close_t.replace(":", ""))
         if st <= en:
             return "운영 중" if st <= cur_hhmm <= en else "운영 종료"
-        # Midnight-crossing window (e.g. 07:00 - 02:00 next day)
-        return "운영 중" if (cur_hhmm >= st or cur_hhmm <= en) else "운영 종료"
+        # Today's midnight-crossing shift is open today once `cur_hhmm >= st`
+        return "운영 중" if cur_hhmm >= st else "운영 종료"
     except ValueError:
         return "안내확인"
 
@@ -556,6 +590,9 @@ def library_hours(*, branch: str = "") -> dict[str, Any]:
     branches_out: list[dict[str, Any]] = []
     now_kst = dt.datetime.now(KST)
     cur_hhmm = now_kst.hour * 100 + now_kst.minute
+    # Estimate yesterday's schedule index (0=weekday, 1=Saturday, 2=Sunday/holiday)
+    prev_weekday = (now_kst.date() - dt.timedelta(days=1)).weekday()
+    prev_day_type = 1 if prev_weekday == 5 else (2 if prev_weekday == 6 else 0)
     parse_ok = False
 
     marker = "var libParams ="
@@ -584,15 +621,29 @@ def library_hours(*, branch: str = "") -> dict[str, Any]:
                 read_arr = lib.get("reading_room") or [{}]
                 arch = arch_arr[min(day_type, len(arch_arr) - 1)]
                 read = read_arr[min(day_type, len(read_arr) - 1)]
+                prev_arch = arch_arr[min(prev_day_type, len(arch_arr) - 1)]
+                prev_read = read_arr[min(prev_day_type, len(read_arr) - 1)]
                 a_open, a_close = arch.get("open", ""), arch.get("close", "")
                 r_open, r_close = read.get("open", ""), read.get("close", "")
                 branches_out.append(
                     {
                         "name": bname,
                         "archive_hours": f"{a_open} - {a_close}".strip(" -"),
-                        "archive_status": _check_room_open_status(a_open, a_close, cur_hhmm),
+                        "archive_status": _check_room_open_status(
+                            a_open,
+                            a_close,
+                            cur_hhmm,
+                            prev_open_t=prev_arch.get("open", ""),
+                            prev_close_t=prev_arch.get("close", ""),
+                        ),
                         "reading_hours": f"{r_open} - {r_close}".strip(" -"),
-                        "reading_status": _check_room_open_status(r_open, r_close, cur_hhmm),
+                        "reading_status": _check_room_open_status(
+                            r_open,
+                            r_close,
+                            cur_hhmm,
+                            prev_open_t=prev_read.get("open", ""),
+                            prev_close_t=prev_read.get("close", ""),
+                        ),
                         "tel": lib.get("tel", ""),
                         "address": lib.get("address", ""),
                         "url": lib.get("link", ""),
@@ -708,10 +759,37 @@ def library_loans(*, history: bool = False, limit: int = 50) -> dict[str, Any]:
     return {"ok": True, "type": kind, "count": len(loans), "loans": loans}
 
 
+def _extract_primo_error_message(res: Any, default_msg: str) -> str:
+    if not isinstance(res, dict):
+        return default_msg
+    for key in ("error", "message", "reply-text", "errorMessage"):
+        val = res.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default_msg
+
+
+def _is_primo_item_renew_failed(item: dict[str, Any]) -> bool:
+    renewed_flag = str(item.get("renewed") or "").strip().upper()
+    if renewed_flag == "N":
+        return True
+    status_txt = " ".join(
+        str(item.get(k) or "") for k in ("loanstatus", "renewstatus", "message", "error")
+    ).lower()
+    if any(tok in status_txt for tok in ("not renewed", "cannot renew", "failed", "연장불가", "연장 실패", "초과")):
+        return True
+    return False
+
+
 def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any]:
     active_loans = fetch_loans("active")
     if not active_loans:
-        return {"ok": True, "message": "현재 대출 중인 도서가 없어.", "results": []}
+        return {
+            "ok": True,
+            "status": "no_active_loans",
+            "message": "현재 대출 중인 도서가 없어.",
+            "results": [],
+        }
 
     if renew_all:
         res = auth.authed_primo_call(
@@ -732,8 +810,45 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
             method="POST",
             body={"id": target_id},
         )
-    renewed_items = as_list(res.get("data", {}).get("loans"), "loan")
-    return {"ok": True, "results": renewed_items}
+
+    api_ok = (
+        isinstance(res, dict)
+        and (str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000")
+        and not res.get("error")
+    )
+    renewed_items = as_list((res.get("data") or {}) if isinstance(res, dict) else None, "loans")
+    if not renewed_items and isinstance(res, dict):
+        renewed_items = as_list((res.get("data") or {}).get("loans"), "loan")
+
+    if not api_ok or not renewed_items:
+        err = _extract_primo_error_message(
+            res, "반납 기한 연장에 실패했어(연장 불가 도서이거나 서버가 요청을 거부했어)."
+        )
+        return {
+            "ok": False,
+            "status": "failed",
+            "error": err,
+            "message": err,
+            "results": renewed_items,
+        }
+
+    succeeded = [it for it in renewed_items if not _is_primo_item_renew_failed(it)]
+    if not succeeded:
+        err = "요청한 도서가 연장되지 않았어(연장 횟수 초과 또는 예약 도서 여부 확인 필요)."
+        return {
+            "ok": False,
+            "status": "failed",
+            "error": err,
+            "message": err,
+            "results": renewed_items,
+        }
+
+    return {
+        "ok": True,
+        "status": "confirmed" if len(succeeded) == len(renewed_items) else "partial",
+        "renewed_count": len(succeeded),
+        "results": renewed_items,
+    }
 
 
 def library_requests(*, cancel_id: str = "", cancel_type: str = "hold") -> dict[str, Any]:
@@ -743,11 +858,29 @@ def library_requests(*, cancel_id: str = "", cancel_type: str = "hold") -> dict[
             method="POST",
             body={"id": cancel_id, "type": cancel_type},
         )
-        ok_cancel = str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000"
-        return {"ok": ok_cancel, "cancelled_id": cancel_id, "response": res}
+        ok_cancel = (
+            isinstance(res, dict)
+            and (str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000")
+            and not res.get("error")
+        )
+        if not ok_cancel:
+            err = _extract_primo_error_message(res, f"신청({cancel_id}) 취소에 실패했어.")
+            return {
+                "ok": False,
+                "status": "failed",
+                "cancelled_id": cancel_id,
+                "error": err,
+                "response": res,
+            }
+        return {
+            "ok": True,
+            "status": "confirmed",
+            "cancelled_id": cancel_id,
+            "response": res,
+        }
 
     res = auth.authed_primo_call("myaccount/requests?lang=ko_KR&vid=82SNU")
-    data = res.get("data", {}) or {}
+    data = (res.get("data") or {}) if isinstance(res, dict) else {}
     categories = [
         ("holds", "hold"),
         ("acqs", "acq"),
@@ -764,6 +897,37 @@ def library_requests(*, cancel_id: str = "", cancel_type: str = "hold") -> dict[
     return {"ok": True, "total": total, "requests": collected}
 
 
+def _hold_key(h: dict[str, Any]) -> str:
+    for k in ("requestid", "holdid", "id", "mmsid", "recordid"):
+        v = str(h.get(k) or "").strip()
+        if v:
+            return f"{k}:{v}"
+    return f"title:{clean_pnx_text(h.get('title'))}:{h.get('requestdate', '')}"
+
+
+def _hold_matches_record(h: dict[str, Any], rec: dict[str, Any]) -> bool:
+    rid = rec["record_id"].lower()
+    raw_blob = json.dumps(h, ensure_ascii=False).lower()
+    if rid in raw_blob:
+        return True
+    rec_title = re.sub(r"\W+", "", rec.get("title") or "").lower()
+    hold_title = re.sub(r"\W+", "", clean_pnx_text(h.get("title"))).lower()
+    if rec_title and hold_title and (rec_title[:16] in hold_title or hold_title[:16] in rec_title):
+        return True
+    return False
+
+
+def _assert_on_expected_record_page(browser: Any, expected_record_id: str) -> None:
+    cur_u = browser.get_url()
+    parsed = urllib.parse.urlparse(cur_u)
+    host = (parsed.hostname or "").lower()
+    if host not in ("snu-primo.hosted.exlibrisgroup.com", "lib.snu.ac.kr", "library.snu.ac.kr"):
+        raise RuntimeError(f"예약 화면 도메인이 예상과 달라 작업을 중단했어: {host}")
+    unquoted = urllib.parse.unquote(cur_u).lower()
+    if expected_record_id.lower() not in unquoted:
+        raise RuntimeError("현재 브라우저 탭의 도서 ID가 요청한 도서와 일치하지 않아 제출을 중단했어.")
+
+
 def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
     """Strict hold inspection & request on an exact library record_id."""
     auth.get_user_jwt(force_refresh=False)
@@ -771,85 +935,141 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
     if not rec:
         raise RuntimeError(f"정확히 일치하는 도서 ID '{record_id}'를 찾지 못했어.")
 
-    before_holds = len((library_requests().get("requests") or {}).get("holds") or [])
-    browser = get_browser_adapter(headless=True, keep_alive=False)
-    try:
-        browser.load_state(paths.browser_state_file())
-        browser.open_url(rec["url"], wait_sec=4.0)
-        js_probe = r"""
-        (() => {
-          const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
-          const found = [];
-          for (const d of docs) {
-            for (const el of d.querySelectorAll('button, a, input[type="submit"]')) {
-              const t = (el.innerText || el.value || '').trim();
-              if (/^(도서\s*)?예약(하기|\s*신청)?$|^Hold$|^Request$/i.test(t) && el.offsetParent !== null) {
-                found.push(t);
+    before_holds = (library_requests().get("requests") or {}).get("holds") or []
+    before_keys = {_hold_key(h) for h in before_holds}
+
+    with paths.browser_operation_lock():
+        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
+        try:
+            browser.load_state(paths.browser_state_file())
+            browser.open_url(rec["url"], wait_sec=4.0)
+            _assert_on_expected_record_page(browser, rec["record_id"])
+            js_probe = r"""
+            (() => {
+              const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
+              const found = [];
+              for (const d of docs) {
+                for (const el of d.querySelectorAll('button, a, input[type="submit"]')) {
+                  const t = (el.innerText || el.value || '').trim();
+                  if (/^(도서\s*)?예약(하기|\s*신청)?$|^Hold$|^Request$/i.test(t) && el.offsetParent !== null) {
+                    found.push(t);
+                  }
+                }
               }
-            }
-          }
-          return JSON.stringify(found.slice(0, 10));
-        })()
-        """
-        btns_raw = browser.eval_js(js_probe.strip())
-        buttons = json.loads(btns_raw) if isinstance(btns_raw, str) and btns_raw.startswith("[") else []
-        if not submit:
-            return {
-                "ok": True,
-                "submitted": False,
-                "holdable": bool(buttons),
-                "record_id": rec["record_id"],
-                "title": rec["title"],
-                "holdings": rec["holdings"],
-                "detected_hold_buttons": buttons,
-            }
-        if not buttons:
-            return {
-                "ok": False,
-                "submitted": False,
-                "record_id": rec["record_id"],
-                "title": rec["title"],
-                "message": "예약 가능한 버튼이 표시되지 않아(현재 서가에 대출 가능한 권수가 있거나 예약 대상 도서가 아님).",
-            }
+              return JSON.stringify(found.slice(0, 10));
+            })()
+            """
+            btns_raw = browser.eval_js(js_probe.strip())
+            buttons = (
+                json.loads(btns_raw)
+                if isinstance(btns_raw, str) and btns_raw.startswith("[")
+                else []
+            )
+            if not submit:
+                return {
+                    "ok": True,
+                    "status": "inspected",
+                    "submitted": False,
+                    "holdable": bool(buttons),
+                    "record_id": rec["record_id"],
+                    "title": rec["title"],
+                    "holdings": rec["holdings"],
+                    "detected_hold_buttons": buttons,
+                }
+            if not buttons:
+                err = "예약 가능한 버튼이 표시되지 않아(현재 서가에 대출 가능한 권수가 있거나 예약 대상 도서가 아님)."
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "submitted": False,
+                    "record_id": rec["record_id"],
+                    "title": rec["title"],
+                    "error": err,
+                    "message": err,
+                }
 
-        js_open_form = r"""
-        (() => {
-          const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
-          for (const d of docs) {
-            const btn = Array.from(d.querySelectorAll('button, a, input[type="submit"]')).find(
-              e => /^(도서\s*)?예약(하기|\s*신청)?$|^Hold$|^Request$/i.test((e.innerText || e.value || '').trim()) && e.offsetParent !== null
-            );
-            if (btn) { btn.click(); return (btn.innerText || btn.value || '').trim(); }
-          }
-          return '';
-        })()
-        """
-        step1 = str(browser.eval_js(js_open_form.strip()) or "")
-        time.sleep(2.5)
-        js_confirm = r"""
-        (() => {
-          const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
-          for (const d of docs) {
-            const btn = Array.from(d.querySelectorAll('button[type="submit"], input[type="submit"], button.md-primary')).find(
-              e => /예약|신청|제출|Send|Submit|Request/i.test((e.innerText || e.value || '').trim()) && e.offsetParent !== null
-            );
-            if (btn) { btn.click(); return (btn.innerText || btn.value || '').trim(); }
-          }
-          return '';
-        })()
-        """
-        step2 = str(browser.eval_js(js_confirm.strip()) or "")
-        time.sleep(2.0)
-        browser.save_state(paths.browser_state_file())
-    finally:
-        browser.close()
+            _assert_on_expected_record_page(browser, rec["record_id"])
+            js_open_form = r"""
+            (() => {
+              const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
+              for (const d of docs) {
+                const btn = Array.from(d.querySelectorAll('button, a, input[type="submit"]')).find(
+                  e => /^(도서\s*)?예약(하기|\s*신청)?$|^Hold$|^Request$/i.test((e.innerText || e.value || '').trim()) && e.offsetParent !== null
+                );
+                if (btn) { btn.click(); return (btn.innerText || btn.value || '').trim(); }
+              }
+              return '';
+            })()
+            """
+            step1 = str(browser.eval_js(js_open_form.strip(), mutating=True) or "")
+            if not step1:
+                err = "예약 신청 양식 열기 버튼을 누르지 못했어."
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "submitted": False,
+                    "record_id": rec["record_id"],
+                    "title": rec["title"],
+                    "error": err,
+                }
+            time.sleep(2.5)
 
-    after_holds = len((library_requests().get("requests") or {}).get("holds") or [])
-    verified = after_holds > before_holds
+            _assert_on_expected_record_page(browser, rec["record_id"])
+            js_confirm = r"""
+            (() => {
+              const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
+              for (const d of docs) {
+                const btn = Array.from(d.querySelectorAll('button[type="submit"], input[type="submit"], button.md-primary')).find(
+                  e => /예약|신청|제출|Send|Submit|Request/i.test((e.innerText || e.value || '').trim()) && e.offsetParent !== null
+                );
+                if (btn) { btn.click(); return (btn.innerText || btn.value || '').trim(); }
+              }
+              return '';
+            })()
+            """
+            step2 = str(browser.eval_js(js_confirm.strip(), mutating=True) or "")
+            if not step2:
+                err = "예약 양식의 최종 제출 버튼을 찾지 못해 신청이 완료되지 않았어."
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "submitted": False,
+                    "record_id": rec["record_id"],
+                    "title": rec["title"],
+                    "step1_clicked": step1,
+                    "error": err,
+                }
+            time.sleep(2.0)
+            browser.save_state(paths.browser_state_file())
+        finally:
+            browser.close()
+
+    verified = False
+    for attempt in range(3):
+        after_holds = (library_requests().get("requests") or {}).get("holds") or []
+        new_holds = [h for h in after_holds if _hold_key(h) not in before_keys]
+        if any(_hold_matches_record(h, rec) for h in new_holds):
+            verified = True
+            break
+        if attempt < 2:
+            time.sleep(1.5)
+
+    if verified:
+        return {
+            "ok": True,
+            "submitted": True,
+            "status": "confirmed",
+            "record_id": rec["record_id"],
+            "title": rec["title"],
+            "step1_clicked": step1,
+            "step2_clicked": step2,
+        }
+    err = "예약 제출 버튼은 눌렀으나 신청 내역에서 해당 도서의 신규 예약이 아직 확인되지 않았어. `snu library requests`로 확인해 줘."
     return {
-        "ok": verified,
-        "submitted": verified,
-        "status": "confirmed" if verified else "unverified_check_requests",
+        "ok": False,
+        "submitted": True,
+        "status": "pending_verification",
+        "error": err,
         "record_id": rec["record_id"],
         "title": rec["title"],
         "step1_clicked": step1,
@@ -898,9 +1118,7 @@ def _build_cookie_opener() -> urllib.request.OpenerDirector:
                 )
         except Exception:
             pass
-    return urllib.request.build_opener(
-        urllib.request.HTTPCookieProcessor(jar), security.SafeRedirectHandler()
-    )
+    return security.build_safe_opener(urllib.request.HTTPCookieProcessor(jar))
 
 
 def _normalize_known_pdf_url(url: str) -> str:
@@ -913,8 +1131,11 @@ def _normalize_known_pdf_url(url: str) -> str:
     return url
 
 
-def _extract_pdf_candidates_from_html(html: str, base_url: str) -> list[str]:
+def _extract_pdf_candidates_from_html(
+    html: str, base_url: str, *, max_candidates: int = 6
+) -> list[str]:
     candidates: list[str] = []
+    seen_raw: set[str] = set()
     for pat in (
         r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']',
         r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']citation_pdf_url["\']',
@@ -925,15 +1146,20 @@ def _extract_pdf_candidates_from_html(html: str, base_url: str) -> list[str]:
         r'href=["\']([^"\']*(?:/pdf/|downloadPdf|pdfDownload)[^"\']*)["\']',
     ):
         for m in re.findall(pat, html, re.I):
-            if m.startswith("javascript:"):
+            if len(candidates) >= max_candidates:
+                return candidates
+            raw_m = m.strip()
+            if not raw_m or raw_m.startswith("javascript:") or raw_m in seen_raw:
                 continue
-            u = urllib.parse.urljoin(base_url, m.strip())
+            seen_raw.add(raw_m)
+            u = urllib.parse.urljoin(base_url, raw_m)
+            if u in candidates:
+                continue
             try:
                 security.validate_external_url(u)
             except Exception:
                 continue
-            if u not in candidates:
-                candidates.append(u)
+            candidates.append(u)
     return candidates
 
 
@@ -1035,14 +1261,14 @@ def library_download(
                 found_info = {
                     "ok": True,
                     "method": "direct_http",
-                    "source_url": final_u,
+                    "source_url": security.sanitize_url_for_remote(final_u),
                     "pdf_path": str(dest),
                     "pdf_filename": dest.name,
                     **meta,
                     "title": title or meta.get("title") or dest.stem,
                 }
                 break
-            for cand in _extract_pdf_candidates_from_html(html, final_u)[:6]:
+            for cand in _extract_pdf_candidates_from_html(html, final_u, max_candidates=6):
                 if cand in visited:
                     continue
                 visited.add(cand)
@@ -1053,7 +1279,7 @@ def library_download(
                         found_info = {
                             "ok": True,
                             "method": "html_meta_http",
-                            "source_url": final_u2,
+                            "source_url": security.sanitize_url_for_remote(final_u2),
                             "pdf_path": str(dest),
                             "pdf_filename": dest.name,
                             **meta,
@@ -1068,102 +1294,128 @@ def library_download(
             continue
 
     if not found_info:
-        browser = get_browser_adapter(headless=True, keep_alive=False)
-        try:
-            browser.load_state(paths.browser_state_file())
-            for bu in (resolved["access_urls"] or resolved["direct_urls"])[:3]:
-                norm_bu = _normalize_known_pdf_url(bu)
-                security.validate_external_url(norm_bu)
-                browser.open_url(norm_bu, wait_sec=3.5)
-                cur_url = browser.get_url()
-                if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
-                    raise auth.AuthRequiredError(
-                        "교외접속/원문 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login`을 먼저 진행해 줘."
-                    )
-                find_js = r"""
-                (() => {
-                  const urls = [];
-                  const push = (u) => { if (u && !urls.includes(u)) urls.push(u); };
-                  document.querySelectorAll('meta[name="citation_pdf_url"]').forEach(m => push(m.content));
-                  document.querySelectorAll('a[href], iframe[src], embed[src]').forEach(el => {
-                    const raw = el.href || el.src || '';
-                    const txt = (el.innerText || el.title || el.getAttribute('aria-label') || '').toLowerCase();
-                    if (/\.pdf(\?|$)/i.test(raw) || /bitstreams\/.*\/download/i.test(raw) || (raw && /\bpdf\b|원문|다운로드|download full/i.test(txt))) push(raw);
-                  });
-                  return JSON.stringify({ pageTitle: document.title, curUrl: location.href, candidates: urls.slice(0, 8) });
-                })()
-                """
-                probe_raw = browser.eval_js(find_js.strip())
-                browser.save_state(paths.browser_state_file())
-                opener = _build_cookie_opener()
-                candidates = [cur_url]
-                if isinstance(probe_raw, str) and probe_raw.startswith("{"):
-                    parsed = json.loads(probe_raw)
-                    if not title and parsed.get("pageTitle"):
-                        title = parsed["pageTitle"]
-                    for c in parsed.get("candidates") or []:
-                        if c not in candidates:
-                            candidates.append(c)
-
-                for cand in candidates:
-                    try:
-                        security.validate_external_url(cand)
-                    except Exception:
-                        continue
-                    try:
-                        ok3, final_u3, _ = _try_http_pdf_download(opener, cand, dest, referer=cur_url)
-                        if ok3:
-                            meta = pdf.get_pdf_info(dest)
-                            found_info = {
-                                "ok": True,
-                                "method": "browser_session_http",
-                                "source_url": final_u3,
-                                "pdf_path": str(dest),
-                                "pdf_filename": dest.name,
-                                **meta,
-                                "title": title or meta.get("title") or dest.stem,
-                            }
-                            break
-                    except Exception:
-                        pass
-
-                    fetch_b64_js = f"""
-                    (async () => {{
-                      try {{
-                        const r = await fetch({json.dumps(cand)}, {{ credentials: 'include' }});
-                        const cl = parseInt(r.headers.get('content-length') || '0', 10);
-                        if (cl > 20 * 1024 * 1024) return '';
-                        const buf = await r.arrayBuffer();
-                        if (buf.byteLength < 8 || buf.byteLength > 20 * 1024 * 1024) return '';
-                        const bytes = new Uint8Array(buf);
-                        if (String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') return '';
-                        let bin = '';
-                        const chunk = 0x8000;
-                        for (let i = 0; i < bytes.length; i += chunk) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-                        return btoa(bin);
-                      }} catch {{ return ''; }}
-                    }})()
+        with paths.browser_operation_lock():
+            browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
+            try:
+                browser.load_state(paths.browser_state_file())
+                for bu in (resolved["access_urls"] or resolved["direct_urls"])[:3]:
+                    norm_bu = _normalize_known_pdf_url(bu)
+                    security.validate_external_url(norm_bu)
+                    browser.open_url(norm_bu, wait_sec=3.5)
+                    cur_url = browser.get_url()
+                    if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
+                        raise auth.AuthRequiredError(
+                            "교외접속/원문 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login`을 먼저 진행해 줘."
+                        )
+                    find_js = r"""
+                    (() => {
+                      const urls = [];
+                      const push = (u) => { if (u && !urls.includes(u)) urls.push(u); };
+                      document.querySelectorAll('meta[name="citation_pdf_url"]').forEach(m => push(m.content));
+                      document.querySelectorAll('a[href], iframe[src], embed[src]').forEach(el => {
+                        const raw = el.href || el.src || '';
+                        const txt = (el.innerText || el.title || el.getAttribute('aria-label') || '').toLowerCase();
+                        if (/\.pdf(\?|$)/i.test(raw) || /bitstreams\/.*\/download/i.test(raw) || (raw && /\bpdf\b|원문|다운로드|download full/i.test(txt))) push(raw);
+                      });
+                      return JSON.stringify({ pageTitle: document.title, curUrl: location.href, candidates: urls.slice(0, 6) });
+                    })()
                     """
-                    b64_str = browser.eval_js(fetch_b64_js.strip())
-                    if isinstance(b64_str, str) and len(b64_str) > 20:
-                        raw_bytes = base64.b64decode(b64_str)
-                        if raw_bytes.startswith(b"%PDF-"):
-                            _write_private_bytes_atomic(dest, [raw_bytes])
-                            meta = pdf.get_pdf_info(dest)
-                            found_info = {
-                                "ok": True,
-                                "method": "browser_inpage_fetch",
-                                "source_url": cand,
-                                "pdf_path": str(dest),
-                                "pdf_filename": dest.name,
-                                **meta,
-                                "title": title or meta.get("title") or dest.stem,
-                            }
-                            break
-                if found_info:
-                    break
-        finally:
-            browser.close()
+                    probe_raw = browser.eval_js(find_js.strip())
+                    browser.save_state(paths.browser_state_file())
+                    opener = _build_cookie_opener()
+                    candidates = [cur_url]
+                    if isinstance(probe_raw, str) and probe_raw.startswith("{"):
+                        parsed = json.loads(probe_raw)
+                        if not title and parsed.get("pageTitle"):
+                            title = parsed["pageTitle"]
+                        for c in parsed.get("candidates") or []:
+                            if c not in candidates:
+                                candidates.append(c)
+
+                    for cand in candidates[:6]:
+                        try:
+                            security.validate_external_url(cand)
+                        except Exception:
+                            continue
+                        try:
+                            ok3, final_u3, _ = _try_http_pdf_download(
+                                opener, cand, dest, referer=cur_url
+                            )
+                            if ok3:
+                                meta = pdf.get_pdf_info(dest)
+                                found_info = {
+                                    "ok": True,
+                                    "method": "browser_session_http",
+                                    "source_url": security.sanitize_url_for_remote(final_u3),
+                                    "pdf_path": str(dest),
+                                    "pdf_filename": dest.name,
+                                    **meta,
+                                    "title": title or meta.get("title") or dest.stem,
+                                }
+                                break
+                        except Exception:
+                            pass
+
+                        # Bounded streaming ReadableStream fetch (aborts immediately >20 MiB)
+                        fetch_stream_js = f"""
+                        (async () => {{
+                          const MAX_B = 20 * 1024 * 1024;
+                          try {{
+                            const r = await fetch({json.dumps(cand)}, {{ credentials: 'include' }});
+                            const cl = parseInt(r.headers.get('content-length') || '0', 10);
+                            if (cl > MAX_B || !r.body) return '';
+                            const reader = r.body.getReader();
+                            const chunks = [];
+                            let total = 0;
+                            while (true) {{
+                              const {{ done, value }} = await reader.read();
+                              if (done) break;
+                              total += value.byteLength;
+                              if (total > MAX_B) {{
+                                try {{ await reader.cancel(); }} catch {{}}
+                                return '';
+                              }}
+                              chunks.push(value);
+                            }}
+                            if (total < 8) return '';
+                            const merged = new Uint8Array(total);
+                            let off = 0;
+                            for (const c of chunks) {{ merged.set(c, off); off += c.byteLength; }}
+                            if (String.fromCharCode(...merged.slice(0, 5)) !== '%PDF-') return '';
+                            let bin = '';
+                            const step = 0x8000;
+                            for (let i = 0; i < merged.length; i += step) {{
+                              bin += String.fromCharCode.apply(null, merged.subarray(i, i + step));
+                            }}
+                            return JSON.stringify({{ finalUrl: r.url || '', b64: btoa(bin) }});
+                          }} catch {{ return ''; }}
+                        }})()
+                        """
+                        raw_fetch = browser.eval_js(fetch_stream_js.strip())
+                        if isinstance(raw_fetch, str) and raw_fetch.startswith("{"):
+                            fobj = json.loads(raw_fetch)
+                            final_fetch_url = str(fobj.get("finalUrl") or cand)
+                            security.validate_external_url(final_fetch_url)
+                            b64_str = str(fobj.get("b64") or "")
+                            if len(b64_str) > 20:
+                                raw_bytes = base64.b64decode(b64_str)
+                                if raw_bytes.startswith(b"%PDF-"):
+                                    _write_private_bytes_atomic(dest, [raw_bytes])
+                                    meta = pdf.get_pdf_info(dest)
+                                    found_info = {
+                                        "ok": True,
+                                        "method": "browser_inpage_fetch",
+                                        "source_url": security.sanitize_url_for_remote(final_fetch_url),
+                                        "pdf_path": str(dest),
+                                        "pdf_filename": dest.name,
+                                        **meta,
+                                        "title": title or meta.get("title") or dest.stem,
+                                    }
+                                    break
+                    if found_info:
+                        break
+            finally:
+                browser.close()
 
     if not found_info:
         raise RuntimeError(
@@ -1268,10 +1520,12 @@ def library_pdf_view(
         )
 
     short_hash = hashlib.sha1(str(pdf_path).encode("utf-8")).hexdigest()[:8]
+    # Unique per-render output directory prevents concurrent overwrites and keeps signed URLs valid
+    unique_tag = f"pdf_{short_hash}_{int(dpi)}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
     dest_dir = (
         Path(out_dir).expanduser().resolve()
         if (out_dir and allow_arbitrary_local)
-        else (paths.views_dir() / f"pdf_{short_hash}")
+        else (paths.views_dir() / unique_tag)
     )
     image_paths: list[Path] = []
     if include_images:
@@ -1320,123 +1574,136 @@ def library_web_view(
 ) -> dict[str, Any]:
     title = ""
     target_url = ""
-    if target and target != "current" and action in ("open", "card", "text", "capture"):
+    is_current = (not target) or target == "current"
+    if not is_current and action in ("open", "card", "text", "capture"):
         resolved = library_resolve(target)
         title = resolved["title"]
         urls = resolved["access_urls"] or resolved["direct_urls"]
         target_url = urls[0]
 
-    # Keep browser session alive across `open -> next -> prev` calls!
-    browser = get_browser_adapter(headless=(action != "card"), keep_alive=True)
-    try:
-        browser.load_state(paths.browser_state_file())
-        if action == "card":
-            return browser.interactive_login(
-                target_url or "about:blank",
-                user_id=user_id,
-                minutes=20,
-                wait_for_completion=False,
-            )
+    need_existing_tab = is_current and action in ("next", "prev", "capture", "text")
 
-        if target_url and action in ("open", "text", "capture"):
-            browser.open_url(target_url, wait_sec=3.5)
-
-        cur_url = browser.get_url()
-        if not cur_url or cur_url == "about:blank":
-            raise security.InputValidationError(
-                "현재 열려 있는 웹 열람기 탭이 없어. 먼저 `action='open'`과 자료 ID/URL을 지정해 열어 줘."
-            )
-        if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
-            raise auth.AuthRequiredError(
-                "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login`을 먼저 진행해 줘."
-            )
-        if not title:
-            title = str(browser.eval_js("document.title") or "웹 전자자료")
-
-        js_txt = r"""
-        (() => {
-          const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
-          return docs.map(d => (d.body ? d.body.innerText : '')).filter(Boolean).join('\n\n').trim();
-        })()
-        """
-        clamped_chars = max(200, min(int(max_chars), 50000))
-        if action == "text":
-            txt = str(browser.eval_js(js_txt.strip()) or "")[:clamped_chars]
-            browser.save_state(paths.browser_state_file())
-            return {"ok": True, "title": title, "url": cur_url, "text": txt}
-
-        n_shots = max(1, min(int(count), 10))
-        clamped_wait = max(100, min(int(wait_ms), 10000))
-        dest_dir = (
-            Path(out_dir).expanduser().resolve()
-            if (out_dir and allow_arbitrary_local)
-            else (paths.views_dir() / f"web_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}")
+    with paths.browser_operation_lock():
+        browser = get_browser_adapter(
+            headless=(action != "card"),
+            keep_alive=True,
+            tab_role="reader",
+            require_existing_tab=need_existing_tab,
         )
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
-        def _advance() -> None:
-            mode = "prev" if action == "prev" else advance
-            adv_js = r"""
-            (() => {
-              const mode = MODE_ARG;
-              const tryClick = (re) => {
-                const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
-                for (const d of docs) {
-                  const hit = Array.from(d.querySelectorAll('button, a, [role="button"]')).find(el => {
-                    const label = [el.innerText, el.title, el.getAttribute('aria-label'), el.className, el.id].filter(Boolean).join(' ');
-                    return re.test(label) && el.offsetParent !== null;
-                  });
-                  if (hit) { hit.click(); return 'clicked'; }
-                }
-                return '';
-              };
-              if (mode === 'prev') {
-                if (tryClick(/이전\s*페이지|이전\s*쪽|prev(ious)?\s*page|\bprev\b/i)) return 'clicked';
-                window.scrollBy(0, -Math.floor(window.innerHeight * 0.85));
-                return 'scrolled';
-              }
-              if (mode === 'click-next' || mode === 'auto') {
-                if (tryClick(/다음\s*페이지|다음\s*쪽|next\s*page|\bnext\b|page-next|btn-next/i)) return 'clicked';
-              }
-              if (mode === 'scroll' || (mode === 'auto' && document.documentElement.scrollHeight > window.innerHeight * 1.4)) {
-                const b = window.scrollY;
-                window.scrollBy(0, Math.floor(window.innerHeight * 0.85));
-                if (window.scrollY > b + 20) return 'scrolled';
-              }
-              return 'key';
-            })()
-            """.replace("MODE_ARG", json.dumps(mode))
-            r = str(browser.eval_js(adv_js.strip()) or "")
-            if "key" in r or mode in ("right", "pagedown"):
-                browser.press_key(
-                    "ArrowLeft" if mode == "prev" else ("PageDown" if mode == "pagedown" else "ArrowRight")
+        try:
+            browser.load_state(paths.browser_state_file())
+            if action == "card":
+                return browser.interactive_login(
+                    target_url or "about:blank",
+                    user_id=user_id,
+                    minutes=20,
+                    wait_for_completion=False,
                 )
 
-        shots: list[Path] = []
-        for idx in range(1, n_shots + 1):
-            if (idx == 1 and action in ("next", "prev")) or idx > 1:
-                _advance()
-                time.sleep(clamped_wait / 1000.0)
-            sp = dest_dir / f"shot_{idx:02d}.png"
-            if browser.screenshot(sp):
-                shots.append(sp)
+            if target_url and action in ("open", "text", "capture"):
+                browser.open_url(target_url, wait_sec=3.5)
 
-        txt_preview = str(browser.eval_js(js_txt.strip()) or "")[: min(clamped_chars, 2500)]
-        browser.save_state(paths.browser_state_file())
+            cur_url = browser.get_url()
+            if not cur_url or cur_url == "about:blank":
+                raise security.InputValidationError(
+                    "현재 열려 있는 웹 열람기 탭이 없어. 먼저 `action='open'`과 자료 ID/URL을 지정해 열어 줘."
+                )
+            if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
+                raise auth.AuthRequiredError(
+                    "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login`을 먼저 진행해 줘."
+                )
+            if not title:
+                title = str(browser.eval_js("document.title") or "웹 전자자료")
 
-        out: dict[str, Any] = {
-            "ok": True,
-            "title": title,
-            "url": cur_url,
-            "captured_count": len(shots),
-            "images": [str(p) for p in shots],
-            "text_preview": txt_preview,
-        }
-        if discord_channel and shots:
-            msg = message or f"🖥️ **{title}** (연속 {len(shots)}화면 묶음)"
-            out["discord_delivery"] = delivery.send_to_discord_if_requested(
-                channel_id=discord_channel, message=msg, files=shots
+            js_txt = r"""
+            (() => {
+              const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
+              return docs.map(d => (d.body ? d.body.innerText : '')).filter(Boolean).join('\n\n').trim();
+            })()
+            """
+            clamped_chars = max(200, min(int(max_chars), 50000))
+            if action == "text":
+                txt = str(browser.eval_js(js_txt.strip()) or "")[:clamped_chars]
+                browser.save_state(paths.browser_state_file())
+                return {
+                    "ok": True,
+                    "title": title,
+                    "url": security.sanitize_url_for_remote(cur_url),
+                    "text": txt,
+                }
+
+            n_shots = max(1, min(int(count), 10))
+            clamped_wait = max(100, min(int(wait_ms), 10000))
+            dest_dir = (
+                Path(out_dir).expanduser().resolve()
+                if (out_dir and allow_arbitrary_local)
+                else (paths.views_dir() / f"web_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}")
             )
-        return out
-    finally:
-        browser.close()
+            dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+            def _advance() -> None:
+                mode = "prev" if action == "prev" else advance
+                adv_js = r"""
+                (() => {
+                  const mode = MODE_ARG;
+                  const tryClick = (re) => {
+                    const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
+                    for (const d of docs) {
+                      const hit = Array.from(d.querySelectorAll('button, a, [role="button"]')).find(el => {
+                        const label = [el.innerText, el.title, el.getAttribute('aria-label'), el.className, el.id].filter(Boolean).join(' ');
+                        return re.test(label) && el.offsetParent !== null;
+                      });
+                      if (hit) { hit.click(); return 'clicked'; }
+                    }
+                    return '';
+                  };
+                  if (mode === 'prev') {
+                    if (tryClick(/이전\s*페이지|이전\s*쪽|prev(ious)?\s*page|\bprev\b/i)) return 'clicked';
+                    window.scrollBy(0, -Math.floor(window.innerHeight * 0.85));
+                    return 'scrolled';
+                  }
+                  if (mode === 'click-next' || mode === 'auto') {
+                    if (tryClick(/다음\s*페이지|다음\s*쪽|next\s*page|\bnext\b|page-next|btn-next/i)) return 'clicked';
+                  }
+                  if (mode === 'scroll' || (mode === 'auto' && document.documentElement.scrollHeight > window.innerHeight * 1.4)) {
+                    const b = window.scrollY;
+                    window.scrollBy(0, Math.floor(window.innerHeight * 0.85));
+                    if (window.scrollY > b + 20) return 'scrolled';
+                  }
+                  return 'key';
+                })()
+                """.replace("MODE_ARG", json.dumps(mode))
+                r = str(browser.eval_js(adv_js.strip(), mutating=True) or "")
+                if "key" in r or mode in ("right", "pagedown"):
+                    browser.press_key(
+                        "ArrowLeft" if mode == "prev" else ("PageDown" if mode == "pagedown" else "ArrowRight")
+                    )
+
+            shots: list[Path] = []
+            for idx in range(1, n_shots + 1):
+                if (idx == 1 and action in ("next", "prev")) or idx > 1:
+                    _advance()
+                    time.sleep(clamped_wait / 1000.0)
+                sp = dest_dir / f"shot_{idx:02d}.png"
+                if browser.screenshot(sp):
+                    shots.append(sp)
+
+            txt_preview = str(browser.eval_js(js_txt.strip()) or "")[: min(clamped_chars, 2500)]
+            browser.save_state(paths.browser_state_file())
+
+            out: dict[str, Any] = {
+                "ok": True,
+                "title": title,
+                "url": security.sanitize_url_for_remote(cur_url),
+                "captured_count": len(shots),
+                "images": [str(p) for p in shots],
+                "text_preview": txt_preview,
+            }
+            if discord_channel and shots:
+                msg = message or f"🖥️ **{title}** (연속 {len(shots)}화면 묶음)"
+                out["discord_delivery"] = delivery.send_to_discord_if_requested(
+                    channel_id=discord_channel, message=msg, files=shots
+                )
+            return out
+        finally:
+            browser.close()

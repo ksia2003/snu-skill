@@ -1,11 +1,14 @@
 """
 Universal SNU Authentication Service (`snu_core.auth`).
 
-Hardened after Opus & Astra review:
-- Restricts `auth_login` URLs strictly to trusted SNU / Primo domains (`*.snu.ac.kr`, `snu-primo.hosted.exlibrisgroup.com`).
-- Uses `SafeRedirectHandler` so `Authorization` headers never leak across origins.
-- Verifies tokens against Primo's live account endpoint before marking a session authenticated.
-- Supports non-blocking `wait_for_completion=False` for MCP/HTTP so servers never hang for 15 minutes.
+Hardened in Round 2:
+- Uses DNS-pinned `security.build_safe_opener()` to prevent DNS-rebinding TOCTOU and strip
+  credentials across cross-origin redirects.
+- Enforces `https://` scheme and trusted SNU/Primo domains on all login URLs.
+- Validates candidate user JWTs against Primo's live `myaccount/counters` endpoint BEFORE
+  overwriting `auth.json` (preserving any previous valid session on verification failure).
+- Serializes multi-step browser auth workflows via `paths.browser_operation_lock()` and
+  uses isolated `ephemeral` / `login` tab roles.
 """
 
 from __future__ import annotations
@@ -32,6 +35,8 @@ TRUSTED_AUTH_HOSTS = (
     "snu-primo.hosted.exlibrisgroup.com",
 )
 
+_SAFE_OPENER = security.build_safe_opener()
+
 
 class AuthRequiredError(RuntimeError):
     """Raised when interactive SNU SSO login is required."""
@@ -39,7 +44,10 @@ class AuthRequiredError(RuntimeError):
 
 def _validate_trusted_auth_url(url: str) -> str:
     clean = security.validate_external_url(url)
-    host = (urllib.parse.urlparse(clean).hostname or "").lower()
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme.lower() != "https":
+        raise security.SecurityPolicyError("인증 브라우저는 https:// 보안 연결 주소만 허용돼.")
+    host = (parsed.hostname or "").lower()
     if not any(
         host == h.lstrip(".") or (h.startswith(".") and host.endswith(h))
         for h in TRUSTED_AUTH_HOSTS
@@ -81,9 +89,6 @@ def is_jwt_valid(token: str | None, require_user: bool = False, skew: int = 120)
     return True
 
 
-_SAFE_OPENER = urllib.request.build_opener(security.SafeRedirectHandler())
-
-
 def http_json(
     url: str,
     *,
@@ -110,6 +115,23 @@ def http_json(
         if text.startswith('"') and text.endswith('"') and text.count(".") == 2:
             return text.strip('"')
         return json.loads(text) if text else {}
+
+
+def verify_candidate_user_jwt(token: str | None) -> dict[str, Any] | None:
+    """Verify JWT structure, expiry, AND live server acceptance before persisting to disk."""
+    if not is_jwt_valid(token, require_user=True):
+        return None
+    assert token is not None
+    try:
+        res = http_json(f"{PRIMO_REST}/v1/myaccount/counters?lang=ko_KR", token=token)
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    status_ok = str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000"
+    if not status_ok or not isinstance(res.get("data"), dict):
+        return None
+    return decode_jwt_payload(token)
 
 
 def get_guest_jwt(force_new: bool = False) -> str:
@@ -139,8 +161,8 @@ def guest_primo_call(url: str) -> Any:
 
 def _extract_jwt_from_adapter(browser: Any) -> str | None:
     cur = browser.get_url()
-    host = (urllib.parse.urlparse(cur).hostname or "").lower()
-    if host != "snu-primo.hosted.exlibrisgroup.com":
+    parsed = urllib.parse.urlparse(cur)
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "snu-primo.hosted.exlibrisgroup.com":
         return None
     raw = browser.eval_js('sessionStorage.getItem("primoExploreJwt")')
     if not raw or not isinstance(raw, str):
@@ -154,43 +176,44 @@ def _extract_jwt_from_adapter(browser: Any) -> str | None:
 
 
 def refresh_user_jwt() -> str:
-    browser = get_browser_adapter(headless=True, keep_alive=False)
-    try:
-        browser.load_state(paths.browser_state_file())
-        browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
+    with paths.browser_operation_lock():
+        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
+        try:
+            browser.load_state(paths.browser_state_file())
+            browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
 
-        clicked_sso = False
-        for _ in range(12):
-            cur_url = browser.get_url()
-            if "lib.snu.ac.kr/login" in cur_url and not clicked_sso:
-                clicked_sso = True
-                browser.eval_js(
-                    '(() => { const a = document.querySelector("a[href*=\\"spLogin.php\\"]"); if (a) { a.click(); return true; } return false; })()'
-                )
-                time.sleep(2.5)
-                continue
+            clicked_sso = False
+            for _ in range(12):
+                cur_url = browser.get_url()
+                if "lib.snu.ac.kr/login" in cur_url and not clicked_sso:
+                    clicked_sso = True
+                    browser.eval_js(
+                        '(() => { const a = document.querySelector("a[href*=\\"spLogin.php\\"]"); if (a) { a.click(); return true; } return false; })()',
+                        mutating=True,
+                    )
+                    time.sleep(2.5)
+                    continue
 
-            if "nsso.snu.ac.kr" in cur_url or ("lib.snu.ac.kr/login" in cur_url and clicked_sso):
-                raise AuthRequiredError(
-                    "서울대 통합 로그인 세션이 없거나 만료됐어. "
-                    "`snu auth login` 명령(또는 `auth_login` 도구)으로 브라우저 로그인을 진행해 줘."
-                )
+                if "nsso.snu.ac.kr" in cur_url or ("lib.snu.ac.kr/login" in cur_url and clicked_sso):
+                    raise AuthRequiredError(
+                        "서울대 통합 로그인 세션이 없거나 만료됐어. "
+                        "`snu auth login` 명령(또는 `auth_login` 도구)으로 브라우저 로그인을 진행해 줘."
+                    )
 
-            token = _extract_jwt_from_adapter(browser)
-            if is_jwt_valid(token, require_user=True):
-                assert token is not None
-                browser.save_state(paths.browser_state_file())
-                paths.write_private_json(
-                    paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
-                )
-                return token
-            time.sleep(1.2)
+                token = _extract_jwt_from_adapter(browser)
+                if token and verify_candidate_user_jwt(token) is not None:
+                    browser.save_state(paths.browser_state_file())
+                    paths.write_private_json(
+                        paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
+                    )
+                    return token
+                time.sleep(1.2)
 
-        raise AuthRequiredError(
-            "서울대 로그인 세션을 자동 갱신하지 못했어. `snu auth login`으로 다시 로그인해 줘."
-        )
-    finally:
-        browser.close()
+            raise AuthRequiredError(
+                "서울대 로그인 세션을 자동 갱신하지 못했어. `snu auth login`으로 다시 로그인해 줘."
+            )
+        finally:
+            browser.close()
 
 
 def get_user_jwt(force_refresh: bool = False) -> str:
@@ -221,7 +244,12 @@ def authed_primo_call(
 def auth_status() -> dict[str, Any]:
     has_state = paths.browser_state_file().exists()
     try:
-        authed_primo_call("myaccount/loans?bulk=1&lang=ko_KR&offset=1&type=active")
+        res = authed_primo_call("myaccount/counters?lang=ko_KR")
+        status_ok = isinstance(res, dict) and (
+            str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000"
+        )
+        if not status_ok:
+            raise AuthRequiredError("도서관 계정 응답 검증에 실패했어. 다시 로그인해 줘.")
         cached = paths.read_private_json(paths.auth_file()) or {}
         payload = decode_jwt_payload(cached.get("jwt", ""))
         return {
@@ -251,49 +279,47 @@ def auth_login(
 ) -> dict[str, Any]:
     dest_url = _validate_trusted_auth_url(target_url) if target_url else PRIMO_ACCOUNT_URL
     keep_open = not wait_for_completion
-    browser = get_browser_adapter(headless=False, keep_alive=keep_open)
-    try:
-        res = browser.interactive_login(
-            dest_url,
-            user_id=user_id,
-            minutes=max(1, min(int(minutes), 30)),
-            wait_for_completion=(browser.name == "local-cdp" and wait_for_completion),
-        )
-        # Verify server-side acceptance if interactive login completed immediately
-        if res.get("authenticated"):
-            st = auth_status()
-            if not st.get("authenticated"):
-                res["authenticated"] = False
-                res["message"] = "토큰은 읽었으나 도서관 서버 세션 검증에 실패했어. 다시 시도해 줘."
-        return res
-    finally:
-        browser.close()
+    with paths.browser_operation_lock():
+        browser = get_browser_adapter(headless=False, keep_alive=keep_open, tab_role="login")
+        try:
+            return browser.interactive_login(
+                dest_url,
+                user_id=user_id,
+                minutes=max(1, min(int(minutes), 30)),
+                wait_for_completion=(browser.name == "local-cdp" and wait_for_completion),
+                verify_token_fn=verify_candidate_user_jwt,
+            )
+        finally:
+            browser.close()
 
 
 def auth_save() -> dict[str, Any]:
-    browser = get_browser_adapter(headless=True, keep_alive=False)
-    try:
-        if hasattr(browser, "stop_interactive_view"):
-            browser.stop_interactive_view()
-        saved_state = browser.save_state(paths.browser_state_file())
-        token = _extract_jwt_from_adapter(browser)
-        if not is_jwt_valid(token, require_user=True):
-            token = refresh_user_jwt()
-            saved_state = paths.browser_state_file().exists()
-        else:
-            assert token is not None
-            paths.write_private_json(
-                paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
-            )
-        # Verify live account call
-        authed_primo_call("myaccount/loans?bulk=1&lang=ko_KR&offset=1&type=active")
-        payload = decode_jwt_payload(token)
-        return {
-            "ok": True,
-            "authenticated": True,
-            "user_name": payload.get("userName"),
-            "browser_state_saved": saved_state,
-            "data_dir": str(paths.get_data_dir()),
-        }
-    finally:
-        browser.close()
+    with paths.browser_operation_lock():
+        browser = get_browser_adapter(headless=True, keep_alive=True, tab_role="login")
+        try:
+            if hasattr(browser, "stop_interactive_view"):
+                browser.stop_interactive_view()
+            token = _extract_jwt_from_adapter(browser)
+            verified = verify_candidate_user_jwt(token) if token else None
+            if verified is not None and token is not None:
+                saved_state = browser.save_state(paths.browser_state_file())
+                paths.write_private_json(
+                    paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
+                )
+                browser.close_role_tab_and_maybe_browser()
+            else:
+                # Save cookies from login browser first, then verify via refresh_user_jwt
+                saved_state = browser.save_state(paths.browser_state_file())
+                browser.close_role_tab_and_maybe_browser()
+                token = refresh_user_jwt()
+                verified = decode_jwt_payload(token)
+                saved_state = saved_state or paths.browser_state_file().exists()
+            return {
+                "ok": True,
+                "authenticated": True,
+                "user_name": (verified or {}).get("userName"),
+                "browser_state_saved": saved_state,
+                "data_dir": str(paths.get_data_dir()),
+            }
+        finally:
+            browser.close()

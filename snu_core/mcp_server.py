@@ -1,17 +1,22 @@
 """
 Universal MCP & OpenAPI Website AI Connector Server (`snu_core.mcp_server`).
 
-Hardened after Opus & Astra security & protocol review:
-- Scoped, expiring (1h TTL + mtime-bound) HMAC file URLs strictly limited to `downloads/*.pdf`
-  and `views/**/*.png` (`paths.is_safe_media_file`). Auth/secret files can NEVER be signed or served.
-- DNS-rebinding & CSRF protection: validates `Host` and `Origin` headers on every request,
-  removes `Access-Control-Allow-Origin: *`, and forbids `--no-auth` on non-loopback interfaces.
-- Removed `?token=` query-string authentication and sanitized HTTP access logs.
-- Binary UTF-8 `stdin.buffer`/`stdout.buffer` framing for `stdio` MCP (Windows CP949-safe).
-- Strict JSON-RPC 2.0 validation (`-32700`, `-32600`, `-32601`, `-32602`, `-32603`), runtime
-  JSON Schema enforcement (`submit: "false"` rejected!), stateless Streamable HTTP (`GET /mcp` -> 405),
-  protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`), `--read-only` mode,
-  and OpenAPI 3.1 compatibility (`openaiFileResponse`, omitted empty `requestBody`, HTTP 200 `auth_required`).
+Hardened in Round 2:
+- String-first validation (`validate_safe_media_relpath_syntax`, hex signature, expiry check)
+  in `verify_media_signature` BEFORE any OS filesystem / `Path` call (Windows UNC/SMB safe).
+- Live secret reloading on `connector_secret.json` `mtime_ns` changes so `--rotate-token`
+  immediately updates running `snu serve` instances without restart, protected by `file_lock`.
+- Three-tier access modes (`public`, `personal-read`, `full`) isolating unauthenticated public
+  tools from personal account data and state mutations.
+- Strict MCP Streamable HTTP & JSON-RPC 2.0 compliance:
+  - Validates `MCP-Protocol-Version` HTTP header (returns 400 on unsupported versions).
+  - Disallows JSON-RPC batch arrays under `2025-06-18` HTTP transport.
+  - Rejects boolean `id` (`True`/`False`) and `id: null` requests (`-32600`), accepts client
+    JSON-RPC responses with `202 Accepted`, and maps tool `ok: False` to MCP `isError: True`.
+- ChatGPT Actions `openaiFileResponse` compliance: includes ONLY PDFs `<= 10 MB` (never PNGs,
+  max 10 files), while streaming `/files/...` in 64 KB chunks with RFC 5987 `Content-Disposition`.
+- Bounded HTTP concurrency semaphore (12 slots), 30s per-connection socket timeout, and strict
+  RFC 3986 `Host` parsing (`::1` only permitted when bound to IPv6).
 """
 
 from __future__ import annotations
@@ -24,7 +29,9 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import sys
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,13 +39,20 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, auth, paths, security
-from .registry import TOOL_MAP, TOOLS, ToolSpec
+from .registry import ACCESS_MODES, TOOL_MAP, TOOLS, ToolSpec, is_tool_allowed_in_mode
 
-SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-DEFAULT_HTTP_MCP_VERSION = "2025-03-26"
-DEFAULT_STDIO_MCP_VERSION = "2024-11-05"
-MAX_HTTP_BODY_BYTES = 1_048_576  # 1 MB max JSON request body
-SIGNED_FILE_TTL_SEC = 3600       # 1 hour expiry on signed media URLs
+SUPPORTED_STDIO_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_HTTP_MCP_VERSIONS = ("2025-06-18", "2025-03-26")
+DEFAULT_HTTP_MCP_VERSION = "2025-06-18"
+DEFAULT_STDIO_MCP_VERSION = "2025-06-18"
+
+MAX_HTTP_BODY_BYTES = 1_048_576          # 1 MiB max JSON request body
+MAX_STDIO_LINE_BYTES = 4 * 1024 * 1024   # 4 MiB max stdio JSON-RPC line
+OPENAI_ACTION_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB official GPT Actions per-file limit
+SIGNED_FILE_TTL_SEC = 3600               # 1 hour expiry on signed media URLs
+MAX_CONCURRENT_HTTP_REQUESTS = 12
+HTTP_SOCKET_TIMEOUT_SEC = 30.0
+
 TRUSTED_WEB_AI_ORIGINS = {
     "https://claude.ai",
     "https://chatgpt.com",
@@ -46,26 +60,68 @@ TRUSTED_WEB_AI_ORIGINS = {
 }
 
 
+def _resolve_effective_access_mode(access_mode: str = "full", read_only_mode: bool = False) -> str:
+    if read_only_mode and access_mode == "full":
+        return "personal-read"
+    return access_mode if access_mode in ACCESS_MODES else "full"
+
+
 def get_or_create_connector_secrets(*, rotate: bool = False) -> dict[str, str]:
     sf = paths.connector_secret_file()
-    existing = None if rotate else paths.read_private_json(sf)
     env_tok = os.environ.get("SNU_CONNECTOR_TOKEN", "").strip()
-    if existing and existing.get("bearer_token") and existing.get("file_secret"):
-        if env_tok:
-            existing["bearer_token"] = env_tok
-        return existing
-    created = {
-        "bearer_token": env_tok or secrets.token_urlsafe(32),
-        "file_secret": secrets.token_hex(32),
-    }
-    paths.write_private_json(sf, created)
-    return created
+    with paths.file_lock(paths.connector_secret_lock_file()):
+        existing = None if rotate else paths.read_private_json(sf)
+        if existing and existing.get("bearer_token") and existing.get("file_secret"):
+            out = {
+                "bearer_token": str(existing["bearer_token"]),
+                "file_secret": str(existing["file_secret"]),
+            }
+        else:
+            out = {
+                "bearer_token": secrets.token_urlsafe(32),
+                "file_secret": secrets.token_hex(32),
+            }
+            paths.write_private_json(sf, out)
+
+    if env_tok:
+        out = {**out, "bearer_token": env_tok, "env_override": "1"}
+    return out
+
+
+class _LiveSecretStore:
+    """Reloads `connector_secret.json` whenever its `mtime_ns` changes on disk."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._mtime_ns: int = -1
+        self._bearer_bytes: bytes = b""
+        self._file_secret: str = ""
+        self.refresh(force=True)
+
+    def refresh(self, *, force: bool = False) -> tuple[bytes, str]:
+        sf = paths.connector_secret_file()
+        try:
+            cur_mtime = sf.stat().st_mtime_ns
+        except OSError:
+            cur_mtime = -1
+
+        with self._lock:
+            if not force and cur_mtime != -1 and cur_mtime == self._mtime_ns and self._bearer_bytes:
+                return self._bearer_bytes, self._file_secret
+            sec = get_or_create_connector_secrets(rotate=False)
+            try:
+                self._mtime_ns = sf.stat().st_mtime_ns
+            except OSError:
+                self._mtime_ns = -1
+            self._bearer_bytes = sec["bearer_token"].encode("utf-8")
+            self._file_secret = sec["file_secret"]
+            return self._bearer_bytes, self._file_secret
 
 
 def sign_media_file(target_fp: Path, secret: str, exp_ts: int) -> tuple[str, str] | None:
     if not paths.is_safe_media_file(target_fp):
         return None
-    data_root = paths.get_data_dir().resolve()
+    data_root = paths.get_data_dir()
     resolved = target_fp.resolve()
     rel = resolved.relative_to(data_root).as_posix()
     mtime_ns = resolved.stat().st_mtime_ns
@@ -75,25 +131,31 @@ def sign_media_file(target_fp: Path, secret: str, exp_ts: int) -> tuple[str, str
 
 
 def verify_media_signature(rel_path: str, exp_str: str, sig: str, secret: str) -> Path | None:
+    # 1. Pure string & clock validation BEFORE touching OS filesystem (Windows UNC/SMB safe)
+    if not sig or not re.fullmatch(r"[0-9a-f]{28}", sig):
+        return None
     try:
         exp_ts = int(exp_str)
     except ValueError:
         return None
     if exp_ts < int(time.time()):
         return None
-    data_root = paths.get_data_dir().resolve()
-    candidate = (data_root / rel_path).resolve()
+    try:
+        clean_rel = security.validate_safe_media_relpath_syntax(rel_path)
+    except security.SecurityPolicyError:
+        return None
+
+    # 2. Safe sandboxed path check & HMAC verification
+    data_root = paths.get_data_dir()
+    candidate = data_root / clean_rel
     if not paths.is_safe_media_file(candidate):
         return None
     computed = sign_media_file(candidate, secret, exp_ts)
     if computed is None:
         return None
     _, expected_sig = computed
-    try:
-        if hmac.compare_digest(sig.encode("ascii"), expected_sig.encode("ascii")):
-            return candidate
-    except UnicodeEncodeError:
-        return None
+    if hmac.compare_digest(sig.encode("ascii"), expected_sig.encode("ascii")):
+        return candidate.resolve()
     return None
 
 
@@ -108,46 +170,67 @@ def sanitize_remote_result(
     out = dict(result)
     exp_ts = int(time.time()) + SIGNED_FILE_TTL_SEC
 
-    def _make_url(p_str: str) -> str | None:
+    def _make_url(p_str: str) -> tuple[str | None, Path | None]:
         if not base_url or not file_secret:
-            return None
-        signed = sign_media_file(Path(p_str), file_secret, exp_ts)
+            return None, None
+        fp = Path(p_str)
+        signed = sign_media_file(fp, file_secret, exp_ts)
         if not signed:
-            return None
+            return None, None
         rel, sig = signed
-        return f"{base_url.rstrip('/')}/files/{exp_ts}/{sig}/{urllib.parse.quote(rel)}"
+        return f"{base_url.rstrip('/')}/files/{exp_ts}/{sig}/{urllib.parse.quote(rel)}", fp
 
     openai_files: list[str] = []
     if isinstance(out.get("pdf_path"), str):
-        u = _make_url(out["pdf_path"])
-        if u:
+        u, pdf_fp = _make_url(out["pdf_path"])
+        if u and pdf_fp is not None:
             out["pdf_download_url"] = u
             out["url_expires_at"] = exp_ts
-            openai_files.append(u)
+            # Official GPT Actions spec: max 10 MB per file, max 10 files, non-image documents ONLY
+            try:
+                if pdf_fp.stat().st_size <= OPENAI_ACTION_MAX_FILE_BYTES:
+                    openai_files.append(u)
+            except OSError:
+                pass
         if base_url:
             out.pop("pdf_path", None)
 
     if isinstance(out.get("images"), list):
-        img_urls = [u for u in (_make_url(p) for p in out["images"] if isinstance(p, str)) if u]
+        img_urls = []
+        for p in out["images"]:
+            if isinstance(p, str):
+                u, _ = _make_url(p)
+                if u:
+                    img_urls.append(u)
         if img_urls:
             out["image_urls"] = img_urls
             out["url_expires_at"] = exp_ts
-            openai_files.extend(img_urls)
         if base_url:
             out.pop("images", None)
 
     if base_url:
         out.pop("data_dir", None)
+        for url_key in ("source_url", "url"):
+            if isinstance(out.get(url_key), str):
+                out[url_key] = security.sanitize_url_for_remote(out[url_key])
+        for list_key in ("direct_urls", "access_urls"):
+            if isinstance(out.get(list_key), list):
+                out[list_key] = [
+                    security.sanitize_url_for_remote(x) if isinstance(x, str) else x
+                    for x in out[list_key]
+                ]
+
     if include_openai_files and openai_files:
-        out["openaiFileResponse"] = openai_files
+        out["openaiFileResponse"] = openai_files[:10]
     return out
 
 
-def _active_tools(read_only_mode: bool = False) -> list[ToolSpec]:
-    return [t for t in TOOLS if (not read_only_mode or t.read_only)]
+def _active_tools(*, access_mode: str = "full", read_only_mode: bool = False) -> list[ToolSpec]:
+    mode = _resolve_effective_access_mode(access_mode, read_only_mode)
+    return [t for t in TOOLS if is_tool_allowed_in_mode(t, mode)]
 
 
-def build_mcp_tool_list(*, read_only_mode: bool = False) -> list[dict[str, Any]]:
+def build_mcp_tool_list(*, access_mode: str = "full", read_only_mode: bool = False) -> list[dict[str, Any]]:
     return [
         {
             "name": t.name,
@@ -160,8 +243,12 @@ def build_mcp_tool_list(*, read_only_mode: bool = False) -> list[dict[str, Any]]
                 "openWorldHint": True,
             },
         }
-        for t in _active_tools(read_only_mode)
+        for t in _active_tools(access_mode=access_mode, read_only_mode=read_only_mode)
     ]
+
+
+def _is_valid_jsonrpc_id(val: Any) -> bool:
+    return (not isinstance(val, bool)) and isinstance(val, (str, int))
 
 
 def handle_jsonrpc_message(
@@ -170,28 +257,54 @@ def handle_jsonrpc_message(
     is_http: bool = False,
     base_url: str = "",
     file_secret: str = "",
+    access_mode: str = "full",
     read_only_mode: bool = False,
 ) -> dict[str, Any] | None:
+    mode = _resolve_effective_access_mode(access_mode, read_only_mode)
+
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        safe_id = msg.get("id") if isinstance(msg, dict) and _is_valid_jsonrpc_id(msg.get("id")) else None
         return {
             "jsonrpc": "2.0",
-            "id": msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), (str, int)) else None,
-            "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request object"},
+            "id": safe_id,
+            "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 message"},
         }
 
-    has_id = "id" in msg and msg["id"] is not None
-    req_id = msg.get("id")
-    if has_id and not isinstance(req_id, (str, int)):
-        return {
-            "jsonrpc": "2.0",
-            "id": None,
-            "error": {"code": -32600, "message": "Invalid JSON-RPC id type"},
-        }
+    # 1. JSON-RPC Response sent by client (accepted silently -> HTTP 202)
+    if ("result" in msg or "error" in msg) and "method" not in msg:
+        if "id" not in msg:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid JSON-RPC response: missing id"},
+            }
+        rid = msg["id"]
+        if isinstance(rid, bool) or (rid is not None and not isinstance(rid, (str, int))):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid JSON-RPC response id"},
+            }
+        return None
+
+    # 2. Classify Request (`"id" in msg`) vs Notification (`"id" not in msg`)
+    is_notification = "id" not in msg
+    req_id: str | int | None = None
+    if not is_notification:
+        raw_id = msg["id"]
+        if not _is_valid_jsonrpc_id(raw_id):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid JSON-RPC request id (must be string or integer, not null/boolean)",
+                },
+            }
+        req_id = raw_id
 
     method = msg.get("method")
-    if not isinstance(method, str) or not method:
-        if not has_id:
-            return None
+    if not isinstance(method, str) or not method.strip():
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -200,7 +313,7 @@ def handle_jsonrpc_message(
 
     params = msg.get("params")
     if params is not None and not isinstance(params, dict):
-        if not has_id:
+        if is_notification:
             return None
         return {
             "jsonrpc": "2.0",
@@ -209,15 +322,15 @@ def handle_jsonrpc_message(
         }
     params = params or {}
 
-    # Any JSON-RPC notification (message without `id`) MUST NOT produce a response
-    if not has_id:
+    if is_notification:
         return None
 
     try:
         if method == "initialize":
             client_ver = str(params.get("protocolVersion") or "")
+            supported = SUPPORTED_HTTP_MCP_VERSIONS if is_http else SUPPORTED_STDIO_MCP_VERSIONS
             default_ver = DEFAULT_HTTP_MCP_VERSION if is_http else DEFAULT_STDIO_MCP_VERSION
-            chosen = client_ver if client_ver in SUPPORTED_MCP_VERSIONS else default_ver
+            chosen = client_ver if client_ver in supported else default_ver
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -235,7 +348,7 @@ def handle_jsonrpc_message(
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": build_mcp_tool_list(read_only_mode=read_only_mode)},
+                "result": {"tools": build_mcp_tool_list(access_mode=mode)},
             }
 
         if method == "tools/call":
@@ -247,7 +360,7 @@ def handle_jsonrpc_message(
                     "error": {"code": -32602, "message": "Missing tool 'name' string"},
                 }
             spec = TOOL_MAP.get(tname)
-            if spec is None or (read_only_mode and not spec.read_only):
+            if spec is None or not is_tool_allowed_in_mode(spec, mode):
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -266,6 +379,7 @@ def handle_jsonrpc_message(
 
             try:
                 raw_res = spec.handler(validated_args)
+                is_tool_error = bool(isinstance(raw_res, dict) and raw_res.get("ok") is False)
                 image_files = list(raw_res.get("images") or []) if spec.returns_images else []
                 cleaned = sanitize_remote_result(
                     raw_res,
@@ -285,33 +399,36 @@ def handle_jsonrpc_message(
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {"isError": False, "content": content_blocks},
+                    "result": {"isError": is_tool_error, "content": content_blocks},
                 }
             except auth.AuthRequiredError as ae:
+                err_txt = security.sanitize_error_text(str(ae)) if is_http else str(ae)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "isError": True,
-                        "content": [{"type": "text", "text": f"[재로그인 필요] {ae}"}],
+                        "content": [{"type": "text", "text": f"[재로그인 필요] {err_txt}"}],
                     },
                 }
             except (security.SecurityPolicyError, security.InputValidationError) as se:
+                err_txt = security.sanitize_error_text(str(se)) if is_http else str(se)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "isError": True,
-                        "content": [{"type": "text", "text": f"[요청 거부] {se}"}],
+                        "content": [{"type": "text", "text": f"[요청 거부] {err_txt}"}],
                     },
                 }
             except Exception as te:
+                err_txt = security.sanitize_error_text(str(te)) if is_http else str(te)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "isError": True,
-                        "content": [{"type": "text", "text": f"[도구 실행 오류] {type(te).__name__}: {te}"}],
+                        "content": [{"type": "text", "text": f"[도구 실행 오류] {type(te).__name__}: {err_txt}"}],
                     },
                 }
 
@@ -332,8 +449,9 @@ def handle_jsonrpc_message(
         }
 
 
-def run_stdio_mcp(*, read_only_mode: bool = False) -> int:
+def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) -> int:
     """Standard MCP stdio server using explicit UTF-8 byte streams (Windows CP949-safe)."""
+    mode = _resolve_effective_access_mode(access_mode, read_only_mode)
     in_buf = sys.stdin.buffer
     out_buf = sys.stdout.buffer
 
@@ -342,15 +460,30 @@ def run_stdio_mcp(*, read_only_mode: bool = False) -> int:
         out_buf.flush()
 
     while True:
-        raw_bytes = in_buf.readline(4 * 1024 * 1024)
+        raw_bytes = in_buf.readline(MAX_STDIO_LINE_BYTES + 1)
         if not raw_bytes:
             break
+        if len(raw_bytes) > MAX_STDIO_LINE_BYTES and not raw_bytes.endswith(b"\n"):
+            # Drain remainder of oversized line so it is never split into bogus messages
+            while True:
+                extra = in_buf.readline(MAX_STDIO_LINE_BYTES)
+                if not extra or extra.endswith(b"\n"):
+                    break
+            _write_obj(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Request line exceeded 4 MiB limit"},
+                }
+            )
+            continue
+
         line = raw_bytes.decode("utf-8", "replace").strip()
         if not line:
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, MemoryError):
             _write_obj(
                 {
                     "jsonrpc": "2.0",
@@ -367,7 +500,7 @@ def run_stdio_mcp(*, read_only_mode: bool = False) -> int:
             responses = [
                 r
                 for r in (
-                    handle_jsonrpc_message(m, is_http=False, read_only_mode=read_only_mode)
+                    handle_jsonrpc_message(m, is_http=False, access_mode=mode)
                     for m in msg
                 )
                 if r is not None
@@ -375,20 +508,26 @@ def run_stdio_mcp(*, read_only_mode: bool = False) -> int:
             if responses:
                 _write_obj(responses)
         else:
-            resp = handle_jsonrpc_message(msg, is_http=False, read_only_mode=read_only_mode)
+            resp = handle_jsonrpc_message(msg, is_http=False, access_mode=mode)
             if resp is not None:
                 _write_obj(resp)
     return 0
 
 
 def build_openapi_spec(
-    server_url: str, *, require_auth: bool = True, read_only_mode: bool = False
+    server_url: str,
+    *,
+    require_auth: bool = True,
+    access_mode: str = "full",
+    read_only_mode: bool = False,
 ) -> dict[str, Any]:
+    mode = _resolve_effective_access_mode(access_mode, read_only_mode)
     paths_spec: dict[str, Any] = {}
     base_response_schema = {
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
+            "status": {"type": "string"},
             "auth_required": {"type": "boolean"},
             "error": {"type": "string"},
             "pdf_download_url": {"type": "string"},
@@ -397,7 +536,7 @@ def build_openapi_spec(
         },
         "additionalProperties": True,
     }
-    for t in _active_tools(read_only_mode):
+    for t in _active_tools(access_mode=mode):
         op: dict[str, Any] = {
             "operationId": t.name,
             "summary": t.summary,
@@ -409,7 +548,6 @@ def build_openapi_spec(
                 }
             },
         }
-        # Omit requestBody on 0-parameter tools for ChatGPT Actions compatibility
         if t.schema.get("properties"):
             op["requestBody"] = {
                 "required": bool(t.schema.get("required")),
@@ -440,23 +578,66 @@ def _sanitize_log_path(raw_path: str) -> str:
     return re.sub(r"/files/\d+/[0-9a-fA-F]+/", "/files/<redacted>/", no_query)
 
 
-def run_http_connector(
+def _content_disposition_header(filename: str) -> str:
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._\-]+", "_", filename).strip("_")
+    if not ascii_fallback or ascii_fallback.startswith("."):
+        ext = Path(filename).suffix or ".bin"
+        ascii_fallback = f"document{ext}"
+    utf8_enc = urllib.parse.quote(filename, safe="")
+    return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_enc}"
+
+
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, *, ipv6: bool = False):
+        self.address_family = socket.AF_INET6 if ipv6 else socket.AF_INET
+        self._sem = threading.BoundedSemaphore(MAX_CONCURRENT_HTTP_REQUESTS)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._sem.acquire(timeout=10.0):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 42\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b'{"ok":false,"error":"Server busy (503)"}\r\n'
+                )
+            except Exception:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+
+def create_http_connector_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8765,
     public_url: str = "",
     require_auth: bool = True,
+    access_mode: str = "full",
     read_only_mode: bool = False,
-) -> int:
-    if not require_auth and host not in ("127.0.0.1", "::1", "localhost"):
+) -> ThreadingHTTPServer:
+    mode = _resolve_effective_access_mode(access_mode, read_only_mode)
+    clean_host = host.strip().strip("[]")
+    is_ipv6 = ":" in clean_host
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"} if is_ipv6 else {"127.0.0.1", "localhost"}
+    if not require_auth and clean_host.lower() not in ("127.0.0.1", "::1", "localhost"):
         raise RuntimeError("보안을 위해 `--no-auth`는 로컬 루프백(127.0.0.1 / localhost)에서만 허용돼.")
 
-    secrets_obj = get_or_create_connector_secrets()
-    bearer_bytes = secrets_obj["bearer_token"].encode("utf-8")
-    file_secret = secrets_obj["file_secret"]
-    effective_url = (public_url or f"http://{host}:{port}").rstrip("/")
-
-    allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]", host.lower()}
+    secret_store = _LiveSecretStore()
+    host_for_url = f"[{clean_host}]" if is_ipv6 else clean_host
+    # Resolve actual bound port if port == 0 after server creation below
+    allowed_hosts = {h.lower() for h in (*loopback_hosts, clean_host.lower())}
     allowed_origins = set(TRUSTED_WEB_AI_ORIGINS)
     if public_url:
         pu = urllib.parse.urlparse(public_url)
@@ -465,7 +646,13 @@ def run_http_connector(
         if pu.scheme and pu.netloc:
             allowed_origins.add(f"{pu.scheme}://{pu.netloc}".lower())
 
+    server_ref: dict[str, str] = {"effective_url": (public_url or f"http://{host_for_url}:{port}").rstrip("/")}
+
     class ConnectorHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(HTTP_SOCKET_TIMEOUT_SEC)
+            super().setup()
+
         def log_message(self, fmt: str, *args: Any) -> None:
             safe_args = tuple(
                 _sanitize_log_path(a) if isinstance(a, str) and "/" in a else a
@@ -474,9 +661,12 @@ def run_http_connector(
             sys.stderr.write(f"[snu-serve] {self.address_string()} - {fmt % safe_args}\n")
 
         def _check_host_and_origin(self) -> tuple[bool, str]:
-            raw_host = (self.headers.get("Host") or "").strip().lower()
-            host_only = raw_host.rsplit(":", 1)[0] if (raw_host.count(":") == 1 and not raw_host.endswith("]")) else raw_host
-            if not host_only or host_only not in allowed_hosts:
+            raw_host = (self.headers.get("Host") or "").strip()
+            try:
+                parsed_host = (urllib.parse.urlsplit(f"//{raw_host}").hostname or "").lower()
+            except ValueError:
+                parsed_host = ""
+            if not parsed_host or parsed_host not in allowed_hosts:
                 self._send_json(421, {"ok": False, "error": "Misdirected Request: untrusted Host header"})
                 return False, ""
 
@@ -501,6 +691,7 @@ def run_http_connector(
         def _check_auth(self, allowed_origin: str) -> bool:
             if not require_auth:
                 return True
+            bearer_bytes, _ = secret_store.refresh()
             hdr = self.headers.get("Authorization", "")
             if hdr.startswith("Bearer "):
                 candidate = hdr[7:].strip().encode("utf-8")
@@ -545,11 +736,18 @@ def run_http_connector(
             if not ok:
                 return
             route = urllib.parse.urlparse(self.path).path
+            eff_url = server_ref["effective_url"]
 
             if route == "/health":
                 self._send_json(
                     200,
-                    {"ok": True, "service": "snu-skill", "version": __version__, "read_only": read_only_mode},
+                    {
+                        "ok": True,
+                        "service": "snu-skill",
+                        "version": __version__,
+                        "access_mode": mode,
+                        "read_only": mode != "full",
+                    },
                     allowed_origin=origin,
                 )
                 return
@@ -557,13 +755,12 @@ def run_http_connector(
             if route == "/openapi.json":
                 self._send_json(
                     200,
-                    build_openapi_spec(effective_url, require_auth=require_auth, read_only_mode=read_only_mode),
+                    build_openapi_spec(eff_url, require_auth=require_auth, access_mode=mode),
                     allowed_origin=origin,
                 )
                 return
 
             if route == "/mcp":
-                # MCP Streamable HTTP spec: return 405 when server-initiated GET SSE stream is unused
                 self._send_json(
                     405,
                     {"error": "Method Not Allowed: send JSON-RPC POST requests to /mcp"},
@@ -572,25 +769,34 @@ def run_http_connector(
                 )
                 return
 
-            # Expiring, mtime-bound HMAC-signed media serving (`downloads/*.pdf` & `views/**/*.png` ONLY)
             if route.startswith("/files/"):
                 parts = route[len("/files/") :].split("/", 2)
                 if len(parts) == 3:
                     exp_str, sig, enc_rel = parts
                     rel = urllib.parse.unquote(enc_rel)
-                    verified_fp = verify_media_signature(rel, exp_str, sig, file_secret)
+                    _, live_file_secret = secret_store.refresh()
+                    verified_fp = verify_media_signature(rel, exp_str, sig, live_file_secret)
                     if verified_fp is not None:
-                        data_b = verified_fp.read_bytes()
-                        ctype = mimetypes.guess_type(verified_fp.name)[0] or "application/octet-stream"
-                        self.send_response(200)
-                        self._set_cors(origin)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Cache-Control", "private, no-store")
-                        self.send_header("X-Content-Type-Options", "nosniff")
-                        self.send_header("Content-Length", str(len(data_b)))
-                        self.end_headers()
-                        self.wfile.write(data_b)
-                        return
+                        try:
+                            file_size = verified_fp.stat().st_size
+                            ctype = mimetypes.guess_type(verified_fp.name)[0] or "application/octet-stream"
+                            self.send_response(200)
+                            self._set_cors(origin)
+                            self.send_header("Content-Type", ctype)
+                            self.send_header("Content-Disposition", _content_disposition_header(verified_fp.name))
+                            self.send_header("Cache-Control", "private, no-store")
+                            self.send_header("X-Content-Type-Options", "nosniff")
+                            self.send_header("Content-Length", str(file_size))
+                            self.end_headers()
+                            with open(verified_fp, "rb") as f:
+                                while True:
+                                    chunk = f.read(65536)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                            return
+                        except OSError:
+                            pass
                 self._send_json(403, {"error": "Invalid or expired media signature"}, allowed_origin=origin)
                 return
 
@@ -604,6 +810,9 @@ def run_http_connector(
                 return
 
             route = urllib.parse.urlparse(self.path).path
+            eff_url = server_ref["effective_url"]
+            _, live_file_secret = secret_store.refresh()
+
             cl_raw = self.headers.get("Content-Length", "0") or "0"
             try:
                 length = int(cl_raw)
@@ -618,9 +827,25 @@ def run_http_connector(
 
             # 1. MCP Streamable HTTP (`POST /mcp`)
             if route == "/mcp":
+                ver_hdr = (self.headers.get("MCP-Protocol-Version") or "").strip()
+                if ver_hdr and ver_hdr not in SUPPORTED_HTTP_MCP_VERSIONS:
+                    self._send_json(
+                        400,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Unsupported MCP-Protocol-Version header: {ver_hdr}",
+                            },
+                        },
+                        allowed_origin=origin,
+                    )
+                    return
+
                 try:
                     body = json.loads(raw_body) if raw_body.strip() else {}
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError, MemoryError):
                     self._send_json(
                         400,
                         {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
@@ -629,6 +854,20 @@ def run_http_connector(
                     return
 
                 if isinstance(body, list):
+                    if ver_hdr == "2025-06-18":
+                        self._send_json(
+                            400,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "JSON-RPC batch arrays are not supported in MCP 2025-06-18",
+                                },
+                            },
+                            allowed_origin=origin,
+                        )
+                        return
                     if not body:
                         self._send_json(
                             400,
@@ -642,9 +881,9 @@ def run_http_connector(
                             handle_jsonrpc_message(
                                 m,
                                 is_http=True,
-                                base_url=effective_url,
-                                file_secret=file_secret,
-                                read_only_mode=read_only_mode,
+                                base_url=eff_url,
+                                file_secret=live_file_secret,
+                                access_mode=mode,
                             )
                             for m in body
                         )
@@ -661,9 +900,9 @@ def run_http_connector(
                 resp = handle_jsonrpc_message(
                     body,
                     is_http=True,
-                    base_url=effective_url,
-                    file_secret=file_secret,
-                    read_only_mode=read_only_mode,
+                    base_url=eff_url,
+                    file_secret=live_file_secret,
+                    access_mode=mode,
                 )
                 if resp is None:
                     self.send_response(202)
@@ -677,12 +916,12 @@ def run_http_connector(
             if route.startswith("/api/tools/"):
                 try:
                     body = json.loads(raw_body) if raw_body.strip() else {}
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError, MemoryError):
                     self._send_json(400, {"ok": False, "error": "Invalid JSON body"}, allowed_origin=origin)
                     return
                 tname = route[len("/api/tools/") :].strip("/")
                 spec = TOOL_MAP.get(tname)
-                if spec is None or (read_only_mode and not spec.read_only):
+                if spec is None or not is_tool_allowed_in_mode(spec, mode):
                     self._send_json(404, {"ok": False, "error": f"Unknown or disabled tool: {tname}"}, allowed_origin=origin)
                     return
                 try:
@@ -690,39 +929,66 @@ def run_http_connector(
                     res = spec.handler(validated_args)
                     enriched = sanitize_remote_result(
                         res,
-                        base_url=effective_url,
-                        file_secret=file_secret,
+                        base_url=eff_url,
+                        file_secret=live_file_secret,
                         include_openai_files=True,
                     )
                     self._send_json(200, enriched, allowed_origin=origin)
                 except security.InputValidationError as ve:
-                    self._send_json(400, {"ok": False, "error": str(ve)}, allowed_origin=origin)
+                    self._send_json(400, {"ok": False, "error": security.sanitize_error_text(str(ve))}, allowed_origin=origin)
                 except security.SecurityPolicyError as se:
-                    self._send_json(403, {"ok": False, "error": str(se)}, allowed_origin=origin)
+                    self._send_json(403, {"ok": False, "error": security.sanitize_error_text(str(se))}, allowed_origin=origin)
                 except auth.AuthRequiredError as ae:
-                    # Return 200 with auth_required=true so ChatGPT Actions does not treat SNU SSO expiry as connector Bearer token failure
                     self._send_json(
                         200,
-                        {"ok": False, "auth_required": True, "error": str(ae)},
+                        {"ok": False, "auth_required": True, "error": security.sanitize_error_text(str(ae))},
                         allowed_origin=origin,
                     )
                 except Exception as te:
                     self._send_json(
                         500,
-                        {"ok": False, "error": f"{type(te).__name__}: {te}"},
+                        {"ok": False, "error": f"{type(te).__name__}: {security.sanitize_error_text(str(te))}"},
                         allowed_origin=origin,
                     )
                 return
 
             self._send_json(404, {"error": "Not found"}, allowed_origin=origin)
 
-    srv = ThreadingHTTPServer((host, port), ConnectorHandler)
+    srv = _BoundedHTTPServer((clean_host, port), ConnectorHandler, ipv6=is_ipv6)
+    bound_port = int(srv.server_address[1])
+    if not public_url:
+        server_ref["effective_url"] = f"http://{host_for_url}:{bound_port}"
+    return srv
+
+
+def run_http_connector(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    public_url: str = "",
+    require_auth: bool = True,
+    access_mode: str = "full",
+    read_only_mode: bool = False,
+) -> int:
+    mode = _resolve_effective_access_mode(access_mode, read_only_mode)
+    srv = create_http_connector_server(
+        host=host,
+        port=port,
+        public_url=public_url,
+        require_auth=require_auth,
+        access_mode=mode,
+    )
+    bound_port = int(srv.server_address[1])
+    clean_host = host.strip().strip("[]")
+    host_for_url = f"[{clean_host}]" if ":" in clean_host else clean_host
+    effective_url = (public_url or f"http://{host_for_url}:{bound_port}").rstrip("/")
+
     if not public_url:
         sys.stderr.write(
             "[안내] 외부 웹 AI(Claude.ai / ChatGPT Actions)에 연결할 때는 `--public-url https://...`을 함께 지정해 줘.\n"
         )
     sys.stderr.write(
-        f"SNU Web AI Connector & MCP Server started on {effective_url} (read_only={read_only_mode})\n"
+        f"SNU Web AI Connector & MCP Server started on {effective_url} (access_mode={mode})\n"
         f"  - Remote MCP endpoint: {effective_url}/mcp\n"
         f"  - OpenAPI 3.1 schema : {effective_url}/openapi.json\n"
     )

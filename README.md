@@ -16,10 +16,10 @@ cd snu-skill
 python3 install.py          # Windows는: python install.py
 ```
 
-- 현재 컴퓨터에 있는 AI 도구 폴더(`~/.claude/skills/snu`, `~/.agents/skills/snu`, `~/.codex/skills/snu`, `~/.gemini/skills/snu`, `~/.cursor/mcp.json`)를 감지해 기존 설정을 백업·보존하며 안전하게 연결합니다.
+- 현재 컴퓨터에 있는 AI 도구 폴더(`~/.claude/skills/snu`, `~/.agents/skills/snu`, `~/.codex/skills/snu`, `~/.gemini/skills/snu`, `~/.gemini/config/skills/snu`, `~/.cursor/mcp.json`)를 감지해 기존 링크·폴더·설정을 덮어쓰지 않고 안전하게 연결합니다(기존 항목 교체 시에만 `--force` 사용).
 - Claude Desktop 등록: `python3 install.py --target claude-desktop`
 
-### B. 웹사이트 AI 플러그인 / 원격 커넥터 연결 (개인 전용)
+### B. 웹사이트 AI 플러그인 / 원격 커넥터 연결
 
 ```bash
 # 1. 보안 연결 토큰 확인 (타인 공유 금지)
@@ -29,8 +29,12 @@ python3 scripts/snu serve --show-token
 python3 scripts/snu serve --port 8765 --public-url https://내-터널-주소.example.com
 ```
 
+- **권한 모드 분리 (`--access-mode`)**:
+  - `--access-mode public`: 비로그인 공개 도서관 검색·운영시간·시설 조회만 노출 (개인 대출·계정 정보 완전 차단)
+  - `--access-mode personal-read` (또는 `--read-only`): 본인 전용 대출 조회 및 원문 열람만 허용 (예약·연장·취소 차단)
+  - `--access-mode full` (기본값): 본인 전용 전체 기능
 - **ChatGPT Custom GPT Actions**: 스키마 URL에 `https://내-터널-주소.example.com/openapi.json`, 인증은 `API Key (Bearer)` 선택 후 토큰 입력
-- **원격 MCP 클라이언트 (`/mcp`)**: `Authorization: Bearer <토큰>` 헤더 사용 (조회 전용 모드는 `--read-only` 추가, 자세한 안내: [references/connectors.md](references/connectors.md))
+- **원격 MCP 클라이언트 (`/mcp`)**: `Authorization: Bearer <토큰>` 헤더 사용 (자세한 안내: [references/connectors.md](references/connectors.md))
 
 ## 2. 서울대 통합 로그인 (최초 1회)
 
@@ -38,7 +42,7 @@ python3 scripts/snu serve --port 8765 --public-url https://내-터널-주소.exa
 python3 scripts/snu auth login    # Windows: scripts\snu.cmd auth login
 ```
 
-컴퓨터에 브라우저 로그인 창이 열리면 평소 쓰는 방법(모바일 인증, QR, 패스키, 아이디)으로 서울대 통합 로그인을 완료합니다. 도서관 서버 검증까지 통과하면 세션이 자동 저장됩니다.
+컴퓨터에 브라우저 로그인 창이 열리면 평소 쓰는 방법(모바일 인증, QR, 패스키, 아이디)으로 서울대 통합 로그인을 완료합니다. 도서관 서버 실시간 검증까지 통과한 뒤에만 세션이 저장됩니다.
 
 ## 3. 현재 지원 기능 (`중앙도서관` 모듈)
 

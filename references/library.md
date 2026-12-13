@@ -24,6 +24,11 @@
 
 ## 3. 선택형 디스코드 전송 옵션
 
-코어 기능은 특정 메신저에 의존하지 않지만, 디스코드 채널로 파일이나 묶음 이미지를 바로 보내고 싶을 때는 두 가지 방법을 선택적으로 쓸 수 있다:
-1. 환경변수 `SNU_DISCORD_WEBHOOK_URL` 설정(일반 사용자 누구나 웹훅 주소 하나로 사용 가능) 또는 `SNU_DISCORD_BOT_TOKEN` + `--discord-channel <채널ID>`
-2. 원격 서버 환경에 `discord-api` 도구가 있을 때 `--discord-channel <채널ID>` 지정
+코어 기능은 특정 메신저에 의존하지 않지만, 디스코드 채널로 파일이나 묶음 이미지를 바로 보내고 싶을 때는 아래 방법을 선택적으로 쓸 수 있다:
+
+1. **웹훅(Webhook) 전송 (일반 사용자 누구나 사용 가능)**:
+   - 환경변수 `SNU_DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."` 설정 후 명령에 `--discord-channel webhook` 추가 (또는 `SNU_DISCORD_AUTO_WEBHOOK=1` 설정 시 자동 전송)
+2. **디스코드 봇 토큰 전송**:
+   - 환경변수 `SNU_DISCORD_BOT_TOKEN` 설정 후 `--discord-channel <채널ID>` 지정
+3. **서버 CLI 어댑터 전송**:
+   - 실행 환경에 `discord-api` 도구가 설치되어 있을 때 `--discord-channel <채널ID>` 지정

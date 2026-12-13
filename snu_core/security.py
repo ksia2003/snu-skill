@@ -1,11 +1,22 @@
 """
-Security, SSRF protection, path sandboxing, and runtime JSON Schema input validation.
+Security, DNS-pinned SSRF protection, Windows-safe path sandboxing, and JSON Schema validation.
+
+Hardened in Round 2:
+- Eliminates DNS-rebinding TOCTOU by pinning `http.client` TCP socket connections directly
+  to the validated IP address while preserving TLS `server_hostname` SNI & certificate verification.
+- Rejects URL userinfo (`user:pass@host`), non-standard ports (only 80/443 allowed), and all
+  non-global IP ranges (`not addr.is_global`).
+- Validates remote PDF targets and `/files/...` paths purely on string syntax BEFORE touching
+  the OS filesystem (prevents Windows UNC/SMB `\\\\attacker\\share`, DOS device names, or ADS probes).
 """
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
+import re
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,6 +24,21 @@ from pathlib import Path
 from typing import Any
 
 from . import paths
+
+_SAFE_BASENAME_PDF_RE = re.compile(r"^[A-Za-z0-9가-힣._()\-\s]{1,180}\.pdf$", re.I)
+_SAFE_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9_./\-]{3,180}$")
+_SAFE_MEDIA_REL_RE = re.compile(
+    r"^(downloads|views)/[A-Za-z0-9가-힣._()\-/\s]{1,220}\.(pdf|png)$", re.I
+)
+_WINDOWS_BAD_PATH_RE = re.compile(r"(^\\\\|^[A-Za-z]:|[\x00-\x1f]|:(?!//))")
+_WINDOWS_RESERVED_STEMS = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
 
 
 class InputValidationError(ValueError):
@@ -23,53 +49,140 @@ class SecurityPolicyError(PermissionError):
     """Raised when a URL or file path violates security boundaries."""
 
 
+def _has_windows_reserved_segment(rel_or_name: str) -> bool:
+    for seg in re.split(r"[/\\]", rel_or_name):
+        stem = seg.split(".", 1)[0].strip().upper()
+        if stem in _WINDOWS_RESERVED_STEMS:
+            return True
+    return False
+
+
 def _is_forbidden_ip(ip_str: str) -> bool:
     try:
-        addr = ipaddress.ip_address(ip_str)
+        addr = ipaddress.ip_address(ip_str.split("%", 1)[0])
     except ValueError:
         return True
-    return (
+    if not addr.is_global:
+        return True
+    if (
         addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
-    )
+    ):
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return _is_forbidden_ip(str(addr.ipv4_mapped))
+    return False
 
 
-def validate_external_url(url: str) -> str:
-    """Ensure URL is public HTTP(S) and does not resolve to loopback/private/link-local IPs."""
-    raw = (url or "").strip()
-    parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme.lower() not in ("http", "https"):
-        raise SecurityPolicyError("외부 주소는 http:// 또는 https:// 형식만 허용돼.")
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+def resolve_and_validate_public_host(host: str, port: int) -> list[str]:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h in ("localhost", "localhost.localdomain") or h.endswith((".local", ".internal")):
         raise SecurityPolicyError("로컬 또는 내부망 호스트 주소는 접근할 수 없어.")
 
-    # Direct IP literal check
     try:
-        ipaddress.ip_address(host)
-        if _is_forbidden_ip(host):
-            raise SecurityPolicyError("사설망·루프백·메타데이터 IP 주소는 접근할 수 없어.")
-        return raw
+        ipaddress.ip_address(h)
+        if _is_forbidden_ip(h):
+            raise SecurityPolicyError("사설망·루프백·비공인 IP 주소는 접근할 수 없어.")
+        return [h]
     except ValueError:
         pass
 
-    # DNS resolution check against SSRF / DNS rebinding to private networks
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
-        raise SecurityPolicyError(f"호스트 주소를 확인할 수 없어 ({host}): {e}") from e
+        raise SecurityPolicyError(f"호스트 주소를 확인할 수 없어 ({h}): {e}") from e
 
     if not infos:
-        raise SecurityPolicyError(f"호스트 주소를 해석할 수 없어: {host}")
+        raise SecurityPolicyError(f"호스트 주소를 해석할 수 없어: {h}")
+
+    valid_ips: list[str] = []
     for info in infos:
         ip_str = info[4][0]
         if _is_forbidden_ip(ip_str):
-            raise SecurityPolicyError(f"내부망 IP({ip_str})로 연결되는 주소는 차단돼.")
+            raise SecurityPolicyError(f"비공인/내부망 IP({ip_str})로 연결되는 주소는 차단돼.")
+        if ip_str not in valid_ips:
+            valid_ips.append(ip_str)
+    return valid_ips
+
+
+def validate_external_url(url: str) -> str:
+    """Validate public HTTP(S) URL syntax, port (80/443), no userinfo, and public DNS resolution."""
+    raw = (url or "").strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise SecurityPolicyError("유효하지 않은 주소 형식이야.")
+    parsed = urllib.parse.urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise SecurityPolicyError("외부 주소는 http:// 또는 https:// 형식만 허용돼.")
+    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
+        raise SecurityPolicyError("인증 정보가 포함된 URL(user@host)은 허용되지 않아.")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise SecurityPolicyError("유효하지 않은 포트 번호야.") from e
+    if port is not None and port not in (80, 443):
+        raise SecurityPolicyError("외부 주소는 표준 웹 포트(80, 443)만 허용돼.")
+
+    host = parsed.hostname or ""
+    resolve_and_validate_public_host(host, port or (443 if scheme == "https" else 80))
     return raw
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Connects directly to DNS-validated public IP(s) to eliminate DNS-rebinding TOCTOU."""
+
+    def connect(self) -> None:
+        ips = resolve_and_validate_public_host(self.host, self.port)
+        last_err: Exception | None = None
+        for ip in ips:
+            try:
+                self.sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+                return
+            except OSError as e:
+                last_err = e
+        raise last_err or OSError(f"연결 실패: {self.host}:{self.port}")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connects TCP to DNS-validated public IP while wrapping TLS with original `self.host` SNI."""
+
+    def connect(self) -> None:
+        ips = resolve_and_validate_public_host(self.host, self.port)
+        last_err: Exception | None = None
+        raw_sock: socket.socket | None = None
+        for ip in ips:
+            try:
+                raw_sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+                break
+            except OSError as e:
+                last_err = e
+        if raw_sock is None:
+            raise last_err or OSError(f"연결 실패: {self.host}:{self.port}")
+        try:
+            ctx = self._context  # type: ignore[attr-defined]
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+class SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        validate_external_url(req.full_url)
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self) -> None:
+        super().__init__(context=ssl.create_default_context())
+
+    def https_open(self, req):
+        validate_external_url(req.full_url)
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
 
 
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -90,8 +203,39 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+def build_safe_opener(*extra_handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        SafeHTTPHandler(),
+        SafeHTTPSHandler(),
+        SafeRedirectHandler(),
+        *extra_handlers,
+    )
+
+
+def validate_safe_media_relpath_syntax(rel_path: str) -> str:
+    """Validate `/files/...` relative path strictly as string BEFORE touching OS filesystem."""
+    s = (rel_path or "").strip()
+    if (
+        not s
+        or ".." in s
+        or "//" in s
+        or "\\" in s
+        or ":" in s
+        or s.startswith("/")
+        or _has_windows_reserved_segment(s)
+    ):
+        raise SecurityPolicyError("허용되지 않는 미디어 경로 형식이야.")
+    if not _SAFE_MEDIA_REL_RE.fullmatch(s):
+        raise SecurityPolicyError("허용되지 않는 미디어 파일 경로야.")
+    return s
+
+
 def resolve_pdf_input_target(target: str, *, allow_arbitrary_local: bool = False) -> Path | None:
-    """Resolve `target` to a local PDF Path if allowed, or return None if it is a record_id/URL."""
+    """Resolve `target` to a local PDF Path if allowed, or return None if it is a record_id/URL.
+
+    In remote mode (`allow_arbitrary_local=False`), arbitrary strings NEVER reach OS filesystem
+    calls (`exists()`, `expanduser()`, `resolve()`), blocking Windows UNC/SMB/device probing.
+    """
     t = (target or "").strip()
     if not t:
         raise InputValidationError("대상(target) 값이 비어 있어.")
@@ -99,53 +243,107 @@ def resolve_pdf_input_target(target: str, *, allow_arbitrary_local: bool = False
         validate_external_url(t)
         return None
 
-    # Allow basename lookup inside downloads_dir() (safe for remote MCP & OpenAPI too)
-    dl_root = paths.downloads_dir().resolve()
-    if "/" not in t and "\\" not in t and t.lower().endswith(".pdf"):
-        in_dl = (dl_root / t).resolve()
-        if in_dl.is_relative_to(dl_root) and in_dl.is_file():
-            return in_dl
+    if not allow_arbitrary_local:
+        # 1. Pure safe filename inside downloads_dir() (no slashes, backslashes, colons, .., or DOS device names)
+        if (
+            "/" not in t
+            and "\\" not in t
+            and ":" not in t
+            and ".." not in t
+            and not _has_windows_reserved_segment(t)
+            and _SAFE_BASENAME_PDF_RE.fullmatch(t)
+        ):
+            dl_root = paths.downloads_dir()
+            in_dl = dl_root / t
+            if paths.is_safe_media_file(in_dl):
+                return in_dl.resolve()
+            raise SecurityPolicyError(f"다운로드 폴더에서 '{t}' 파일을 찾을 수 없어.")
 
+        # 2. Otherwise must match strict Primo record_id syntax (no Windows UNC, drive letters, .., ~)
+        if (
+            ".." in t
+            or "//" in t
+            or "\\" in t
+            or t.startswith(("/", "./", "../", "~"))
+            or t.endswith("/")
+            or _WINDOWS_BAD_PATH_RE.search(t)
+            or _has_windows_reserved_segment(t)
+            or t.lower().endswith((".json", ".pdf", ".txt", ".key", ".pem", ".env"))
+            or not _SAFE_RECORD_ID_RE.fullmatch(t)
+        ):
+            raise SecurityPolicyError(
+                "원격 도구에서는 임의의 로컬 파일 경로에 접근할 수 없어. "
+                "도서관 자료 ID, 공개 URL, 또는 다운로드된 PDF 파일명만 지정해 줘."
+            )
+        return None
+
+    # Local CLI mode (`allow_arbitrary_local=True`)
+    if t.startswith("\\\\") or _has_windows_reserved_segment(t):
+        raise SecurityPolicyError("네트워크 공유(UNC) 또는 예약 장치 경로는 지원하지 않아.")
     cand = Path(t).expanduser()
     if cand.exists():
+        if paths._is_link_or_junction(cand):
+            raise SecurityPolicyError("심볼릭 링크 PDF 파일은 직접 열람할 수 없어.")
         resolved = cand.resolve()
-        if resolved.is_relative_to(dl_root) and resolved.is_file() and resolved.suffix.lower() == ".pdf":
-            return resolved
-        if not allow_arbitrary_local:
-            raise SecurityPolicyError(
-                "원격 도구 호출에서는 임의의 로컬 파일 경로에 접근할 수 없어. "
-                "도서관 자료 ID, 공개 URL, 또는 다운로드 폴더 안의 PDF 파일명만 지정해 줘."
-            )
         if not resolved.is_file() or resolved.suffix.lower() != ".pdf":
             raise SecurityPolicyError("로컬 파일은 `.pdf` 파일만 열람할 수 있어.")
-        # Never allow reading inside private data_dir outside downloads/
-        data_root = paths.get_data_dir().resolve()
+        data_root = paths.get_data_dir()
+        dl_root = paths.downloads_dir()
         if resolved.is_relative_to(data_root) and not resolved.is_relative_to(dl_root):
             raise SecurityPolicyError("인증 보호 폴더의 파일은 열람할 수 없어.")
         return resolved
 
-    # If it looks like a filesystem path rather than a Primo record_id, fail clearly
-    if t.startswith(("/", "./", "../", "~")) or "\\" in t:
-        raise SecurityPolicyError("지정한 PDF 파일을 찾을 수 없거나 접근이 허용되지 않아.")
+    if "/" not in t and "\\" not in t and _SAFE_BASENAME_PDF_RE.fullmatch(t):
+        in_dl = paths.downloads_dir() / t
+        if paths.is_safe_media_file(in_dl):
+            return in_dl.resolve()
+
+    if t.startswith(("/", "./", "../", "~")) or "\\" in t or re.match(r"^[A-Za-z]:", t):
+        raise SecurityPolicyError("지정한 PDF 파일을 찾을 수 없어.")
     return None
 
 
 def validate_cli_pdf_output_path(out_path: str) -> Path:
-    resolved = Path(out_path).expanduser().resolve()
+    if out_path.strip().startswith("\\\\") or _has_windows_reserved_segment(out_path):
+        raise SecurityPolicyError("네트워크 공유(UNC) 또는 예약 장치 경로에는 저장할 수 없어.")
+    cand = Path(out_path).expanduser()
+    if cand.exists() and paths._is_link_or_junction(cand):
+        raise SecurityPolicyError("심볼릭 링크 경로에는 덮어쓸 수 없어.")
+    resolved = cand.resolve()
     if resolved.suffix.lower() != ".pdf":
         raise SecurityPolicyError("저장 파일 경로는 반드시 `.pdf` 확장자여야 해.")
     for part in resolved.parts:
         if part.startswith(".") and part not in (".", ".."):
             raise SecurityPolicyError("숨김 폴더나 설정 파일 경로에는 저장할 수 없어.")
-    data_root = paths.get_data_dir().resolve()
-    dl_root = paths.downloads_dir().resolve()
+    data_root = paths.get_data_dir()
+    dl_root = paths.downloads_dir()
     if resolved.is_relative_to(data_root) and not resolved.is_relative_to(dl_root):
         raise SecurityPolicyError("인증 데이터 폴더 내부에는 직접 저장할 수 없어.")
     return resolved
 
 
+def sanitize_url_for_remote(url: str) -> str:
+    """Strip sensitive session/token query parameters from URLs returned to remote connectors."""
+    if not url:
+        return ""
+    return re.sub(
+        r"([?&](?:token|key|sig|pds_handle|ticket|jwt|session|access_token)=)[^&\s#]+",
+        r"\1<redacted>",
+        str(url),
+        flags=re.I,
+    )
+
+
+def sanitize_error_text(text: str) -> str:
+    """Redact local filesystem paths and query tokens from remote error responses."""
+    s = sanitize_url_for_remote(str(text or ""))
+    s = re.sub(r"(/[A-Za-z0-9가-힣._\-\[\]()]+){2,}", "<local-path>", s)
+    s = re.sub(r"[A-Za-z]:\\[A-Za-z0-9가-힣._\-\\\[\]()]+", "<local-path>", s)
+    return s[:400]
+
+
 def validate_tool_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]:
-    """Runtime JSON Schema validator preventing type confusion (e.g. `submit: 'false'` -> True)."""
+    """Runtime JSON Schema validator preventing type confusion (`submit: 'false'`)."""
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, dict):

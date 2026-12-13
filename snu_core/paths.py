@@ -1,13 +1,40 @@
-"""OS-standard secure storage paths strictly outside any Git repository."""
+"""
+OS-standard secure storage paths strictly outside the Git repository.
+
+Hardened in Round 2:
+- Rejects `SNU_DATA_DIR` or `XDG_DATA_HOME` paths located inside the skill repository.
+- Rejects symlinked or Windows-junction `data_dir`, `downloads`, or `views` directories
+  and verifies every path component up to `data_dir` in `is_safe_media_file`.
+- Provides re-entrant cross-thread and cross-process file locking (`file_lock`,
+  `browser_operation_lock`) so nested calls in the same thread never self-deadlock `flock`.
+"""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+_PROC_THREAD_LOCK = threading.RLock()
+_THREAD_HELD_LOCKS = threading.local()
+
+
+def _is_link_or_junction(p: Path) -> bool:
+    try:
+        if p.is_symlink():
+            return True
+        is_junc = getattr(p, "is_junction", None)
+        if callable(is_junc) and is_junc():
+            return True
+    except OSError:
+        return True
+    return False
 
 
 def _real_user_home() -> Path:
@@ -23,28 +50,64 @@ def _real_user_home() -> Path:
     return Path.home()
 
 
+def _assert_not_symlink_or_inside_repo(p: Path) -> None:
+    if _is_link_or_junction(p):
+        raise PermissionError(f"보안을 위해 데이터 폴더에는 심볼릭 링크/연결점을 허용하지 않아: {p}")
+    for parent in p.parents:
+        if _is_link_or_junction(parent):
+            # Allow standard OS root symlinks like macOS `/var -> /private/var` or `/tmp`,
+            # but reject symlinks inside the skill repository
+            break
+    resolved_repo = REPO_ROOT.resolve()
+    resolved_target = p.resolve() if p.exists() else p.parent.resolve() / p.name
+    if resolved_target == resolved_repo or resolved_target.is_relative_to(resolved_repo):
+        raise PermissionError("보안을 위해 데이터 폴더는 스킬 Git 저장소 바깥이어야 해.")
+
+
 def get_data_dir() -> Path:
-    """Return OS-native private user data directory (never inside the Git repo)."""
+    """Return OS-native private user data directory (strictly outside the Git repo)."""
     override = os.environ.get("SNU_DATA_DIR", "").strip()
     if override:
-        base = Path(override).expanduser().resolve()
+        cand = Path(override).expanduser()
+        if not cand.is_absolute():
+            raise PermissionError("`SNU_DATA_DIR`는 절대 경로여야 해.")
+        base = cand
     elif sys.platform == "darwin":
         base = _real_user_home() / "Library" / "Application Support" / "snu"
     elif os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA")
-        base = (Path(local_app) if local_app else (_real_user_home() / "AppData" / "Local")) / "snu"
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        root = (
+            Path(local_app)
+            if (local_app and Path(local_app).is_absolute())
+            else (_real_user_home() / "AppData" / "Local")
+        )
+        base = root / "snu"
     else:
         xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-        base = (Path(xdg) if xdg else (_real_user_home() / ".local" / "share")) / "snu"
+        root = (
+            Path(xdg)
+            if (xdg and Path(xdg).is_absolute())
+            else (_real_user_home() / ".local" / "share")
+        )
+        base = root / "snu"
 
+    _assert_not_symlink_or_inside_repo(base)
     for sub in (base, base / "downloads", base / "views"):
+        if sub.exists() and _is_link_or_junction(sub):
+            raise PermissionError(f"보호 폴더가 심볼릭 링크/연결점으로 변경되어 거부했어: {sub}")
         sub.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if _is_link_or_junction(sub):
+            raise PermissionError(f"보호 폴더 심볼릭 링크 감지: {sub}")
         if os.name != "nt":
             try:
                 os.chmod(sub, 0o700)
             except OSError:
                 pass
-    return base
+    resolved_base = base.resolve()
+    resolved_repo = REPO_ROOT.resolve()
+    if resolved_base == resolved_repo or resolved_base.is_relative_to(resolved_repo):
+        raise PermissionError("보안을 위해 데이터 폴더는 스킬 Git 저장소 바깥이어야 해.")
+    return resolved_base
 
 
 def auth_file() -> Path:
@@ -71,6 +134,10 @@ def connector_secret_file() -> Path:
     return get_data_dir() / "connector_secret.json"
 
 
+def connector_secret_lock_file() -> Path:
+    return get_data_dir() / "connector_secret.lock"
+
+
 def downloads_dir() -> Path:
     return get_data_dir() / "downloads"
 
@@ -81,6 +148,8 @@ def views_dir() -> Path:
 
 def chrome_profile_dir() -> Path:
     d = get_data_dir() / "chrome-profile"
+    if d.exists() and _is_link_or_junction(d):
+        raise PermissionError("크롬 프로필 폴더에는 심볼릭 링크를 사용할 수 없어.")
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name != "nt":
         try:
@@ -90,23 +159,95 @@ def chrome_profile_dir() -> Path:
     return d
 
 
+@contextlib.contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Re-entrant cross-thread and cross-process exclusive file lock."""
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = str(lock_path.resolve())
+    held: dict[str, int] | None = getattr(_THREAD_HELD_LOCKS, "counts", None)
+    if held is None:
+        held = {}
+        _THREAD_HELD_LOCKS.counts = held
+
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+
+    with _PROC_THREAD_LOCK:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt  # type: ignore
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt  # type: ignore
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def browser_operation_lock() -> Iterator[None]:
+    with file_lock(browser_lock_file()):
+        yield
+
+
 def is_safe_media_file(candidate: Path) -> bool:
-    """Allow public/remote serving ONLY for .pdf/.png inside downloads/ or views/."""
+    """Allow public/remote serving ONLY for real non-symlink .pdf/.png inside downloads/ or views/."""
     try:
+        data_root = get_data_dir()
+        dl_root = downloads_dir()
+        vw_root = views_dir()
+        if _is_link_or_junction(candidate):
+            return False
+        # Walk parents up to data_root to verify no intermediate directory is a symlink/junction
+        cur = candidate
+        for _ in range(8):
+            if _is_link_or_junction(cur):
+                return False
+            if cur == data_root or cur.parent == cur:
+                break
+            cur = cur.parent
         resolved = candidate.resolve(strict=True)
-    except OSError:
+    except (OSError, PermissionError):
         return False
     if not resolved.is_file():
         return False
     if resolved.suffix.lower() not in (".pdf", ".png"):
         return False
-    dl_root = downloads_dir().resolve()
-    vw_root = views_dir().resolve()
+    if not resolved.is_relative_to(data_root):
+        return False
     return resolved.is_relative_to(dl_root) or resolved.is_relative_to(vw_root)
 
 
 def write_private_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.exists() and _is_link_or_junction(path):
+        raise PermissionError(f"심볼릭 링크 파일에는 쓸 수 없어: {path}")
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
     )
@@ -129,7 +270,7 @@ def write_private_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def read_private_json(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
+    if not path.exists() or _is_link_or_junction(path):
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))

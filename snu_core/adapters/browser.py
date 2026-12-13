@@ -1,14 +1,21 @@
 """
 Pluggable Browser Adapter (zero required third-party dependencies).
 
-Hardened after security & portability review:
-- Removed `--remote-allow-origins=*` so local web pages cannot hijack the CDP port.
-- RFC 6455 WebSocket validates `Sec-WebSocket-Accept`, sends properly masked `pong` frames
-  with payload, keeps a persistent connection with hard deadlines, and pins `targetId`.
-- Reattaches to an active local Chrome session (`local_browser.json`) across `open -> next`
-  and `auth login --no-wait -> auth save`, with thread-safe locking.
-- Preserves session cookies (`expires <= 0` omitted on `Network.setCookies`).
-- Uses `stdin=subprocess.DEVNULL` and `encoding="utf-8"` on all child processes.
+Hardened in Round 2:
+- Removed `--remote-allow-origins=*` and verifies CDP WebSocket stays on `127.0.0.1`.
+- Strict RFC 6455 `_LocalWebSocket`: socket cleanup on handshake error, 16 KB header cap,
+  32 MB frame/message cap, `Upgrade`/`Connection`/`Sec-WebSocket-Accept` verification,
+  unmasked server frame enforcement, control-frame & continuation-frame state checks,
+  and monotonic `time.monotonic()` deadlines across multi-frame reads.
+- Non-idempotent CDP calls (`mutating=True`, `press_key`) set `retryable=False` and
+  `TimeoutError` is never retried, preventing duplicate form submissions.
+- Tab-role isolation (`login`, `reader`, `ephemeral`): background tasks (`refresh_user_jwt`,
+  `library_hold`, `library_download`) use ephemeral tabs (`/json/new` + `/json/close`) so they
+  never hijack an open `web-view` reader tab or interactive login tab; `reader` fails cleanly
+  if its pinned tab was closed instead of falling back to an arbitrary tab.
+- Active Chrome PID check before cleaning stale `SingletonLock` files, and `kill -> wait` cleanup.
+- Browser-level SSRF defense: disallows `file://`, applies CDP `Network.setBlockedURLs` against
+  localhost/private IP patterns, and re-validates post-redirect `location.href`.
 """
 
 from __future__ import annotations
@@ -28,75 +35,162 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .. import paths
+from .. import paths, security
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _BROWSER_LOCK = threading.RLock()
+MAX_WS_HANDSHAKE_BYTES = 16_384
+MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024
+
+_CDP_BLOCKED_URL_PATTERNS = [
+    "file://*",
+    "ftp://*",
+    "http://localhost*",
+    "https://localhost*",
+    "http://127.*",
+    "https://127.*",
+    "http://0.0.0.0*",
+    "https://0.0.0.0*",
+    "http://10.*",
+    "https://10.*",
+    "http://192.168.*",
+    "https://192.168.*",
+    "http://169.254.*",
+    "https://169.254.*",
+    "http://[::1]*",
+    "https://[::1]*",
+]
 
 
 def _validate_nav_url(url: str) -> str:
     u = (url or "").strip()
-    if u.startswith(("http://", "https://", "about:blank")):
+    if u == "about:blank":
         return u
-    if u.startswith("file:///") and u.lower().split("#", 1)[0].endswith(".pdf"):
-        return u
-    raise ValueError(f"허용되지 않는 브라우저 이동 주소 형식이야: {u[:60]}")
+    return security.validate_external_url(u)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=4,
+            )
+            return str(pid) in (proc.stdout or "")
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _profile_has_live_singleton_owner(prof: Path) -> bool:
+    lock_p = prof / "SingletonLock"
+    if os.name != "nt" and lock_p.is_symlink():
+        try:
+            target = os.readlink(lock_p)
+            # Chromium POSIX SingletonLock format: "<hostname>-<pid>"
+            if "-" in target:
+                host_part, pid_part = target.rsplit("-", 1)
+                if pid_part.isdigit() and host_part == socket.gethostname():
+                    return _pid_is_alive(int(pid_part))
+        except OSError:
+            pass
+    return False
 
 
 class _LocalWebSocket:
-    """RFC 6455 WebSocket client for 127.0.0.1 Chrome DevTools Protocol."""
+    """RFC 6455 WebSocket client strictly bound to 127.0.0.1 Chrome DevTools Protocol."""
 
     def __init__(self, ws_url: str, timeout: float = 25.0) -> None:
         parsed = urllib.parse.urlparse(ws_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 80
+        if parsed.scheme not in ("ws",):
+            raise security.SecurityPolicyError("CDP WebSocket은 로컬 ws:// 프로토콜만 허용돼.")
+        host = (parsed.hostname or "").lower()
+        if host != "127.0.0.1":
+            raise security.SecurityPolicyError(f"CDP WebSocket은 127.0.0.1에만 연결할 수 있어: {host}")
+        port = parsed.port
+        if not port or not (1 <= port <= 65535):
+            raise RuntimeError("유효하지 않은 CDP WebSocket 포트야.")
         resource = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
 
-        self._sock = socket.create_connection((host, port), timeout=timeout)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        expected_accept = base64.b64encode(
-            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
-        ).decode("ascii")
+        deadline = time.monotonic() + max(1.0, timeout)
+        self._sock = socket.create_connection((host, port), timeout=max(1.0, timeout))
+        self._leftover = b""
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
 
-        handshake = (
-            f"GET {resource} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self._sock.sendall(handshake.encode("ascii"))
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("CDP WebSocket handshake closed unexpectedly.")
-            buf += chunk
-        header_bytes, self._leftover = buf.split(b"\r\n\r\n", 1)
-        lines = header_bytes.decode("latin-1", "replace").split("\r\n")
-        if " 101 " not in lines[0]:
-            raise RuntimeError(f"CDP WebSocket handshake failed: {lines[0]}")
-        hdrs = {
-            k.strip().lower(): v.strip()
-            for line in lines[1:]
-            if ":" in line
-            for k, v in [line.split(":", 1)]
-        }
-        if hdrs.get("sec-websocket-accept") != expected_accept:
+            handshake = (
+                f"GET {resource} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self._sock.sendall(handshake.encode("ascii"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("CDP WebSocket handshake timed out.")
+                self._sock.settimeout(rem)
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("CDP WebSocket handshake closed unexpectedly.")
+                buf += chunk
+                if len(buf) > MAX_WS_HANDSHAKE_BYTES:
+                    raise RuntimeError("CDP WebSocket handshake header exceeded 16 KB limit.")
+
+            header_bytes, self._leftover = buf.split(b"\r\n\r\n", 1)
+            lines = header_bytes.decode("latin-1", "replace").split("\r\n")
+            status_parts = lines[0].split()
+            if len(status_parts) < 2 or status_parts[1] != "101":
+                raise RuntimeError(f"CDP WebSocket handshake failed: {lines[0][:120]}")
+            hdrs = {
+                k.strip().lower(): v.strip()
+                for line in lines[1:]
+                if ":" in line
+                for k, v in [line.split(":", 1)]
+            }
+            if hdrs.get("upgrade", "").lower() != "websocket":
+                raise RuntimeError("CDP WebSocket missing Upgrade: websocket header.")
+            conn_tokens = {tok.strip().lower() for tok in hdrs.get("connection", "").split(",")}
+            if "upgrade" not in conn_tokens:
+                raise RuntimeError("CDP WebSocket missing Connection: Upgrade header.")
+            if hdrs.get("sec-websocket-accept") != expected_accept:
+                raise RuntimeError("CDP WebSocket Sec-WebSocket-Accept mismatch.")
+        except Exception:
             self.close()
-            raise RuntimeError("CDP WebSocket Sec-WebSocket-Accept mismatch.")
+            raise
 
-    def settimeout(self, timeout: float) -> None:
-        self._sock.settimeout(timeout)
-
-    def _recv_exact(self, n: int) -> bytes:
+    def _recv_exact(self, n: int, deadline: float) -> bytes:
         data = self._leftover[:n]
         self._leftover = self._leftover[n:]
         while len(data) < n:
-            chunk = self._sock.recv(max(4096, n - len(data)))
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("CDP WebSocket receive deadline exceeded.")
+            self._sock.settimeout(rem)
+            chunk = self._sock.recv(min(65536, max(4096, n - len(data))))
             if not chunk:
                 raise EOFError("CDP WebSocket connection closed.")
             need = n - len(data)
@@ -105,7 +199,12 @@ class _LocalWebSocket:
                 self._leftover += chunk[need:]
         return data
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
+    def _send_frame(self, opcode: int, payload: bytes, deadline: float | None = None) -> None:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("CDP WebSocket send deadline exceeded.")
+            self._sock.settimeout(rem)
         mask = os.urandom(4)
         length = len(payload)
         header = bytearray([0x80 | (opcode & 0x0F)])
@@ -121,37 +220,73 @@ class _LocalWebSocket:
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         self._sock.sendall(bytes(header) + masked)
 
-    def send_text(self, text: str) -> None:
-        self._send_frame(0x1, text.encode("utf-8"))
+    def send_text(self, text: str, deadline: float | None = None) -> None:
+        self._send_frame(0x1, text.encode("utf-8"), deadline=deadline)
 
-    def recv_text(self) -> str:
+    def recv_text(self, deadline: float) -> str:
         fragments: list[bytes] = []
+        total_len = 0
+        expecting_continuation = False
+
         while True:
-            b1, b2 = self._recv_exact(2)
+            b1, b2 = self._recv_exact(2, deadline)
             fin = bool(b1 & 0x80)
+            rsv = b1 & 0x70
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._recv_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._recv_exact(8))[0]
-            mask_key = self._recv_exact(4) if masked else b""
-            payload = self._recv_exact(length)
+            if rsv:
+                raise RuntimeError("Unexpected WebSocket RSV bits set by server.")
             if masked:
-                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+                raise RuntimeError("RFC 6455 violation: server-to-client frame must not be masked.")
+
+            length = b2 & 0x7F
+            if opcode >= 0x8 and (not fin or length > 125):
+                raise RuntimeError("RFC 6455 violation: fragmented or oversized control frame.")
+
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2, deadline))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8, deadline))[0]
+
+            if length > MAX_WS_MESSAGE_BYTES or (total_len + length) > MAX_WS_MESSAGE_BYTES:
+                raise RuntimeError("CDP WebSocket message exceeded 32 MB safety limit.")
+
+            payload = self._recv_exact(length, deadline)
+
             if opcode == 0x8:
+                try:
+                    self._send_frame(0x8, payload[:2], deadline=time.monotonic() + 1.0)
+                except Exception:
+                    pass
+                self.close()
                 raise EOFError("CDP WebSocket closed by browser.")
             if opcode == 0x9:
-                # RFC 6455: Pong frame MUST echo the Ping application data, masked from client
-                self._send_frame(0xA, payload)
+                self._send_frame(0xA, payload, deadline=deadline)
                 continue
             if opcode == 0xA:
                 continue
-            if opcode in (0x0, 0x1, 0x2):
+
+            if opcode in (0x1, 0x2):
+                if expecting_continuation:
+                    raise RuntimeError("RFC 6455 violation: new data frame before continuation finished.")
                 fragments.append(payload)
+                total_len += len(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8", "replace")
+                expecting_continuation = True
+                continue
+
+            if opcode == 0x0:
+                if not expecting_continuation:
+                    raise RuntimeError("RFC 6455 violation: unexpected continuation frame.")
+                fragments.append(payload)
+                total_len += len(payload)
+                if fin:
+                    expecting_continuation = False
+                    return b"".join(fragments).decode("utf-8", "replace")
+                continue
+
+            raise RuntimeError(f"Unsupported WebSocket opcode: {opcode}")
 
     def close(self) -> None:
         try:
@@ -162,7 +297,7 @@ class _LocalWebSocket:
 
 def find_local_browser_executable() -> str | None:
     override = os.environ.get("SNU_CHROME_PATH", "").strip()
-    if override and Path(override).exists():
+    if override and Path(override).is_file():
         return override
 
     candidates: list[str] = []
@@ -200,23 +335,35 @@ def find_local_browser_executable() -> str | None:
             candidates.append(found)
 
     for c in candidates:
-        if Path(c).exists():
+        if Path(c).is_file():
             return c
     return None
 
 
 class LocalCDPBrowserAdapter:
-    """Cross-platform local browser controller (macOS / Windows / Linux)."""
+    """Cross-platform local browser controller with per-role tab isolation."""
 
     name = "local-cdp"
 
-    def __init__(self, headless: bool = True, keep_alive: bool = False) -> None:
+    def __init__(
+        self,
+        headless: bool = True,
+        keep_alive: bool = False,
+        *,
+        tab_role: str = "ephemeral",
+        require_existing_tab: bool = False,
+    ) -> None:
         self.headless = headless
         self.keep_alive = keep_alive
+        self.tab_role = tab_role  # "ephemeral" | "reader" | "login"
+        self.require_existing_tab = require_existing_tab
         self._proc: subprocess.Popen[bytes] | None = None
         self._port: int | None = None
         self._target_id: str | None = None
+        self._attached_existing_browser = False
+        self._created_ephemeral_tab = False
         self._ws: _LocalWebSocket | None = None
+        self._network_policy_applied = False
         self._msg_id = 0
 
     @staticmethod
@@ -247,6 +394,11 @@ class LocalCDPBrowserAdapter:
                 )
             else:
                 os.kill(pid, signal.SIGTERM)
+                for _ in range(12):
+                    if not _pid_is_alive(pid):
+                        return
+                    time.sleep(0.15)
+                os.kill(pid, signal.SIGKILL)
         except Exception:
             pass
 
@@ -254,27 +406,53 @@ class LocalCDPBrowserAdapter:
         if self._ws is not None:
             self._ws.close()
             self._ws = None
+        self._network_policy_applied = False
+
+    def _read_session_record(self) -> dict[str, Any]:
+        return paths.read_private_json(paths.local_browser_session_file()) or {}
+
+    def _save_session_record(self) -> None:
+        if not self._port:
+            return
+        prev = self._read_session_record()
+        pid = self._proc.pid if self._proc is not None else int(prev.get("pid") or 0)
+        rec = {
+            "pid": pid,
+            "port": self._port,
+            "headless": self.headless,
+            "reader_target_id": prev.get("reader_target_id") or "",
+            "login_target_id": prev.get("login_target_id") or "",
+            "updated_at": int(time.time()),
+        }
+        if self.tab_role == "reader" and self._target_id is not None:
+            rec["reader_target_id"] = self._target_id
+        elif self.tab_role == "login" and self._target_id is not None:
+            rec["login_target_id"] = self._target_id
+        paths.write_private_json(paths.local_browser_session_file(), rec)
 
     def _try_reattach_saved(self, want_headless: bool) -> bool:
-        saved = paths.read_private_json(paths.local_browser_session_file())
+        saved = self._read_session_record()
         if not saved:
             return False
         port = int(saved.get("port") or 0)
         pid = int(saved.get("pid") or 0)
         saved_headless = bool(saved.get("headless", True))
         if port and self._cdp_alive(port):
-            # If user needs a visible login window (`want_headless=False`) while headless is running, restart
             if (not want_headless) and saved_headless:
                 self._kill_pid(pid)
                 paths.local_browser_session_file().unlink(missing_ok=True)
-                time.sleep(0.5)
+                time.sleep(0.4)
                 return False
             self._port = port
-            self._target_id = saved.get("target_id") or None
+            self._attached_existing_browser = True
             self.headless = saved_headless
-            self.keep_alive = True
+            if self.tab_role == "reader":
+                self._target_id = saved.get("reader_target_id") or None
+            elif self.tab_role == "login":
+                self._target_id = saved.get("login_target_id") or None
             return True
-        paths.local_browser_session_file().unlink(missing_ok=True)
+        if not _pid_is_alive(pid):
+            paths.local_browser_session_file().unlink(missing_ok=True)
         return False
 
     def _ensure_started(self, headless: bool | None = None) -> int:
@@ -289,6 +467,11 @@ class LocalCDPBrowserAdapter:
                 assert self._port is not None
                 return self._port
 
+            if self.require_existing_tab:
+                raise security.InputValidationError(
+                    "현재 실행 중인 웹 열람기 세션이 없어. 먼저 `action='open'`으로 자료를 열어 줘."
+                )
+
             exe = find_local_browser_executable()
             if not exe:
                 raise RuntimeError(
@@ -296,8 +479,13 @@ class LocalCDPBrowserAdapter:
                     "Chrome을 설치하거나 `SNU_CHROME_PATH` 환경변수에 브라우저 경로를 지정해 줘."
                 )
 
-            # Remove stale SingletonLock if previous browser crashed
             prof = paths.chrome_profile_dir()
+            saved = self._read_session_record()
+            saved_pid = int(saved.get("pid") or 0)
+            if _pid_is_alive(saved_pid) or _profile_has_live_singleton_owner(prof):
+                raise RuntimeError(
+                    "동일한 크롬 프로필을 사용 중인 브라우저 프로세스가 이미 실행 중이야. 잠시 후 다시 시도해 줘."
+                )
             for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
                 lp = prof / lock_name
                 if lp.is_symlink() or lp.exists():
@@ -335,31 +523,39 @@ class LocalCDPBrowserAdapter:
 
             self._proc = subprocess.Popen(args, **popen_kwargs)
             self._port = port
-            deadline = time.time() + 15.0
-            while time.time() < deadline:
+            self._attached_existing_browser = False
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
                 if self._cdp_alive(port):
                     if self.keep_alive:
                         self._save_session_record()
                     return port
                 time.sleep(0.25)
+            self.stop_persistent()
             raise RuntimeError("로컬 브라우저 디버깅 포트 연결 시간이 초과됐어.")
 
-    def _save_session_record(self) -> None:
-        if not self._port:
+    def _create_new_tab(self, port: int) -> dict[str, Any]:
+        for method in ("PUT", "GET"):
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/json/new?about:blank", method=method
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except Exception:
+                continue
+        raise RuntimeError("브라우저 새 작업 탭을 열지 못했어.")
+
+    def _close_tab(self, port: int, target_id: str) -> None:
+        if not port or not target_id:
             return
-        pid = self._proc.pid if self._proc is not None else (
-            (paths.read_private_json(paths.local_browser_session_file()) or {}).get("pid") or 0
-        )
-        paths.write_private_json(
-            paths.local_browser_session_file(),
-            {
-                "pid": pid,
-                "port": self._port,
-                "target_id": self._target_id or "",
-                "headless": self.headless,
-                "updated_at": int(time.time()),
-            },
-        )
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/json/close/{target_id}", timeout=3
+            ):
+                pass
+        except Exception:
+            pass
 
     def _resolve_page_ws_url(self) -> str:
         port = self._ensure_started()
@@ -371,46 +567,100 @@ class LocalCDPBrowserAdapter:
             for t in pages:
                 if t.get("id") == self._target_id:
                     return t["webSocketDebuggerUrl"]
+            if self.require_existing_tab:
+                raise security.InputValidationError(
+                    "열려 있던 웹 열람기 탭이 닫혔어. 먼저 `action='open'`으로 자료를 다시 열어 줘."
+                )
+            self._target_id = None
 
-        if pages:
-            self._target_id = pages[0].get("id")
-            if self.keep_alive:
-                self._save_session_record()
-            return pages[0]["webSocketDebuggerUrl"]
+        if self.require_existing_tab:
+            raise security.InputValidationError(
+                "현재 열려 있는 지정 탭이 없어. 먼저 `action='open'`으로 자료를 열어 줘."
+            )
 
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?about:blank", method="PUT")
-        with urllib.request.urlopen(req, timeout=5) as r:
-            created = json.loads(r.read().decode("utf-8"))
+        # Ephemeral task attaching to a persistent browser MUST create its own isolated tab
+        # so it never hijacks or navigates the user's open reader or login tab.
+        saved = self._read_session_record()
+        reserved_ids = {
+            saved.get("reader_target_id") or "",
+            saved.get("login_target_id") or "",
+        } - {""}
+
+        if self.tab_role == "ephemeral" and (self._attached_existing_browser or reserved_ids):
+            created = self._create_new_tab(port)
+            self._target_id = created.get("id")
+            self._created_ephemeral_tab = True
+            return created["webSocketDebuggerUrl"]
+
+        for t in pages:
+            if t.get("id") not in reserved_ids:
+                self._target_id = t.get("id")
+                if self.keep_alive:
+                    self._save_session_record()
+                return t["webSocketDebuggerUrl"]
+
+        created = self._create_new_tab(port)
         self._target_id = created.get("id")
+        if self.tab_role == "ephemeral":
+            self._created_ephemeral_tab = True
         if self.keep_alive:
             self._save_session_record()
         return created["webSocketDebuggerUrl"]
 
-    def _cdp_call(
+    def _apply_network_security_policy(self) -> None:
+        if self._network_policy_applied or self._ws is None:
+            return
+        self._network_policy_applied = True
+        try:
+            self._cdp_call_raw("Network.enable", {}, timeout=8.0)
+            self._cdp_call_raw(
+                "Network.setBlockedURLs", {"urls": _CDP_BLOCKED_URL_PATTERNS}, timeout=8.0
+            )
+        except Exception:
+            pass
+
+    def _cdp_call_raw(
         self, method: str, params: dict[str, Any] | None = None, timeout: float = 25.0
     ) -> dict[str, Any]:
+        assert self._ws is not None
+        deadline = time.monotonic() + max(1.0, timeout)
+        self._msg_id += 1
+        cid = self._msg_id
+        self._ws.send_text(
+            json.dumps({"id": cid, "method": method, "params": params or {}}),
+            deadline=deadline,
+        )
+        while time.monotonic() < deadline:
+            msg = json.loads(self._ws.recv_text(deadline=deadline))
+            if msg.get("id") == cid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result") or {}
+        raise TimeoutError(f"CDP {method} timed out after {timeout}s")
+
+    def _cdp_call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+        *,
+        retryable: bool = True,
+    ) -> dict[str, Any]:
         with _BROWSER_LOCK:
-            for attempt in range(2):
+            max_attempts = 2 if retryable else 1
+            for attempt in range(max_attempts):
                 try:
                     if self._ws is None:
                         self._ws = _LocalWebSocket(self._resolve_page_ws_url(), timeout=timeout)
-                    self._ws.settimeout(timeout)
-                    self._msg_id += 1
-                    cid = self._msg_id
-                    self._ws.send_text(
-                        json.dumps({"id": cid, "method": method, "params": params or {}})
-                    )
-                    deadline = time.time() + timeout
-                    while time.time() < deadline:
-                        msg = json.loads(self._ws.recv_text())
-                        if msg.get("id") == cid:
-                            if "error" in msg:
-                                raise RuntimeError(f"CDP {method} error: {msg['error']}")
-                            return msg.get("result") or {}
-                    raise TimeoutError(f"CDP {method} timed out after {timeout}s")
-                except (EOFError, OSError, BrokenPipeError):
+                        self._apply_network_security_policy()
+                    return self._cdp_call_raw(method, params=params, timeout=timeout)
+                except TimeoutError:
+                    # Never retry timed-out commands (could double-execute clicks/navigations)
                     self._close_ws()
-                    if attempt == 1:
+                    raise
+                except (EOFError, BrokenPipeError, ConnectionResetError, OSError):
+                    self._close_ws()
+                    if attempt + 1 >= max_attempts:
                         raise
             raise RuntimeError(f"CDP {method} failed")
 
@@ -435,7 +685,6 @@ class LocalCDPBrowserAdapter:
                 if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
                     continue
                 item = {k: v for k, v in c.items() if k in allowed_keys and v is not None}
-                # Omit negative/zero expires so session cookies stay alive instead of expiring immediately
                 exp = item.get("expires")
                 if not isinstance(exp, (int, float)) or exp <= 0:
                     item.pop("expires", None)
@@ -459,14 +708,33 @@ class LocalCDPBrowserAdapter:
     def open_url(self, url: str, wait_sec: float = 3.0) -> None:
         safe_u = _validate_nav_url(url)
         self._cdp_call("Page.enable")
-        self._cdp_call("Page.navigate", {"url": safe_u})
-        if wait_sec > 0:
-            time.sleep(min(wait_sec, 15.0))
+        self._cdp_call("Page.navigate", {"url": safe_u}, retryable=False)
+        end_wait = time.monotonic() + max(0.2, min(wait_sec, 15.0))
+        while time.monotonic() < end_wait:
+            time.sleep(0.35)
+            try:
+                state = self.eval_js("document.readyState", await_promise=False)
+                if state == "complete" and (end_wait - time.monotonic()) < (wait_sec * 0.5):
+                    break
+            except Exception:
+                pass
+        cur = self.get_url()
+        if cur and cur != "about:blank":
+            try:
+                _validate_nav_url(cur)
+            except Exception:
+                try:
+                    self._cdp_call("Page.navigate", {"url": "about:blank"}, retryable=False)
+                except Exception:
+                    pass
+                raise
 
     def get_url(self) -> str:
-        return str(self.eval_js("location.href") or "")
+        return str(self.eval_js("location.href", await_promise=False) or "")
 
-    def eval_js(self, expression: str, await_promise: bool = True) -> Any:
+    def eval_js(
+        self, expression: str, await_promise: bool = True, *, mutating: bool = False
+    ) -> Any:
         res = self._cdp_call(
             "Runtime.evaluate",
             {
@@ -475,7 +743,10 @@ class LocalCDPBrowserAdapter:
                 "awaitPromise": await_promise,
             },
             timeout=35.0,
+            retryable=(not mutating),
         )
+        if "exceptionDetails" in res:
+            return None
         return (res.get("result") or {}).get("value")
 
     def press_key(self, key: str) -> None:
@@ -489,6 +760,7 @@ class LocalCDPBrowserAdapter:
             self._cdp_call(
                 "Input.dispatchKeyEvent",
                 {"type": ev_type, "key": k, "code": code, "windowsVirtualKeyCode": vk},
+                retryable=False,
             )
 
     def screenshot(self, out_path: Path) -> bool:
@@ -496,7 +768,7 @@ class LocalCDPBrowserAdapter:
         b64 = res.get("data")
         if not b64:
             return False
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         out_path.write_bytes(base64.b64decode(b64))
         return True
 
@@ -507,8 +779,10 @@ class LocalCDPBrowserAdapter:
         user_id: str = "",
         minutes: int = 15,
         wait_for_completion: bool = True,
+        verify_token_fn: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         safe_u = _validate_nav_url(login_url)
+        self.tab_role = "login"
         self.keep_alive = not wait_for_completion
         self._ensure_started(headless=False)
         self.load_state(paths.browser_state_file())
@@ -517,51 +791,75 @@ class LocalCDPBrowserAdapter:
         if not wait_for_completion:
             self._save_session_record()
             return {
+                "ok": True,
                 "mode": "local_window",
                 "opened": True,
                 "authenticated": False,
                 "message": "로컬 브라우저 창을 열었어. 서울대 통합 로그인을 마친 뒤 `auth_save`(`snu auth save`)를 호출해 줘.",
             }
 
-        deadline = time.time() + max(1, min(minutes, 30)) * 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + max(1, min(minutes, 30)) * 60
+        while time.monotonic() < deadline:
             if self._proc is not None and self._proc.poll() is not None:
                 break
             try:
-                jwt_raw = self.eval_js('sessionStorage.getItem("primoExploreJwt")')
-                if isinstance(jwt_raw, str) and "." in jwt_raw:
-                    val = json.loads(jwt_raw) if jwt_raw.startswith('"') else jwt_raw
-                    parts = val.split(".")
-                    if len(parts) >= 2:
-                        b64 = parts[1].replace("-", "+").replace("_", "/")
-                        b64 += "=" * ((4 - len(b64) % 4) % 4)
-                        pl = json.loads(base64.b64decode(b64).decode("utf-8"))
-                        if pl.get("user") and pl.get("user") != "guest" and pl.get("userName"):
+                cur_url = self.get_url()
+                parsed_cur = urllib.parse.urlparse(cur_url)
+                if (
+                    parsed_cur.scheme == "https"
+                    and (parsed_cur.hostname or "").lower() == "snu-primo.hosted.exlibrisgroup.com"
+                ):
+                    jwt_raw = self.eval_js('sessionStorage.getItem("primoExploreJwt")')
+                    if isinstance(jwt_raw, str) and "." in jwt_raw:
+                        val = json.loads(jwt_raw) if jwt_raw.startswith('"') else jwt_raw
+                        verified_payload: dict[str, Any] | None = None
+                        if verify_token_fn is not None:
+                            verified_payload = verify_token_fn(val)
+                        if verified_payload:
                             self.save_state(paths.browser_state_file())
                             paths.write_private_json(
                                 paths.auth_file(), {"jwt": val, "saved_at": int(time.time())}
                             )
                             self.stop_persistent()
                             return {
+                                "ok": True,
                                 "mode": "local_window",
                                 "authenticated": True,
-                                "user_name": pl.get("userName"),
-                                "message": f"로그인 완료 및 세션 자동 저장됨: {pl.get('userName')}",
+                                "user_name": verified_payload.get("userName"),
+                                "message": f"로그인 완료 및 서버 검증·세션 저장됨: {verified_payload.get('userName')}",
                             }
             except Exception:
                 pass
             time.sleep(1.5)
 
         return {
+            "ok": False,
             "mode": "local_window",
             "authenticated": False,
             "message": "로그인 대기 시간이 끝났거나 브라우저 창이 닫혔어.",
         }
 
+    def close_role_tab_and_maybe_browser(self) -> None:
+        """Close the pinned role tab (e.g. finished login tab) without killing active reader tabs."""
+        port = self._port
+        tid = self._target_id
+        self._close_ws()
+        if port and tid:
+            self._close_tab(port, tid)
+        saved = self._read_session_record()
+        if self.tab_role == "login":
+            saved["login_target_id"] = ""
+        elif self.tab_role == "reader":
+            saved["reader_target_id"] = ""
+        if saved.get("reader_target_id") or saved.get("login_target_id"):
+            paths.write_private_json(paths.local_browser_session_file(), saved)
+        else:
+            self.stop_persistent()
+
     def stop_persistent(self) -> None:
         self._close_ws()
-        saved = paths.read_private_json(paths.local_browser_session_file())
-        if saved and saved.get("pid"):
+        saved = self._read_session_record()
+        if saved.get("pid"):
             self._kill_pid(int(saved["pid"]))
         paths.local_browser_session_file().unlink(missing_ok=True)
         if self._proc is not None and self._proc.poll() is None:
@@ -571,6 +869,7 @@ class LocalCDPBrowserAdapter:
             except Exception:
                 try:
                     self._proc.kill()
+                    self._proc.wait(timeout=2)
                 except Exception:
                     pass
         self._proc = None
@@ -578,9 +877,18 @@ class LocalCDPBrowserAdapter:
         self._target_id = None
 
     def close(self) -> None:
+        port = self._port
+        tid = self._target_id
         self._close_ws()
+        if self._created_ephemeral_tab and port and tid:
+            self._close_tab(port, tid)
+            self._created_ephemeral_tab = False
+            if self._attached_existing_browser:
+                return
         if self.keep_alive:
             self._save_session_record()
+            return
+        if self._attached_existing_browser:
             return
         self.stop_persistent()
 
@@ -590,9 +898,18 @@ class ServerBrowserAdapter:
 
     name = "server-browser"
 
-    def __init__(self, profile: str | None = None, keep_alive: bool = True) -> None:
+    def __init__(
+        self,
+        profile: str | None = None,
+        keep_alive: bool = True,
+        *,
+        tab_role: str = "ephemeral",
+        require_existing_tab: bool = False,
+    ) -> None:
         self.profile = profile or os.environ.get("SNU_BROWSER_PROFILE", "snu")
         self.keep_alive = keep_alive
+        self.tab_role = tab_role
+        self.require_existing_tab = require_existing_tab
 
     def _run(
         self, args: list[str], timeout: int = 45, stdin_text: str | None = None
@@ -625,14 +942,19 @@ class ServerBrowserAdapter:
 
     def open_url(self, url: str, wait_sec: float = 3.0) -> None:
         safe_u = _validate_nav_url(url)
-        self._run(["open", safe_u], timeout=45)
+        self._run(["open", "--", safe_u], timeout=45)
         if wait_sec > 0:
             time.sleep(min(wait_sec, 15.0))
+        cur = self.get_url()
+        if cur and cur != "about:blank":
+            _validate_nav_url(cur)
 
     def get_url(self) -> str:
         return (self._run(["get", "url"], timeout=10).stdout or "").strip()
 
-    def eval_js(self, expression: str, await_promise: bool = True) -> Any:
+    def eval_js(
+        self, expression: str, await_promise: bool = True, *, mutating: bool = False
+    ) -> Any:
         proc = self._run(["eval", "--stdin"], timeout=35, stdin_text=expression)
         if proc.returncode != 0 or not proc.stdout.strip():
             return None
@@ -646,7 +968,7 @@ class ServerBrowserAdapter:
         self._run(["press", key], timeout=10)
 
     def screenshot(self, out_path: Path) -> bool:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._run(["screenshot", str(out_path)], timeout=20)
         return out_path.exists()
 
@@ -657,12 +979,12 @@ class ServerBrowserAdapter:
         user_id: str = "",
         minutes: int = 15,
         wait_for_completion: bool = False,
+        verify_token_fn: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         safe_u = _validate_nav_url(login_url)
         cmd = [
             "server-browser",
             "view",
-            safe_u,
             "--profile",
             self.profile,
             "--minutes",
@@ -677,6 +999,7 @@ class ServerBrowserAdapter:
                     "서울대 통합 로그인 화면이야. 로그인 완료 후 화면 닫기를 눌러 줘!",
                 ]
             )
+        cmd.extend(["--", safe_u])
         proc = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -689,9 +1012,9 @@ class ServerBrowserAdapter:
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout).strip())
         try:
-            return {"mode": "remote_card", **json.loads(proc.stdout.strip())}
+            return {"ok": True, "mode": "remote_card", **json.loads(proc.stdout.strip())}
         except Exception:
-            return {"mode": "remote_card", "raw": proc.stdout.strip()}
+            return {"ok": True, "mode": "remote_card", "raw": proc.stdout.strip()}
 
     def stop_interactive_view(self) -> None:
         subprocess.run(
@@ -703,22 +1026,47 @@ class ServerBrowserAdapter:
             errors="replace",
         )
 
+    def close_role_tab_and_maybe_browser(self) -> None:
+        self.stop_interactive_view()
+
     def close(self) -> None:
         pass
 
 
 def get_browser_adapter(
-    headless: bool = True, keep_alive: bool = False
+    headless: bool = True,
+    keep_alive: bool = False,
+    *,
+    tab_role: str = "ephemeral",
+    require_existing_tab: bool = False,
 ) -> LocalCDPBrowserAdapter | ServerBrowserAdapter:
     backend = os.environ.get("SNU_BROWSER_BACKEND", "auto").strip().lower()
     if backend == "server-browser":
-        return ServerBrowserAdapter(keep_alive=keep_alive)
+        return ServerBrowserAdapter(
+            keep_alive=keep_alive,
+            tab_role=tab_role,
+            require_existing_tab=require_existing_tab,
+        )
     if backend in ("local", "cdp", "chrome"):
-        return LocalCDPBrowserAdapter(headless=headless, keep_alive=keep_alive)
+        return LocalCDPBrowserAdapter(
+            headless=headless,
+            keep_alive=keep_alive,
+            tab_role=tab_role,
+            require_existing_tab=require_existing_tab,
+        )
 
     has_gui = sys.platform == "darwin" or os.name == "nt" or bool(
         os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     )
     if not has_gui and shutil.which("server-browser"):
-        return ServerBrowserAdapter(keep_alive=keep_alive)
-    return LocalCDPBrowserAdapter(headless=headless, keep_alive=keep_alive)
+        return ServerBrowserAdapter(
+            keep_alive=keep_alive,
+            tab_role=tab_role,
+            require_existing_tab=require_existing_tab,
+        )
+    return LocalCDPBrowserAdapter(
+        headless=headless,
+        keep_alive=keep_alive,
+        tab_role=tab_role,
+        require_existing_tab=require_existing_tab,
+    )

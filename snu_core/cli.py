@@ -1,11 +1,10 @@
 """
 Universal CLI entry point (`snu_core.cli`).
 
-Hardened after Opus & Astra review:
-- Forces UTF-8 stdout/stderr encoding on Windows (`cp949` / `cp1252` safe).
-- Returns non-zero exit code when interactive login fails or times out.
-- Adds `--read-only` and `--rotate-token` options on `snu serve` / `snu mcp`.
-- Enables `allow_arbitrary_local=True` ONLY for direct local CLI calls (`pdf-toc`, `pdf-view`).
+Hardened in Round 2:
+- Propagates `data.get("ok") is False` as exit code `1` on all commands (`renew`, `requests --cancel`, `hold`).
+- Adds `--access-mode {public,personal-read,full}` alongside `--read-only` on `snu mcp` and `snu serve`.
+- Warns when `SNU_CONNECTOR_TOKEN` environment variable overrides `--rotate-token`.
 """
 
 from __future__ import annotations
@@ -15,7 +14,7 @@ import json
 import sys
 from typing import Any
 
-from . import auth, library, mcp_server, security
+from . import auth, library, mcp_server, registry, security
 
 
 def _ensure_utf8_streams() -> None:
@@ -27,12 +26,16 @@ def _ensure_utf8_streams() -> None:
                 pass
 
 
-def _emit(data: dict[str, Any], as_json: bool, formatter, exit_code: int = 0) -> int:
+def _emit(
+    data: dict[str, Any], as_json: bool, formatter, exit_code: int | None = None
+) -> int:
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         formatter(data)
-    return exit_code
+    if exit_code is not None:
+        return exit_code
+    return 0 if data.get("ok", True) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,34 +44,57 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 1. snu mcp
     p_mcp = top.add_parser("mcp", help="로컬 AI(Claude Desktop·Cursor·CLI AI)용 표준 MCP(stdio) 서버 실행")
-    p_mcp.add_argument("--read-only", action="store_true", help="조회·검색·열람 도구만 노출")
-    p_mcp.set_defaults(func=lambda a: mcp_server.run_stdio_mcp(read_only_mode=a.read_only))
+    p_mcp.add_argument(
+        "--access-mode",
+        choices=list(registry.ACCESS_MODES),
+        default="full",
+        help="권한 범위 (public: 비로그인 공개 조회만 / personal-read: 본인 조회·열람 / full: 전체 조작)",
+    )
+    p_mcp.add_argument("--read-only", action="store_true", help="`--access-mode personal-read` 단축 옵션")
+    p_mcp.set_defaults(
+        func=lambda a: mcp_server.run_stdio_mcp(
+            access_mode=("personal-read" if a.read_only and a.access_mode == "full" else a.access_mode)
+        )
+    )
 
     # 2. snu serve
     p_srv = top.add_parser("serve", help="웹사이트 AI(Claude 웹 커넥터·ChatGPT Actions)용 원격 MCP & OpenAPI 서버 실행")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.add_argument("--public-url", default="", help="터널/외부 접속 기준 공개 HTTPS URL")
-    p_srv.add_argument("--read-only", action="store_true", help="조회·검색·열람 도구만 노출 (상태 변경 도구 비활성화)")
+    p_srv.add_argument(
+        "--access-mode",
+        choices=list(registry.ACCESS_MODES),
+        default="full",
+        help="권한 범위 (public: 비로그인 공개 조회만 / personal-read: 본인 조회·열람 / full: 전체 조작)",
+    )
+    p_srv.add_argument("--read-only", action="store_true", help="`--access-mode personal-read` 단축 옵션")
     p_srv.add_argument("--no-auth", action="store_true", help="127.0.0.1 로컬 전용 테스트 시에만 Bearer 인증 생략")
     p_srv.add_argument("--show-token", action="store_true", help="커넥터 연결용 Bearer 토큰 출력 후 종료")
-    p_srv.add_argument("--rotate-token", action="store_true", help="커넥터 Bearer 토큰 및 파일 서명 비밀키 새로 발급")
+    p_srv.add_argument("--rotate-token", action="store_true", help="커넥터 Bearer 토큰 및 파일 서명 비밀키 새로 발급(실행 중 서버 즉시 반영)")
 
     def _run_serve(a: argparse.Namespace) -> int:
         if a.rotate_token:
             sec = mcp_server.get_or_create_connector_secrets(rotate=True)
+            if sec.get("env_override"):
+                print(
+                    "[경고] 파일 비밀키는 회전됐으나 현재 `SNU_CONNECTOR_TOKEN` 환경변수가 설정되어 있어 "
+                    "환경변수를 해제하기 전에는 해당 환경변수 토큰이 우선 사용돼.",
+                    file=sys.stderr,
+                )
             print(sec["bearer_token"])
             return 0
         if a.show_token:
             sec = mcp_server.get_or_create_connector_secrets()
             print(sec["bearer_token"])
             return 0
+        eff_mode = "personal-read" if (a.read_only and a.access_mode == "full") else a.access_mode
         return mcp_server.run_http_connector(
             host=a.host,
             port=a.port,
             public_url=a.public_url,
             require_auth=(not a.no_auth),
-            read_only_mode=a.read_only,
+            access_mode=eff_mode,
         )
 
     p_srv.set_defaults(func=_run_serve)
@@ -306,7 +332,11 @@ def build_parser() -> argparse.ArgumentParser:
         func=lambda a: _emit(
             library.library_renew(renew_all=a.all, target=a.target),
             a.json,
-            lambda d: print(d.get("message") or f"연장 처리 결과: {len(d.get('results', []))}건"),
+            lambda d: print(
+                f"연장 실패: {d.get('error') or d.get('message')}"
+                if not d.get("ok", True)
+                else (d.get("message") or f"연장 완료: {d.get('renewed_count', len(d.get('results', [])))}건")
+            ),
         )
     )
 
@@ -319,7 +349,11 @@ def build_parser() -> argparse.ArgumentParser:
             library.library_requests(cancel_id=a.cancel, cancel_type=a.cancel_type),
             a.json,
             lambda d: print(
-                f"취소 처리됨: {d['cancelled_id']}"
+                (
+                    f"취소 완료: {d['cancelled_id']}"
+                    if d.get("ok", True)
+                    else f"취소 실패 ({d['cancelled_id']}): {d.get('error') or '요청 거부됨'}"
+                )
                 if d.get("cancelled_id")
                 else f"[예약 및 신청 내역] 총 {d['total']}건"
             ),
@@ -335,15 +369,12 @@ def build_parser() -> argparse.ArgumentParser:
             library.library_hold(a.record_id, submit=a.submit),
             a.json,
             lambda d: print(
-                f"도서 예약 확인: {d['title']} "
-                f"(상태: {d.get('status') or ('예약 가능' if d.get('holdable') else d.get('message') or '버튼 없음')})"
+                f"도서 예약 {'처리' if a.submit else '확인'}: {d['title']} "
+                f"(상태: {d.get('status')} — "
+                f"{d.get('error') or ('예약 가능' if d.get('holdable') else d.get('message') or '완료')})"
             ),
-            exit_code=(0 if d_ok(a) else 0),
         )
     )
-
-    def d_ok(_a: Any) -> bool:
-        return True
 
     sp_px = lib_sub.add_parser("proxy", help="외부 학술 URL을 서울대 교외접속 주소로 변환")
     sp_px.add_argument("url")
@@ -355,7 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dl = lib_sub.add_parser("download", help="논문·학위논문·전자책 원문 PDF 다운로드")
     sp_dl.add_argument("target")
     sp_dl.add_argument("--out", default="", help="로컬 저장할 .pdf 파일 경로")
-    sp_dl.add_argument("--discord-channel", default="", help="선택: 디스코드 채널로도 전송")
+    sp_dl.add_argument("--discord-channel", default="", help="선택: 디스코드 채널ID 또는 `webhook`")
     sp_dl.add_argument("--message", default="")
     sp_dl.add_argument("--json", action="store_true")
     sp_dl.set_defaults(

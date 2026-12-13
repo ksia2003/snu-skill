@@ -3,7 +3,7 @@ Optional notification / file-delivery adapters.
 
 Core tools always return pure structured data (paths, text, base64 images, URLs)
 so CLI agents, MCP clients, and Website AI Connectors work with zero Discord coupling.
-Discord delivery runs ONLY when explicitly requested via `--discord-channel` or webhook env.
+Discord delivery runs ONLY when explicitly requested via `--discord-channel`.
 """
 
 from __future__ import annotations
@@ -14,12 +14,16 @@ import os
 import re
 import shutil
 import subprocess
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
+from .. import security
+
 MAX_DISCORD_UPLOAD_BYTES = 9_500_000  # Leave headroom under 10 MB limit
+TRUSTED_DISCORD_HOSTS = {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
 
 
 def _multipart_body(fields: dict[str, str], files: list[Path]) -> tuple[bytes, str]:
@@ -33,13 +37,24 @@ def _multipart_body(fields: dict[str, str], files: list[Path]) -> tuple[bytes, s
         )
     for idx, fp in enumerate(files[:10]):
         ctype = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
+        safe_fn = fp.name.replace('"', "_")
         header = (
             f'--{boundary}\r\nContent-Disposition: form-data; name="files[{idx}]"; '
-            f'filename="{fp.name}"\r\nContent-Type: {ctype}\r\n\r\n'
+            f'filename="{safe_fn}"\r\nContent-Type: {ctype}\r\n\r\n'
         ).encode("utf-8")
         parts.append(header + fp.read_bytes() + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _validate_discord_webhook_url(url: str) -> str:
+    clean = security.validate_external_url(url)
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() not in TRUSTED_DISCORD_HOSTS:
+        raise security.SecurityPolicyError("디스코드 웹훅 주소는 공식 https://discord.com 도메인만 허용돼.")
+    if not parsed.path.startswith("/api/webhooks/"):
+        raise security.SecurityPolicyError("올바른 디스코드 웹훅 경로(/api/webhooks/...)가 아니야.")
+    return clean
 
 
 def send_to_discord_if_requested(
@@ -58,28 +73,28 @@ def send_to_discord_if_requested(
             "reason": f"첨부 총 크기({round(total_bytes / 1048576, 2)} MB)가 디스코드 전송 한도(10MB)를 넘어 파일 전송만 건너뛰었어.",
         }
 
-    wh = webhook_url or os.environ.get("SNU_DISCORD_WEBHOOK_URL", "").strip()
-    if wh and (channel_id in ("", "webhook") or webhook_url):
-        if not channel_id and not webhook_url and not os.environ.get("SNU_DISCORD_AUTO_WEBHOOK"):
-            return {"delivered": False}
+    opener = security.build_safe_opener()
+    wh = (webhook_url or os.environ.get("SNU_DISCORD_WEBHOOK_URL", "")).strip()
+    if wh and (channel_id == "webhook" or webhook_url or (not channel_id and os.environ.get("SNU_DISCORD_AUTO_WEBHOOK"))):
+        safe_wh = _validate_discord_webhook_url(wh)
         body, ctype = _multipart_body(
             {"payload_json": json.dumps({"content": message}, ensure_ascii=False)},
             file_list,
         )
         req = urllib.request.Request(
-            wh,
+            safe_wh,
             data=body,
             headers={"Content-Type": ctype, "User-Agent": "snu-skill/0.2"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=45) as r:
+        with opener.open(req, timeout=45) as r:
             return {"delivered": True, "via": "discord_webhook", "status": r.status}
 
     if not channel_id:
         return {"delivered": False}
 
     if not re.fullmatch(r"\d{15,22}", channel_id.strip()):
-        return {"delivered": False, "error": "유효하지 않은 디스코드 채널 ID 형식이야."}
+        return {"delivered": False, "error": "유효하지 않은 디스코드 채널 ID 형식이야(웹훅 전송은 `--discord-channel webhook`을 지정해 줘)."}
     cid = channel_id.strip()
 
     bot_token = os.environ.get("SNU_DISCORD_BOT_TOKEN", "").strip()
@@ -98,7 +113,7 @@ def send_to_discord_if_requested(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=45) as r:
+        with opener.open(req, timeout=45) as r:
             return {"delivered": True, "via": "discord_bot_api", "status": r.status}
 
     if shutil.which("discord-api"):
@@ -125,5 +140,5 @@ def send_to_discord_if_requested(
 
     return {
         "delivered": False,
-        "error": "디스코드 전송을 위해 `SNU_DISCORD_WEBHOOK_URL` 또는 `SNU_DISCORD_BOT_TOKEN`을 설정해 줘.",
+        "error": "디스코드 전송을 위해 `SNU_DISCORD_WEBHOOK_URL`(+ `--discord-channel webhook`) 또는 `SNU_DISCORD_BOT_TOKEN`을 설정해 줘.",
     }
