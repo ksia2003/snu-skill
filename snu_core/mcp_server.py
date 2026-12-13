@@ -632,8 +632,6 @@ _KNOWN_HTTP_LOG_METHODS = {"GET", "POST", "OPTIONS", "HEAD", "PUT", "DELETE", "P
 
 def _sanitize_log_path(raw_path: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_path)).strip()
-    if cleaned == "-" or cleaned.isdigit():
-        return cleaned
     m = re.match(r"^([A-Za-z]{1,16})\s+(\S+)(?:\s+(HTTP/\d+(?:\.\d+)?))?$", cleaned, re.I)
     if m:
         up_method = m.group(1).upper()
@@ -766,12 +764,14 @@ def create_http_connector_server(
             self.request.settimeout(HTTP_SOCKET_TIMEOUT_SEC)
             super().setup()
 
+        def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+            safe_req = _sanitize_log_path(getattr(self, "requestline", ""))
+            code_s = str(code) if str(code).isdigit() or str(code) == "-" else "000"
+            size_s = str(size) if str(size).isdigit() or str(size) == "-" else "-"
+            sys.stderr.write(f'[snu-serve] {self.address_string()} - "{safe_req}" {code_s} {size_s}\n')
+
         def log_message(self, fmt: str, *args: Any) -> None:
-            safe_args = tuple(
-                _sanitize_log_path(a) if isinstance(a, str) else a
-                for a in args
-            )
-            sys.stderr.write(f"[snu-serve] {self.address_string()} - {fmt % safe_args}\n")
+            sys.stderr.write(f"[snu-serve] {self.address_string()} - <server-event>\n")
 
         def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
             status_code = int(code)

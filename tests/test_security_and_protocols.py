@@ -2171,6 +2171,64 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 self.assertNotIn("QUOTE_SECRET", resp_txt, msg=repr(raw_req))
         self.assertNotIn("QUOTE_SECRET", stderr_buf.getvalue())
 
+    def test_s2_r8_m8_01_slashless_relative_matrix_in_prose_and_encoded_query_tails_redacted(self) -> None:
+        """Stage 2 Round 8 M8-01: Slashless relative matrix paths in prose and `%3F...==` tails are redacted."""
+        prose_res = mcp_server.sanitize_remote_result(
+            {"message_text": etl.strip_html("<p>안내 app;jsessionid=TEST_SECRET/home 확인</p>")},
+            base_url="https://example.org",
+        )
+        self.assertNotIn("TEST_SECRET", prose_res["message_text"])
+        for u in (
+            "안내 app;jsessionid=TEST_SECRET/home 확인",
+            "안내 app%3Bjsessionid%3DTEST_SECRET/home 확인",
+            "/files/3;verifier=abc;TEST_SECRET%3Fmore==",
+            "/files/3%3Bverifier%3Dabc%3BTEST_SECRET%3FSECRET_TAIL==",
+            "안내 /files/3%3Bverifier%3Dabc%3BTEST_SECRET%3FSECRET_TAIL== 확인",
+        ):
+            rem = mcp_server.sanitize_remote_result({"v": u}, base_url="https://example.org")
+            self.assertNotIn("TEST_SECRET", rem["v"], msg=f"{u} -> {rem['v']}")
+            self.assertNotIn("SECRET_TAIL", rem["v"], msg=f"{u} -> {rem['v']}")
+
+    def test_s2_r8_l8_01_numeric_malformed_http_request_line_never_logged_verbatim(self) -> None:
+        """Stage 2 Round 8 L8-01: Pure-digit malformed HTTP request lines log as `<invalid-request>`."""
+        import io
+        import socket as sock_mod
+
+        self.assertEqual(mcp_server._sanitize_log_path("1234567890123456"), "<invalid-request>")
+        _, srv = self._start_test_server(require_auth=True, access_mode="public")
+        host, port = srv.server_address[0], srv.server_address[1]
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr_buf):
+            with sock_mod.create_connection((host, port), timeout=5) as s:
+                s.sendall(b"1234567890123456\r\n\r\n")
+                s.recv(4096)
+        self.assertNotIn("1234567890123456", stderr_buf.getvalue())
+        self.assertIn('"<invalid-request>" 400', stderr_buf.getvalue())
+
+    def test_s2_r8_l8_02_long_slash_paths_complete_in_sub_millisecond_linear_time(self) -> None:
+        """Stage 2 Round 8 L8-02: Long slash paths `'/a' * 8000` sanitize in linear O(n) time (<20ms)."""
+        long_path = "/a" * 8000
+        t0 = time.perf_counter()
+        out = security.sanitize_urls_in_text(long_path)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(out, long_path)
+        self.assertLess(elapsed_ms, 20.0)
+
+    def test_s2_r8_n8_01_repeated_sanitization_is_strictly_idempotent(self) -> None:
+        """Stage 2 Round 8 N8-01: Re-sanitizing already-sanitized strings never duplicates `<redacted>`."""
+        for raw in (
+            "/app;jsessionid=TEST_SECRET/home",
+            "/app;jsessionid=TEST_SECRET",
+            "안내 app;jsessionid=TEST_SECRET/home 확인",
+            "https://example.org/a?safe=a&verifier%3DTEST_SECRET%23sec",
+            "<https://example.org/a?verifier=TEST_SECRET>",
+        ):
+            once = security.sanitize_urls_in_text(raw)
+            twice = security.sanitize_urls_in_text(once)
+            self.assertNotIn("TEST_SECRET", once)
+            self.assertEqual(twice, once, msg=f"{raw} -> {once} -> {twice}")
+            self.assertNotIn("<redacted><redacted>", twice)
+
 
 if __name__ == "__main__":
     unittest.main()
