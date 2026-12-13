@@ -26,7 +26,7 @@
 | 내 수강 과목 목록 조회 | `snu etl courses [--state active\|completed\|all] [--query 검색어]` | `etl_courses` | `personal-read` |
 | 전체 과목 마감 임박 과제·퀴즈 통합 대시보드 | `snu etl upcoming [--days 14] [--include-submitted] [--course 과목]` | `etl_upcoming` | `personal-read` |
 | 과목별 과제·퀴즈 상세 및 제출 여부 조회 | `snu etl assignments "<과목명 또는 ID>" [--bucket upcoming\|unsubmitted\|all]` | `etl_assignments` | `personal-read` |
-| 수강 과목 공지사항 통합 조회 | `snu etl notices [--course "<과목명 또는 ID>"] [--limit 15]` | `etl_notices` | `personal-read` |
+| 수강 과목 공지사항 통합 조회 | `snu etl notices [--course "<과목명 또는 ID>"] [--days 120] [--limit 15]` | `etl_notices` | `personal-read` |
 | 과목 주차별 학습 모듈 및 강의자료 목록 | `snu etl materials "<과목명 또는 ID>" [--query "1주차"]` | `etl_materials` | `personal-read` |
 | 강의자료·첨부파일 다운로드 | `snu etl download "<file_id 또는 검색어>" [--course "<과목>"]` | `etl_download` | `personal-read` |
 | PDF 강의안 원스텝 이미지·텍스트 열람 | `snu etl view "<file_id 또는 검색어>" [--course "<과목>"] --pages 1-5` | `library_pdf_view` (`target="etl:<file_id>"`) | `personal-read` |

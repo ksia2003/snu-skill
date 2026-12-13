@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .. import security
+from .. import __version__, security
 
 MAX_DISCORD_UPLOAD_BYTES = 9_500_000  # Leave headroom under 10 MB limit
 TRUSTED_DISCORD_HOSTS = {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
@@ -92,7 +92,7 @@ def send_to_discord_if_requested(
         req = urllib.request.Request(
             safe_wh,
             data=body,
-            headers={"Content-Type": ctype, "User-Agent": "snu-skill/0.2"},
+            headers={"Content-Type": ctype, "User-Agent": f"snu-skill/{__version__}"},
             method="POST",
         )
         with opener.open(req, timeout=45) as r:
@@ -117,7 +117,7 @@ def send_to_discord_if_requested(
             headers={
                 "Content-Type": ctype,
                 "Authorization": f"Bot {bot_token}",
-                "User-Agent": "DiscordBot (https://github.com/snu-skill, 0.2)",
+                "User-Agent": f"DiscordBot (https://github.com/snu-skill, {__version__})",
             },
             method="POST",
         )

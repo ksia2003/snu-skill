@@ -42,7 +42,7 @@ TRUSTED_AUTH_HOSTS = (
     "snu-primo.hosted.exlibrisgroup.com",
 )
 
-_SAFE_OPENER = security.build_safe_opener()
+_SAFE_OPENER = security.build_safe_opener(require_https=True)
 
 
 class AuthRequiredError(RuntimeError):
@@ -184,11 +184,15 @@ def _extract_jwt_from_adapter(browser: Any) -> str | None:
 
 def refresh_user_jwt(*, state_file: Path | None = None) -> str:
     source_state = state_file if state_file is not None else paths.browser_state_file()
+    if state_file is not None and not state_file.exists():
+        raise AuthRequiredError("브라우저 로그인 후보 세션 파일이 존재하지 않아.")
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         wait_fn = getattr(browser, "wait", time.sleep)
         try:
-            browser.load_state(source_state)
+            loaded = browser.load_state(source_state)
+            if state_file is not None and not loaded:
+                raise AuthRequiredError("브라우저 로그인 후보 세션을 불러오지 못했어.")
             browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
 
             clicked_sso = False
@@ -283,7 +287,9 @@ def auth_status() -> dict[str, Any]:
             etl_ok = True
             etl_name = str(verified_etl.get("name") or etl_name or "")
     elif has_state:
-        verified_cookie_etl = verify_etl_cookie_opener(build_cookie_opener_from_state())
+        verified_cookie_etl = verify_etl_cookie_opener(
+            build_cookie_opener_from_state(require_https=True)
+        )
         if verified_cookie_etl is not None:
             etl_ok = True
             effective_etl_src = "sso_cookie"
@@ -304,18 +310,24 @@ def auth_status() -> dict[str, Any]:
         "etl_user_name": etl_name,
     }
     if not overall_ok:
-        out["message"] = primo_err or "서울대 통합 로그인 또는 eTL 액세스 토큰 설정이 필요해."
+        clean_err = security.sanitize_error_text(primo_err) if primo_err else ""
+        out["message"] = clean_err or "서울대 통합 로그인 또는 eTL 액세스 토큰 설정이 필요해."
     return out
 
 
 class StrictHostCookiePolicy(http.cookiejar.DefaultCookiePolicy):
-    """RFC 6265 cookie policy isolating host-only cookies from subdomains."""
+    """RFC 6265 cookie policy isolating host-only cookies and blocking plaintext HTTP transmission."""
 
     def __init__(self) -> None:
         super().__init__(
             rfc2965=False,
             strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain,
         )
+
+    def return_ok(self, cookie: http.cookiejar.Cookie, request: urllib.request.Request) -> bool:
+        if urllib.parse.urlparse(request.full_url).scheme.lower() != "https":
+            return False
+        return super().return_ok(cookie, request)
 
     def return_ok_domain(self, cookie: http.cookiejar.Cookie, request: urllib.request.Request) -> bool:
         req_host = (urllib.parse.urlparse(request.full_url).hostname or "").lower().rstrip(".")
@@ -328,7 +340,11 @@ class StrictHostCookiePolicy(http.cookiejar.DefaultCookiePolicy):
         return req_host == base_dom or req_host.endswith("." + base_dom)
 
 
-def build_cookie_opener_from_state(state_file: Path | None = None) -> urllib.request.OpenerDirector:
+def build_cookie_opener_from_state(
+    state_file: Path | None = None,
+    *,
+    require_https: bool = False,
+) -> urllib.request.OpenerDirector:
     jar = http.cookiejar.CookieJar(policy=StrictHostCookiePolicy())
     sf = state_file if state_file is not None else paths.browser_state_file()
     if sf.exists() and not paths._is_link_or_junction(sf):
@@ -366,7 +382,9 @@ def build_cookie_opener_from_state(state_file: Path | None = None) -> urllib.req
                 )
         except Exception:
             pass
-    return security.build_safe_opener(urllib.request.HTTPCookieProcessor(jar))
+    return security.build_safe_opener(
+        urllib.request.HTTPCookieProcessor(jar), require_https=require_https
+    )
 
 
 def parse_canvas_json(raw_text: str) -> Any:
@@ -379,12 +397,14 @@ def parse_canvas_json(raw_text: str) -> Any:
 
 
 def _is_exact_myetl_self_url(url: str) -> bool:
-    parsed = urllib.parse.urlparse((url or "").strip())
+    parsed = urllib.parse.urlsplit((url or "").strip())
     return (
         parsed.scheme.lower() == "https"
         and (parsed.hostname or "").lower() == "myetl.snu.ac.kr"
         and parsed.port in (None, 443)
-        and (parsed.path or "").rstrip("/") == "/api/v1/users/self"
+        and parsed.path == "/api/v1/users/self"
+        and not parsed.query
+        and not parsed.fragment
     )
 
 
@@ -503,7 +523,9 @@ def _verify_and_persist_browser_etl_session(browser: Any) -> dict[str, Any] | No
     try:
         if not browser.save_state(tmp_path):
             return None
-        profile = verify_etl_cookie_opener(build_cookie_opener_from_state(tmp_path))
+        profile = verify_etl_cookie_opener(
+            build_cookie_opener_from_state(tmp_path, require_https=True)
+        )
         if profile is None:
             return None
         os.replace(tmp_path, paths.browser_state_file())
@@ -615,7 +637,11 @@ def auth_save() -> dict[str, Any]:
                 try:
                     has_cand = browser.save_state(tmp_path)
                     browser.close_role_tab_and_maybe_browser()
-                    token = refresh_user_jwt(state_file=(tmp_path if has_cand else None))
+                    if not has_cand:
+                        raise AuthRequiredError(
+                            "열려 있는 브라우저에서 로그인 쿠키를 읽지 못했어. 로그인을 완료한 뒤 다시 시도해 줘."
+                        )
+                    token = refresh_user_jwt(state_file=tmp_path)
                     verified = decode_jwt_payload(token)
                     saved_state = paths.browser_state_file().exists()
                 finally:

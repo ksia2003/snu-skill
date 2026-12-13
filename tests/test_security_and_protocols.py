@@ -1361,10 +1361,256 @@ class SecurityAndProtocolTests(unittest.TestCase):
             file_secret=sec["file_secret"],
             include_openai_files=True,
         )
+        self.assertEqual(len(remote_pptx["openaiFileResponse"]), 1)
         with urllib.request.urlopen(remote_pptx["file_download_url"], timeout=5) as r_att:
             self.assertTrue((r_att.headers.get("Content-Disposition") or "").startswith("attachment;"))
             self.assertIn("sandbox", r_att.headers.get("Content-Security-Policy") or "")
             self.assertEqual(r_att.read(), pptx_bytes)
+
+    def test_s2_r2_restored_coverage_token_preserve_link_ssrf_ambiguity_and_files_403(self) -> None:
+        """Stage 2 N2-01: Restored assertions for token preservation, stdin CLI, Link SSRF, ambiguity, and Files 403."""
+        import io
+
+        with mock.patch.object(auth, "verify_etl_token", return_value={"id": 101, "name": "테스트학생"}):
+            saved_ok = auth.set_etl_token("valid_canvas_tok_1")
+            self.assertTrue(saved_ok["ok"])
+            self.assertNotIn("valid_canvas_tok_1", json.dumps(saved_ok))
+        with mock.patch.object(auth, "verify_etl_token", return_value=None):
+            with self.assertRaises(auth.AuthRequiredError):
+                auth.set_etl_token("bad_tok")
+        self.assertEqual(auth.get_configured_etl_token(), ("valid_canvas_tok_1", "file"))
+
+        with (
+            mock.patch.object(auth, "verify_etl_token", return_value={"id": 101, "name": "테스트학생"}),
+            mock.patch.object(sys, "stdin", io.StringIO("stdin_tok_2\n")),
+        ):
+            self.assertEqual(cli.main(["auth", "etl-token", "--stdin", "--json"]), 0)
+        self.assertEqual(auth.get_configured_etl_token(), ("stdin_tok_2", "file"))
+        self.assertEqual(cli.main(["auth", "etl-token", "--clear", "--json"]), 0)
+        self.assertEqual(auth.get_configured_etl_token(), (None, "none"))
+
+        with self.assertRaises(security.SecurityPolicyError):
+            etl._parse_next_link_header('<https://evil.example.com/api/v1/courses?page=2>; rel="next"')
+
+        fake_courses = [
+            {"id": 11, "name": "공학수학 1", "course_code": "M101", "term": {"name": "2026-2"}},
+            {"id": 12, "name": "이산수학", "course_code": "M102", "term": {"name": "2026-2"}},
+            {"id": 13, "name": "자료구조", "course_code": "CS201", "term": {"name": "2026-2"}},
+        ]
+        with mock.patch.object(etl, "_myetl_paginated_list_with_meta", return_value=(fake_courses, False)):
+            with self.assertRaises(security.InputValidationError):
+                etl._resolve_course_target("수학")
+            with self.assertRaises(security.InputValidationError):
+                etl._resolve_course_target("²")
+            self.assertEqual(etl._resolve_course_target("자료구조")["course_id"], 13)
+
+        def _fake_mats_meta(path_q: str, *, max_items: int = 100):
+            if "/modules?" in path_q:
+                return (
+                    [
+                        {
+                            "id": 1,
+                            "name": "1주차",
+                            "items": [{"id": 10, "title": "1주차.pdf", "type": "File", "content_id": 555}],
+                        }
+                    ],
+                    False,
+                )
+            if "/files?" in path_q:
+                raise etl._CanvasForbiddenError("Files tab disabled")
+            return ([], False)
+
+        with (
+            mock.patch.object(etl, "_myetl_get_json", return_value={"id": 13, "name": "자료구조"}),
+            mock.patch.object(etl, "_myetl_paginated_list_with_meta", side_effect=_fake_mats_meta),
+        ):
+            mats = etl.etl_materials("13")
+            self.assertTrue(mats["files_tab_restricted"])
+            self.assertEqual(mats["files_count"], 1)
+            self.assertEqual(mats["files"][0]["file_id"], 555)
+
+    def test_s2_r2_h2_01_02_03_and_m2_01_02_03_04_05_06_07(self) -> None:
+        """Stage 2 Round 2 fixes: Referer origin/query strip, raw vs redacted resolve, no-auth+public-url, MCP stdio resilience."""
+        import io
+
+        # H2-01: Cross-origin Referer dropped; same-origin Referer strips `?verifier=` query
+        self.assertEqual(
+            security.safe_same_origin_referer(
+                "https://myetl.snu.ac.kr/files/3?verifier=SECRET",
+                "https://cdn.publisher.org/paper.pdf",
+            ),
+            "",
+        )
+        self.assertEqual(
+            security.safe_same_origin_referer(
+                "https://publisher.org/article/1?verifier=SECRET&token=ABC#sec",
+                "https://publisher.org/article/1.pdf",
+            ),
+            "https://publisher.org/article/1",
+        )
+
+        # H2-02 & M2-01: `library_resolve` redacts `record.online_links`, `%3Fverifier%3D`, and `X-Amz-Signature`,
+        # WHILE `library_download` uses `_library_resolve_raw` so live `?verifier=LIVE_TOK` reaches the HTTP request!
+        encoded_proxy = (
+            "https://libproxy.snu.ac.kr/link.n2s?url="
+            "https%3A%2F%2Fmyetl.snu.ac.kr%2Ffiles%2F9%3Fverifier%3DENC_SECRET%26X-Amz-Signature%3DAMZ_SEC"
+        )
+        self.assertNotIn("ENC_SECRET", security.sanitize_url_for_remote(encoded_proxy))
+        self.assertNotIn("AMZ_SEC", security.sanitize_url_for_remote(encoded_proxy))
+
+        fake_rec = {
+            "record_id": "82SNU_TEST",
+            "title": "테스트 논문",
+            "online_links": ["https://publisher.org/paper.pdf?verifier=LIVE_TOK&X-Amz-Signature=LIVE_SIG"],
+            "uresolver_links": [],
+            "url": "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/fulldisplay?docid=82SNU_TEST",
+        }
+        with (
+            mock.patch.object(library, "fetch_record_by_id", return_value=fake_rec),
+            mock.patch.object(security, "validate_external_url", side_effect=lambda u: u),
+        ):
+            pub_res = library.library_resolve("82SNU_TEST")
+            pub_json = json.dumps(pub_res, ensure_ascii=False)
+            self.assertNotIn("LIVE_TOK", pub_json)
+            self.assertNotIn("LIVE_SIG", pub_json)
+
+            seen_download_urls: list[str] = []
+
+            def _fake_try_pdf(opener, url, dest, referer=""):
+                seen_download_urls.append(url)
+                dest.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n")
+                return (True, url, "")
+
+            with mock.patch.object(library, "_try_http_pdf_download", side_effect=_fake_try_pdf):
+                dl_ok = library.library_download("82SNU_TEST")
+                self.assertTrue(dl_ok["ok"])
+                self.assertIn("verifier=LIVE_TOK", seen_download_urls[0])
+                self.assertNotIn("LIVE_TOK", dl_ok["source_url"])
+
+        # H2-03: `--no-auth` combined with non-loopback `--public-url` MUST raise RuntimeError
+        with self.assertRaises(RuntimeError):
+            mcp_server.create_http_connector_server(
+                host="127.0.0.1",
+                port=0,
+                public_url="https://public-tunnel.example.com",
+                require_auth=False,
+            )
+
+        # M2-02: Cookie-authenticated opener refuses `http://` and `StrictHostCookiePolicy` blocks cookies on `http://`
+        paths.write_private_json(
+            paths.browser_state_file(),
+            {"cookies": [{"name": "sid", "value": "sec", "domain": "myetl.snu.ac.kr", "path": "/", "secure": False}]},
+        )
+        strict_cookie_op = auth.build_cookie_opener_from_state(require_https=True)
+        cookie_proc = next(h for h in strict_cookie_op.handlers if isinstance(h, urllib.request.HTTPCookieProcessor))
+        http_req = urllib.request.Request("http://myetl.snu.ac.kr/api/v1/users/self")
+        cookie_proc.http_request(http_req)
+        self.assertIsNone(http_req.get_header("Cookie"))
+        with self.assertRaises(security.SecurityPolicyError):
+            strict_cookie_op.open("http://myetl.snu.ac.kr/api/v1/users/self", timeout=2)
+
+        # M2-03 & L2-01: `auth_save` with `save_state -> False` must NOT call `refresh_user_jwt(state_file=None)`;
+        # and `_is_exact_myetl_self_url` rejects trailing slash, double slash, matrix `;params`, and `?query`.
+        b_fail = mock.MagicMock()
+        b_fail.get_url.return_value = "https://lib.snu.ac.kr/"
+        b_fail.save_state.return_value = False
+        with (
+            mock.patch.object(auth, "get_browser_adapter", return_value=b_fail),
+            mock.patch.object(auth, "_verify_and_persist_browser_etl_session", return_value=None),
+            mock.patch.object(auth, "refresh_user_jwt") as m_refresh,
+        ):
+            with self.assertRaises(auth.AuthRequiredError):
+                auth.auth_save()
+            m_refresh.assert_not_called()
+
+        for non_exact in (
+            "https://myetl.snu.ac.kr//api/v1/users/self",
+            "https://myetl.snu.ac.kr/api/v1/users/self/",
+            "https://myetl.snu.ac.kr/api/v1/users/self;param=1",
+            "https://myetl.snu.ac.kr/api/v1/users/self?foo=1",
+        ):
+            self.assertFalse(auth._is_exact_myetl_self_url(non_exact), msg=f"Accepted {non_exact}")
+        self.assertTrue(auth._is_exact_myetl_self_url("https://myetl.snu.ac.kr/api/v1/users/self"))
+
+        # M2-04: 4-byte partial OLE2 header rejected (requires 8-byte `\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1`) & library HTTP 206 rejected
+        with self.assertRaises(RuntimeError):
+            etl._validate_attachment_magic_bytes(".doc", b"\xd0\xcf\x11\xe0" + b"0" * 32)
+        etl._validate_attachment_magic_bytes(".doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"0" * 32)
+
+        class _Partial206Resp:
+            status = 206
+            headers = {"Content-Type": "application/pdf", "Content-Length": "20"}
+
+            def geturl(self) -> str:
+                return "https://publisher.org/p.pdf"
+
+            def read(self, n: int = -1) -> bytes:
+                return b"%PDF-1.4\n%%EOF\n"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        fake_op = mock.MagicMock()
+        fake_op.open.return_value = _Partial206Resp()
+        with mock.patch.object(security, "validate_external_url", side_effect=lambda u: u):
+            with self.assertRaises(RuntimeError):
+                library._try_http_pdf_download(fake_op, "https://publisher.org/p.pdf", Path(self._tmp.name) / "x.pdf")
+
+        # M2-05: Mixed-slash Windows UNC `/\server\share` & `\/server/share` blocked before `exists()`, including `out_dir`
+        with mock.patch.object(Path, "exists", side_effect=AssertionError("Filesystem touched!")):
+            for mixed_unc in ("/\\attacker.example\\share\\a.pdf", "\\/attacker.example/share/a.pdf"):
+                with self.assertRaises(security.SecurityPolicyError):
+                    security.resolve_pdf_input_target(mixed_unc, allow_arbitrary_local=True)
+                with self.assertRaises(security.SecurityPolicyError):
+                    security.validate_cli_output_dir(mixed_unc)
+
+        # M2-06: `auth_status()` exception with spaced macOS path is redacted in `message` & remote results
+        with mock.patch.object(
+            auth,
+            "authed_primo_call",
+            side_effect=RuntimeError("failed /Users/Fake User/Library/Application Support/snu/auth.json"),
+        ):
+            st_err = auth.auth_status()
+            self.assertFalse(st_err["ok"])
+            self.assertNotIn("Fake User", st_err["message"])
+            self.assertNotIn("Application Support", st_err["message"])
+
+        # M2-07, L2-02, L2-06: `snu mcp` stdio survives >4300-digit integer & lone surrogate `\ud800`, rejects `"arguments": null`,
+        # and `registry.is_tool_allowed_in_mode` rejects unknown modes!
+        with self.assertRaises(ValueError):
+            registry.is_tool_allowed_in_mode(registry.TOOL_MAP["etl_public"], "bogus")
+
+        r_null_args = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {"name": "etl_courses", "arguments": None},
+            }
+        )
+        assert r_null_args is not None
+        self.assertEqual(r_null_args["error"]["code"], -32602)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(REPO_ROOT / "scripts" / "snu"), "mcp", "--access-mode", "public"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(os.environ, SNU_DATA_DIR=self._tmp.name),
+        )
+        huge_int_line = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' + (b"9" * 5000) + b"}}\n"
+        surrogate_line = b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}\n'
+        normal_ping = b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+        out_b, err_b = proc.communicate(huge_int_line + surrogate_line + normal_ping, timeout=10)
+        self.assertEqual(proc.returncode, 0, msg=err_b.decode("utf-8", "replace"))
+        mcp_lines = [json.loads(ln.decode("utf-8")) for ln in out_b.strip().splitlines()]
+        self.assertEqual(len(mcp_lines), 3)
+        self.assertEqual(mcp_lines[0]["error"]["code"], -32700)
+        self.assertEqual(mcp_lines[2]["id"], 2)
+        self.assertEqual(mcp_lines[2]["result"], {})
 
 
 if __name__ == "__main__":

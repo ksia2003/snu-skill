@@ -34,6 +34,8 @@ class ToolSpec:
 
 
 def is_tool_allowed_in_mode(spec: ToolSpec, access_mode: str) -> bool:
+    if access_mode not in ACCESS_MODES:
+        raise ValueError(f"알 수 없는 access_mode야: {access_mode!r}")
     if access_mode == "public":
         return spec.access_tier == "public"
     if access_mode == "personal-read":

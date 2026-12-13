@@ -35,7 +35,7 @@ _SAFE_MEDIA_REL_RE = re.compile(
     r"(?:pdf|png|jpg|jpeg|pptx|ppt|docx|doc|xlsx|xls|csv|txt|md|hwp|hwpx|ipynb|py|zip))$",
     re.I,
 )
-_WINDOWS_BAD_PATH_RE = re.compile(r"(^\\\\|^//|^[A-Za-z]:|[\x00-\x1f]|:(?!//))")
+_WINDOWS_BAD_PATH_RE = re.compile(r"(^[/\\]{2}|^[A-Za-z]:|[\x00-\x1f]|:(?!//))")
 _WINDOWS_RESERVED_STEMS = {
     "CON",
     "PRN",
@@ -84,7 +84,7 @@ def _is_bad_local_win_or_unc_path(raw: str) -> bool:
     s = (raw or "").strip()
     if not s:
         return True
-    if s.startswith(("\\\\", "//")) or any(ord(ch) < 32 for ch in s):
+    if re.match(r"^[/\\]{2}", s) or any(ord(ch) < 32 for ch in s):
         return True
     if _has_windows_reserved_segment(s):
         return True
@@ -207,8 +207,32 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+def safe_same_origin_referer(source_url: str, target_url: str) -> str:
+    """Return a query-stripped Referer ONLY when `source_url` and `target_url` share exact origin."""
+    src = (source_url or "").strip()
+    dst = (target_url or "").strip()
+    if not src or not dst:
+        return ""
+    try:
+        if _normalized_origin(src) != _normalized_origin(dst):
+            return ""
+        p = urllib.parse.urlsplit(src)
+        if p.scheme.lower() not in ("http", "https") or not p.netloc:
+            return ""
+        clean_path = p.path or "/"
+        return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc, clean_path, "", ""))
+    except Exception:
+        return ""
+
+
 class SafeHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, *, forbid_http: bool = False) -> None:
+        super().__init__()
+        self._forbid_http = forbid_http
+
     def http_open(self, req):
+        if self._forbid_http:
+            raise SecurityPolicyError("인증된 세션에서는 비보안 http:// 연결이 차단돼.")
         validate_external_url(req.full_url)
         return self.do_open(_PinnedHTTPConnection, req)
 
@@ -241,13 +265,22 @@ def _req_has_header_ci(req: urllib.request.Request, lower_names: set[str]) -> bo
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validates every redirect target against SSRF, blocks auth downgrades, and strips cross-origin secrets."""
 
+    def __init__(self, *, require_https: bool = False) -> None:
+        super().__init__()
+        self._require_https = require_https
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         abs_new = urllib.parse.urljoin(req.full_url, newurl)
         validate_external_url(abs_new)
         old_orig = _normalized_origin(req.full_url)
         new_orig = _normalized_origin(abs_new)
-        if old_orig[0] == "https" and new_orig[0] != "https" and _req_has_header_ci(req, {"authorization"}):
-            raise SecurityPolicyError("인증 토큰이 포함된 요청은 비보안 http:// 주소로 리디렉션할 수 없어.")
+        if old_orig[0] == "https" and new_orig[0] != "https":
+            if self._require_https or _req_has_header_ci(
+                req, {"authorization", "cookie", "x-csrf-token", "x-xsrf-token"}
+            ):
+                raise SecurityPolicyError("인증 또는 세션 헤더가 포함된 요청은 비보안 http:// 주소로 리디렉션할 수 없어.")
+        if self._require_https and new_orig[0] != "https":
+            raise SecurityPolicyError("인증된 세션에서는 https:// 리디렉션만 허용돼.")
         new_req = super().redirect_request(req, fp, code, msg, headers, abs_new)
         if new_req is None:
             return None
@@ -258,13 +291,16 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-def build_safe_opener(*extra_handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
+def build_safe_opener(
+    *extra_handlers: urllib.request.BaseHandler,
+    require_https: bool = False,
+) -> urllib.request.OpenerDirector:
     """Build DNS-pinned opener with implicit OS/environment proxies disabled (prevents Bearer proxy leaks)."""
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
-        SafeHTTPHandler(),
+        SafeHTTPHandler(forbid_http=require_https),
         SafeHTTPSHandler(),
-        SafeRedirectHandler(),
+        SafeRedirectHandler(require_https=require_https),
         *extra_handlers,
     )
 
@@ -390,29 +426,59 @@ def validate_cli_pdf_output_path(out_path: str) -> Path:
     return validate_cli_attachment_output_path(out_path, allowed_exts=(".pdf",))
 
 
+def validate_cli_output_dir(out_dir: str) -> Path:
+    if _is_bad_local_win_or_unc_path(out_dir):
+        raise SecurityPolicyError("네트워크 공유(UNC), 대체 데이터 스트림, 또는 예약 장치 폴더에는 저장할 수 없어.")
+    cand = Path(out_dir).expanduser()
+    if cand.exists() and paths._is_link_or_junction(cand):
+        raise SecurityPolicyError("심볼릭 링크/연결점 폴더에는 저장할 수 없어.")
+    resolved = cand.resolve()
+    for part in resolved.parts:
+        if part.startswith(".") and part not in (".", ".."):
+            raise SecurityPolicyError("숨김 폴더 내부에는 직접 저장할 수 없어.")
+    data_root = paths.get_data_dir()
+    dl_root = paths.downloads_dir()
+    vw_root = paths.views_dir()
+    if resolved.is_relative_to(data_root) and not (
+        resolved.is_relative_to(dl_root) or resolved.is_relative_to(vw_root)
+    ):
+        raise SecurityPolicyError("인증 데이터 보호 폴더 내부에는 저장할 수 없어.")
+    return resolved
+
+
+_SENSITIVE_PARAM_NAMES = (
+    r"(?:token|key|sig|signature|pds_handle|ticket|jwt|session|access_token|verifier"
+    r"|authenticity_token|csrf_token|code|state|api_key|apikey|client_secret|password|passwd|auth"
+    r"|x-amz-signature|x-amz-credential|x-amz-security-token|awsaccesskeyid"
+    r"|x-goog-signature|x-goog-credential|googleaccessid|sas)"
+)
 _SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"([?&](?:token|key|sig|pds_handle|ticket|jwt|session|access_token|verifier|authenticity_token|csrf_token|code|state)=)[^&\s#\"'<>]+",
+    rf"([?&]{_SENSITIVE_PARAM_NAMES}=)[^&\s#\"'<>]+",
+    re.I,
+)
+_SENSITIVE_ENCODED_PARAM_RE = re.compile(
+    rf"((?:%3[fF]|%26|[?&]){_SENSITIVE_PARAM_NAMES}(?:%3[dD]|=))(?:(?!(?:%26|%23|[&\s#\"'<>])).)+",
     re.I,
 )
 
 
 def sanitize_url_for_remote(url: str) -> str:
-    """Strip sensitive session/token/verifier query parameters from URLs returned to remote connectors."""
+    """Strip plain and percent-encoded session/token/verifier/signature parameters from URLs."""
     if not url:
         return ""
-    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1<redacted>", str(url))
+    s = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1<redacted>", str(url))
+    return _SENSITIVE_ENCODED_PARAM_RE.sub(r"\1<redacted>", s)
 
 
 def sanitize_urls_in_text(text: str) -> str:
-    """Redact sensitive query parameters inside any URLs embedded in plain text or labels."""
+    """Redact plain and percent-encoded sensitive query parameters inside arbitrary text."""
     if not text:
         return ""
-    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1<redacted>", str(text))
+    return sanitize_url_for_remote(str(text))
 
 
-def sanitize_error_text(text: str) -> str:
-    """Redact local filesystem paths (including macOS/Windows paths with spaces) and query tokens."""
-    s = sanitize_urls_in_text(str(text or ""))
+def _redact_local_paths_in_string(text: str) -> str:
+    s = str(text or "")
     for known_p in (
         str(paths._real_user_home()),
         os.environ.get("SNU_DATA_DIR", ""),
@@ -422,28 +488,67 @@ def sanitize_error_text(text: str) -> str:
         kp = (known_p or "").strip()
         if len(kp) > 3 and kp in s:
             s = s.replace(kp, "<local-path>")
-    # Windows drive / UNC paths (allowing single spaces inside folder/account names)
     s = re.sub(
-        r"(?:[A-Za-z]:\\|\\\\)[A-Za-z0-9가-힣._\-\\\[\]()]+(?: [A-Za-z0-9가-힣._\-\\\[\]()]+)*",
+        r"(?:[A-Za-z]:[/\\]|\\\\)[A-Za-z0-9가-힣._\-\\/\[\]()]+(?: [A-Za-z0-9가-힣._\-\\/\[\]()]+)*",
         "<local-path>",
         s,
     )
-    # POSIX multi-segment paths (allowing single spaces inside folder/account names like `Application Support`)
     s = re.sub(
-        r"(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
+        r"(?<!:)(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
         "<local-path>",
         s,
     )
-    s = re.sub(r"(?:<local-path>[/\\]?)+", "<local-path>", s)
+    return re.sub(r"(?:<local-path>[/\\]?)+", "<local-path>", s)
+
+
+def sanitize_error_text(text: str) -> str:
+    """Redact local filesystem paths (including macOS/Windows paths with spaces) and query tokens."""
+    s = sanitize_urls_in_text(str(text or ""))
+    s = _redact_local_paths_in_string(s)
     return s[:400]
 
 
+def deep_sanitize_output(
+    val: Any,
+    *,
+    strip_data_dir: bool = False,
+    redact_error_paths: bool = False,
+    _parent_key: str = "",
+) -> Any:
+    """Recursively redact sensitive URL parameters across all output dicts, lists, and strings."""
+    if isinstance(val, str):
+        clean = sanitize_urls_in_text(val)
+        if redact_error_paths and _parent_key in ("error", "message", "reason", "detail"):
+            clean = _redact_local_paths_in_string(clean)
+        return clean
+    if isinstance(val, list):
+        return [
+            deep_sanitize_output(
+                item,
+                strip_data_dir=strip_data_dir,
+                redact_error_paths=redact_error_paths,
+                _parent_key=_parent_key,
+            )
+            for item in val
+        ]
+    if isinstance(val, dict):
+        return {
+            k: deep_sanitize_output(
+                v,
+                strip_data_dir=strip_data_dir,
+                redact_error_paths=redact_error_paths,
+                _parent_key=str(k),
+            )
+            for k, v in val.items()
+            if not (strip_data_dir and k == "data_dir")
+        }
+    return val
+
+
 def validate_tool_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]:
-    """Runtime JSON Schema validator preventing type confusion (`submit: 'false'`)."""
-    if arguments is None:
-        arguments = {}
+    """Runtime JSON Schema validator preventing type confusion (`submit: 'false'`, `arguments: null`)."""
     if not isinstance(arguments, dict):
-        raise InputValidationError("도구 인자는 JSON 객체(object)여야 해.")
+        raise InputValidationError("도구 인자는 null이 아닌 JSON 객체(object)여야 해.")
 
     props = schema.get("properties") or {}
     required = schema.get("required") or []

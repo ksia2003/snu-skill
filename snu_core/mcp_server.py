@@ -152,20 +152,6 @@ def verify_media_signature(rel_path: str, exp_str: str, sig: str, secret: str) -
     return None
 
 
-def _deep_sanitize_value(val: Any, *, strip_data_dir: bool) -> Any:
-    if isinstance(val, str):
-        return security.sanitize_urls_in_text(val)
-    if isinstance(val, list):
-        return [_deep_sanitize_value(item, strip_data_dir=strip_data_dir) for item in val]
-    if isinstance(val, dict):
-        return {
-            k: _deep_sanitize_value(v, strip_data_dir=strip_data_dir)
-            for k, v in val.items()
-            if not (strip_data_dir and k == "data_dir")
-        }
-    return val
-
-
 def sanitize_remote_result(
     result: dict[str, Any],
     *,
@@ -178,7 +164,11 @@ def sanitize_remote_result(
     raw_file_path = result.get("file_path") if isinstance(result.get("file_path"), str) else None
     raw_images = list(result.get("images")) if isinstance(result.get("images"), list) else None
 
-    out = _deep_sanitize_value(dict(result), strip_data_dir=bool(base_url))
+    out = security.deep_sanitize_output(
+        dict(result),
+        strip_data_dir=bool(base_url),
+        redact_error_paths=bool(base_url),
+    )
     assert isinstance(out, dict)
     exp_ts = int(time.time()) + SIGNED_FILE_TTL_SEC
 
@@ -377,9 +367,8 @@ def handle_jsonrpc_message(
                     "error": {"code": -32602, "message": f"Unknown or disabled tool: {tname}"},
                 }
             try:
-                validated_args = security.validate_tool_arguments(
-                    spec.schema, params.get("arguments")
-                )
+                raw_args = {} if "arguments" not in params else params["arguments"]
+                validated_args = security.validate_tool_arguments(spec.schema, raw_args)
             except security.InputValidationError as ve:
                 return {
                     "jsonrpc": "2.0",
@@ -401,7 +390,11 @@ def handle_jsonrpc_message(
                 ]
                 for img_p in image_files[:6]:
                     fp = Path(img_p)
-                    if paths.is_safe_media_file(fp) and fp.stat().st_size <= 4 * 1024 * 1024:
+                    if (
+                        paths.is_safe_media_file(fp)
+                        and _has_png_magic(fp)
+                        and fp.stat().st_size <= 4 * 1024 * 1024
+                    ):
                         b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
                         content_blocks.append(
                             {"type": "image", "data": b64, "mimeType": "image/png"}
@@ -467,7 +460,7 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
     negotiated_version = ""
 
     def _write_obj(obj: Any) -> None:
-        out_buf.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+        out_buf.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
         out_buf.flush()
 
     while True:
@@ -493,7 +486,7 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
             continue
         try:
             msg = json.loads(line)
-        except (json.JSONDecodeError, RecursionError, MemoryError):
+        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
             _write_obj(
                 {
                     "jsonrpc": "2.0",
@@ -703,8 +696,16 @@ def create_http_connector_server(
     clean_host = host.strip().strip("[]")
     is_ipv6 = ":" in clean_host
     loopback_hosts = {"127.0.0.1", "localhost", "::1"} if is_ipv6 else {"127.0.0.1", "localhost"}
-    if not require_auth and clean_host.lower() not in ("127.0.0.1", "::1", "localhost"):
-        raise RuntimeError("보안을 위해 `--no-auth`는 로컬 루프백(127.0.0.1 / localhost)에서만 허용돼.")
+    if not require_auth:
+        if clean_host.lower() not in ("127.0.0.1", "::1", "localhost"):
+            raise RuntimeError("보안을 위해 `--no-auth`는 로컬 루프백(127.0.0.1 / localhost)에서만 허용돼.")
+        if public_url.strip():
+            pu_check = urllib.parse.urlparse(public_url.strip())
+            pu_host = (pu_check.hostname or "").strip("[]").lower()
+            if pu_host not in ("127.0.0.1", "::1", "localhost"):
+                raise RuntimeError(
+                    "보안을 위해 `--no-auth` 모드에서는 외부 공개 터널 주소(`--public-url`)를 함께 사용할 수 없어."
+                )
 
     secret_store = _LiveSecretStore()
     host_for_url = f"[{clean_host}]" if is_ipv6 else clean_host
@@ -783,7 +784,7 @@ def create_http_connector_server(
             allowed_origin: str = "",
             extra_headers: dict[str, str] | None = None,
         ) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace")
             self.send_response(status)
             self._set_cors(allowed_origin)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -916,7 +917,7 @@ def create_http_connector_server(
 
                 try:
                     body = json.loads(raw_body) if raw_body.strip() else {}
-                except (json.JSONDecodeError, RecursionError, MemoryError):
+                except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
                     self._send_json(
                         400,
                         {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
@@ -986,7 +987,7 @@ def create_http_connector_server(
             if route.startswith("/api/tools/"):
                 try:
                     body = json.loads(raw_body) if raw_body.strip() else {}
-                except (json.JSONDecodeError, RecursionError, MemoryError):
+                except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
                     self._send_json(400, {"ok": False, "error": "Invalid JSON body"}, allowed_origin=origin)
                     return
                 tname = route[len("/api/tools/") :].strip("/")

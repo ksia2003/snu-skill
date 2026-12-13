@@ -92,7 +92,7 @@ _FORBIDDEN_DOWNLOAD_EXTS = {
     ".so",
     ".dylib",
 }
-_SAFE_OPENER = security.build_safe_opener()
+_SAFE_OPENER = security.build_safe_opener(require_https=True)
 _ASCII_ID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
 
 
@@ -425,7 +425,7 @@ def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple
 
     # Cookie-based SNU SSO session mode
     for attempt in range(2):
-        opener = auth.build_cookie_opener_from_state()
+        opener = auth.build_cookie_opener_from_state(require_https=True)
         req = urllib.request.Request(
             full_url,
             headers={**base_headers, "X-Requested-With": "XMLHttpRequest"},
@@ -903,7 +903,14 @@ def etl_notices(*, course: str = "", days: int = 120, limit: int = 15) -> dict[s
             )
 
     if not target_courses:
-        return {"ok": True, "window_days": window_days, "truncated": False, "count": 0, "notices": []}
+        return {
+            "ok": True,
+            "window_days": window_days,
+            "unchecked_courses": unchecked_courses,
+            "truncated": bool(courses_truncated or unchecked_courses),
+            "count": 0,
+            "notices": [],
+        }
 
     course_name_map = {str(c["course_id"]): c["name"] for c in target_courses}
     ctx_params = "&".join(
@@ -1212,20 +1219,25 @@ def _determine_safe_extension(display_name: str, content_type: str) -> str:
     )
 
 
+_OLE2_MAGIC_8 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
 def _validate_attachment_magic_bytes(ext: str, head: bytes) -> None:
     if not head:
         raise RuntimeError("빈 파일 응답(0 bytes)이라 저장을 중단했어.")
-    if ext == ".png" and not head.startswith(b"\x89PNG\r\n\x1a\n"):
+    if ext == ".png" and (len(head) < 16 or not head.startswith(b"\x89PNG\r\n\x1a\n")):
         raise RuntimeError("내려받은 파일이 유효한 PNG 이미지 시그니처가 아니야.")
-    if ext in (".jpg", ".jpeg") and not head.startswith(b"\xff\xd8\xff"):
+    if ext in (".jpg", ".jpeg") and (len(head) < 12 or not head.startswith(b"\xff\xd8\xff")):
         raise RuntimeError("내려받은 파일이 유효한 JPEG 이미지 시그니처가 아니야.")
-    if ext in (".zip", ".pptx", ".docx", ".xlsx", ".hwpx") and not head.startswith(
-        (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+    if ext in (".zip", ".pptx", ".docx", ".xlsx", ".hwpx") and (
+        len(head) < 22 or not head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"))
     ):
         raise RuntimeError(f"내려받은 파일이 유효한 {ext} (ZIP 컨테이너) 형식이 아니야.")
-    if ext in (".ppt", ".doc", ".xls") and not head.startswith(b"\xd0\xcf\x11\xe0"):
-        raise RuntimeError(f"내려받은 파일이 유효한 {ext} (OLE2 문서) 형식이 아니야.")
-    if ext == ".hwp" and not head.startswith((b"\xd0\xcf\x11\xe0", b"HWP Document File")):
+    if ext in (".ppt", ".doc", ".xls") and (len(head) < 16 or not head.startswith(_OLE2_MAGIC_8)):
+        raise RuntimeError(f"내려받은 파일이 유효한 {ext} (OLE2 8바이트 문서) 형식이 아니야.")
+    if ext == ".hwp" and (
+        len(head) < 16 or not head.startswith((_OLE2_MAGIC_8, b"HWP Document File"))
+    ):
         raise RuntimeError("내려받은 파일이 유효한 HWP 문서 형식이 아니야.")
 
 
@@ -1321,7 +1333,7 @@ def etl_download(
         opener = _SAFE_OPENER
         hdrs["Authorization"] = f"Bearer {tok}"
     else:
-        opener = auth.build_cookie_opener_from_state()
+        opener = auth.build_cookie_opener_from_state(require_https=True)
 
     req = urllib.request.Request(raw_dl_url, headers=hdrs)
     with opener.open(req, timeout=30) as resp:

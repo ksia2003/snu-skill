@@ -30,13 +30,15 @@ def _ensure_utf8_streams() -> None:
 def _emit(
     data: dict[str, Any], as_json: bool, formatter, exit_code: int | None = None
 ) -> int:
+    clean_data = security.deep_sanitize_output(data)
+    assert isinstance(clean_data, dict)
     if as_json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print(json.dumps(clean_data, ensure_ascii=False, indent=2))
     else:
-        formatter(data)
+        formatter(clean_data)
     if exit_code is not None:
         return exit_code
-    return 0 if data.get("ok", True) else 1
+    return 0 if clean_data.get("ok", True) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -108,15 +110,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ast.add_argument("--json", action="store_true")
 
     def _cmd_ast(a: argparse.Namespace) -> int:
-        res = auth.auth_status()
+        res = security.deep_sanitize_output(auth.auth_status())
+        assert isinstance(res, dict)
         if a.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif res["authenticated"]:
-            etl_note = (
-                f", eTL 토큰 연결됨({res.get('etl_token_source')})"
-                if res.get("etl_token_configured")
-                else ""
-            )
+            if res.get("etl_authenticated"):
+                etl_note = f", eTL 인증됨({res.get('etl_token_source')})"
+            elif res.get("etl_token_configured"):
+                etl_note = ", eTL 토큰 검증 실패(재발급 필요)"
+            else:
+                etl_note = ""
             print(f"서울대 통합 로그인 연결됨: {res['user_name']}{etl_note} (데이터 폴더: {res['data_dir']})")
         else:
             print(f"재로그인 필요: {res.get('message')}")
@@ -847,20 +851,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except auth.AuthRequiredError as e:
+        msg_e = security.sanitize_urls_in_text(str(e))
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "auth_required": True, "error": str(e)}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "auth_required": True, "error": msg_e}, ensure_ascii=False))
         else:
-            print(f"[재로그인 필요] {e}", file=sys.stderr)
+            print(f"[재로그인 필요] {msg_e}", file=sys.stderr)
         return 3
     except (security.SecurityPolicyError, security.InputValidationError) as se:
+        msg_se = security.sanitize_urls_in_text(str(se))
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": str(se)}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "error": msg_se}, ensure_ascii=False))
         else:
-            print(f"[입력/보안 오류] {se}", file=sys.stderr)
+            print(f"[입력/보안 오류] {msg_se}", file=sys.stderr)
         return 2
     except Exception as e:
+        msg_ex = security.sanitize_urls_in_text(str(e))
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "error": msg_ex}, ensure_ascii=False))
         else:
-            print(f"[오류] {e}", file=sys.stderr)
+            print(f"[오류] {msg_ex}", file=sys.stderr)
         return 1

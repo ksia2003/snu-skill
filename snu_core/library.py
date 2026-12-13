@@ -420,7 +420,8 @@ def _to_snu_proxy_url(url: str) -> str:
     return f"{PROXY_PREFIX}{normalized}"
 
 
-def library_resolve(target: str) -> dict[str, Any]:
+def _library_resolve_raw(target: str) -> dict[str, Any]:
+    """Internal resolver preserving live download/verifier URLs for `library_download` & `library_web_view`."""
     t = target.strip()
     if "docid=" in t and "primo-explore/fulldisplay" in t:
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(t).query)
@@ -464,12 +465,19 @@ def library_resolve(target: str) -> dict[str, Any]:
     proxied_urls = [_to_snu_proxy_url(u) for u in direct_urls]
     return {
         "ok": True,
-        "input": security.sanitize_urls_in_text(target),
+        "input": target,
         "title": title,
         "record": rec_info,
-        "direct_urls": [security.sanitize_url_for_remote(u) for u in direct_urls],
-        "access_urls": [security.sanitize_url_for_remote(u) for u in proxied_urls],
+        "direct_urls": direct_urls,
+        "access_urls": proxied_urls,
     }
+
+
+def library_resolve(target: str) -> dict[str, Any]:
+    """Public/tool resolver returning recursively redacted URLs across `input`, `record`, and links."""
+    out = security.deep_sanitize_output(_library_resolve_raw(target))
+    assert isinstance(out, dict)
+    return out
 
 
 def library_proxy(url: str) -> dict[str, Any]:
@@ -1380,19 +1388,26 @@ def _try_http_pdf_download(
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
         "Accept": "application/pdf,text/html,application/xhtml+xml,*/*;q=0.8",
     }
-    if referer:
-        headers["Referer"] = referer
+    safe_ref = security.safe_same_origin_referer(referer, norm_url)
+    if safe_ref:
+        headers["Referer"] = safe_ref
     req = urllib.request.Request(norm_url, headers=headers)
     with opener.open(req, timeout=25) as resp:
+        status_code = getattr(resp, "status", None) or getattr(resp, "code", 200)
+        if status_code == 206:
+            raise RuntimeError("부분 응답(HTTP 206)은 전체 PDF로 저장할 수 없어.")
         final_u = resp.geturl()
         cl_hdr = resp.headers.get("Content-Length")
         declared_len: int | None = None
         if cl_hdr is not None:
             cl_s = cl_hdr.strip()
-            if cl_s.isascii() and cl_s.isdigit():
-                declared_len = int(cl_s)
-                if declared_len > MAX_PDF_DOWNLOAD_BYTES:
-                    raise ValueError("원격 파일 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
+            if not (cl_s.isascii() and cl_s.isdigit()):
+                raise RuntimeError(f"유효하지 않은 Content-Length 헤더야: {cl_s!r}")
+            declared_len = int(cl_s)
+            if declared_len <= 0:
+                raise RuntimeError("원격 파일 크기가 0 바이트야.")
+            if declared_len > MAX_PDF_DOWNLOAD_BYTES:
+                raise ValueError("원격 파일 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
         first_chunk = resp.read(8192)
         if first_chunk.startswith(b"%PDF-") or b"%PDF-" in first_chunk[:1024]:
             idx = first_chunk.find(b"%PDF-")
@@ -1420,7 +1435,7 @@ def library_download(
     message: str = "",
     allow_auto_webhook: bool = False,
 ) -> dict[str, Any]:
-    resolved = library_resolve(target)
+    resolved = _library_resolve_raw(target)
     title = resolved["title"]
     short_hash = hashlib.sha1(target.encode("utf-8")).hexdigest()[:8]
     if out_path:
@@ -1571,7 +1586,9 @@ def library_download(
                           const MAX_B = 20 * 1024 * 1024;
                           try {{
                             const r = await fetch({json.dumps(cand)}, {{ credentials: 'include' }});
-                            const cl = parseInt(r.headers.get('content-length') || '0', 10);
+                            if (!r.ok || r.status !== 200) return '';
+                            const clRaw = r.headers.get('content-length');
+                            const cl = clRaw && /^[0-9]+$/.test(clRaw.trim()) ? parseInt(clRaw.trim(), 10) : 0;
                             if (cl > MAX_B || !r.body) return '';
                             const reader = r.body.getReader();
                             const chunks = [];
@@ -1586,7 +1603,7 @@ def library_download(
                               }}
                               chunks.push(value);
                             }}
-                            if (total < 8) return '';
+                            if (total < 16 || (cl > 0 && total !== cl)) return '';
                             const merged = new Uint8Array(total);
                             let off = 0;
                             for (const c of chunks) {{ merged.set(c, off); off += c.byteLength; }}
@@ -1746,7 +1763,7 @@ def library_pdf_view(
     short_hash = hashlib.sha1(str(pdf_path).encode("utf-8")).hexdigest()[:8]
     unique_tag = f"pdf_{short_hash}_{int(dpi)}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
     dest_dir = (
-        Path(out_dir).expanduser().resolve()
+        security.validate_cli_output_dir(out_dir)
         if (out_dir and allow_arbitrary_local)
         else (paths.views_dir() / unique_tag)
     )
@@ -1799,7 +1816,7 @@ def library_web_view(
     target_url = ""
     is_current = (not target) or target == "current"
     if not is_current and action in ("open", "card", "text", "capture"):
-        resolved = library_resolve(target)
+        resolved = _library_resolve_raw(target)
         title = resolved["title"]
         urls = resolved["access_urls"] or resolved["direct_urls"]
         target_url = urls[0]
@@ -1858,7 +1875,7 @@ def library_web_view(
             n_shots = max(1, min(int(count), 10))
             clamped_wait = max(100, min(int(wait_ms), 10000))
             dest_dir = (
-                Path(out_dir).expanduser().resolve()
+                security.validate_cli_output_dir(out_dir)
                 if (out_dir and allow_arbitrary_local)
                 else (paths.views_dir() / f"web_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}")
             )
