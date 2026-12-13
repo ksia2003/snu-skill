@@ -2486,6 +2486,39 @@ class SecurityAndProtocolTests(unittest.TestCase):
             '<a data-info="1 > 0" href="https://example.org/a?verifier=<redacted>" title="자료">링크</a>',
         )
 
+    def test_s2_r15_m15_01_inch_unit_and_stray_quote_before_password_redacted(self) -> None:
+        """Stage 2 Round 15 M15-01: `24\"` inch notation or stray unclosed `\"` never exposes following `password=\"...\"`."""
+        for html_in, expected in (
+            ('<p>24&quot; monitor password="TEST_SECRET"</p>', '24" monitor password=<redacted>'),
+            ('<p>5\'11" height password=\'TEST_SECRET\'</p>', '5\'11" height password=<redacted>'),
+            ('<p>stray &quot; monitor password="TEST_SECRET"</p>', 'stray " monitor password=<redacted>'),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r15_m15_02_html_nbsp_and_unicode_whitespace_around_equals_redacted(self) -> None:
+        """Stage 2 Round 15 M15-02: `&nbsp;` (`U+00A0`) and all inline Unicode whitespace around `=` redact quoted secrets."""
+        for html_in in (
+            '<p>password=&nbsp;"TEST_SECRET"</p>',
+            '<p>password&nbsp;=&nbsp;"TEST_SECRET"</p>',
+            '<p>password\u3000=\u2003"TEST_SECRET"</p>',
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], "password=<redacted>")
+
+    def test_s2_r15_l15_01_encoded_whitespace_both_before_and_after_key_redacted(self) -> None:
+        """Stage 2 Round 15 L15-01: `foo%20access_token%20=\"TEST\"` preserves `foo%20` and redacts `access_token=<redacted>`."""
+        self.assertEqual(
+            security.sanitize_urls_in_text('foo%20access_token%20="TEST_SECRET"'),
+            "foo%20access_token=<redacted>",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

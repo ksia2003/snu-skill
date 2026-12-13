@@ -496,11 +496,16 @@ _HIGH_CONFIDENCE_SECRET_PARAM_SET = _SENSITIVE_PARAM_SET - _PROSE_AMBIGUOUS_PARA
 _ACTIVE_SENSITIVE_SET: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "_ACTIVE_SENSITIVE_SET", default=_SENSITIVE_PARAM_SET
 )
+_INLINE_WS_OR_ENC_PAT = r"(?:[^\S\r\n]|%(?:25)*(?:20|09|c2%(?:25)*a0))*"
 _KEY_BEFORE_QUOTE_RE = re.compile(
-    r"([A-Za-z0-9_%.\-]+)(?:[\t ]|%(?:25)*(?:20|09))*(?:=|%(?:25)*3[dD])(?:[\t ]|%(?:25)*(?:20|09))*$",
+    r"([A-Za-z0-9_%.\-]+)"
+    + _INLINE_WS_OR_ENC_PAT
+    + r"(?:=|%(?:25)*3[dD])"
+    + _INLINE_WS_OR_ENC_PAT
+    + r"$",
     re.I,
 )
-_ENC_WS_IN_KEY_RE = re.compile(r"(?:%(?:25)*(?:20|09|0[aAdD]))+", re.I)
+_ENC_WS_IN_KEY_RE = re.compile(r"(?:%(?:25)*(?:20|09|0[aAdD]|c2%(?:25)*a0))+", re.I)
 _CLEAN_PARAM_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _DECODED_BOUNDARY_RE = re.compile(r"[\s\"'<>()\[\]{}]")
 _MID_BRACKET_RE = re.compile(r"[(\[{)\]}]")
@@ -1052,8 +1057,24 @@ _QUOTE_CHAR_RE = re.compile(r"[\"']")
 _PCT_HEX_END_RE = re.compile(r"%[0-9A-Fa-f]{2}$")
 
 
+def _trim_leading_encoded_ws_prefix(raw_key: str, key_start: int) -> tuple[str, int]:
+    """Advance past `foo%20` in both `foo%20access_token` and `foo%20access_token%20`."""
+    ws_parts = list(_ENC_WS_IN_KEY_RE.finditer(raw_key))
+    if not ws_parts:
+        return raw_key, key_start
+    content_end = len(raw_key)
+    idx = len(ws_parts) - 1
+    while idx >= 0 and ws_parts[idx].end() == content_end:
+        content_end = ws_parts[idx].start()
+        idx -= 1
+    if idx >= 0 and content_end > ws_parts[idx].end():
+        cut = ws_parts[idx].end()
+        return raw_key[cut:], key_start + cut
+    return raw_key, key_start
+
+
 def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, bool]:
-    """Left-to-right O(n) quote-span scanner distinguishing opening vs closing quotes and contractions."""
+    """Left-to-right O(n) quote-span scanner distinguishing opening vs closing quotes, units, and contractions."""
     if depth > _MAX_SANITIZE_DEPTH:
         return text, False
     if ('"' not in text and "'" not in text) or ("=" not in text and "%" not in text):
@@ -1071,12 +1092,12 @@ def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, boo
             break
         i = qm_open.start()
         ch = text[i]
-        if ch == "'" and i > 0:
+        if i > 0:
             prev_ch = text[i - 1]
             if (prev_ch.isalnum() or prev_ch in ("_", ")", "]")) and not _PCT_HEX_END_RE.search(
                 text[max(0, i - 3) : i]
             ):
-                # Word-internal/possessive apostrophe (`don't`, `students'`), not `%20'...'`
+                # Contraction/possessive/unit mark (`don't`, `students'`, `24"`), not `%20"..."`
                 i += 1
                 continue
 
@@ -1093,15 +1114,7 @@ def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, boo
         tail = text[win_start:i]
         km = _KEY_BEFORE_QUOTE_RE.search(tail)
         if km is not None:
-            raw_key = km.group(1)
-            key_start = win_start + km.start(1)
-            ws_parts = list(_ENC_WS_IN_KEY_RE.finditer(raw_key))
-            if ws_parts:
-                last_ws = ws_parts[-1]
-                if last_ws.end() < len(raw_key):
-                    key_start += last_ws.end()
-                    raw_key = raw_key[last_ws.end() :]
-
+            raw_key, key_start = _trim_leading_encoded_ws_prefix(km.group(1), win_start + km.start(1))
             before_key_ch = text[key_start - 1] if key_start > 0 else ""
             norm_k = _unquote_bounded(raw_key, 6).strip().lower()
             html_amp = "amp;" if norm_k.startswith("amp;") else ""
@@ -1117,6 +1130,24 @@ def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, boo
                 i = close_j + 1
                 last_emit = i
                 continue
+
+        if km is None and ("=" in interior or "%" in interior):
+            im = _KEY_BEFORE_QUOTE_RE.search(interior[-160:])
+            if im is not None:
+                im_base = max(0, len(interior) - 160)
+                im_raw_k, im_k_pos = _trim_leading_encoded_ws_prefix(im.group(1), im_base + im.start(1))
+                im_before_ch = interior[im_k_pos - 1] if im_k_pos > 0 else ""
+                im_norm = _unquote_bounded(im_raw_k, 6).strip().lower()
+                im_lookup = im_norm[4:] if im_norm.startswith("amp;") else im_norm
+                if (
+                    im_lookup in _HIGH_CONFIDENCE_SECRET_PARAM_SET
+                    and im_before_ch not in ("?", "&", "#", ";", "/", ":", "=")
+                ):
+                    next_close = text.find(ch, close_j + 1)
+                    if next_close >= 0 and "\n" not in text[close_j + 1 : next_close] and "\r" not in text[close_j + 1 : next_close]:
+                        # `text[i]` was a stray unclosed quote before `password="..."`
+                        i += 1
+                        continue
 
         other_q = "'" if ch == '"' else '"'
         if other_q in interior and ("=" in interior or "%" in interior):
