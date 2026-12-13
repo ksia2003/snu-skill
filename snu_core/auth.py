@@ -215,7 +215,8 @@ def refresh_user_jwt(*, state_file: Path | None = None) -> str:
 
                 token = _extract_jwt_from_adapter(browser)
                 if token and verify_candidate_user_jwt(token) is not None:
-                    browser.save_state(paths.browser_state_file())
+                    if not browser.save_state(paths.browser_state_file()):
+                        raise AuthRequiredError("갱신된 브라우저 쿠키 상태를 저장하지 못했어.")
                     paths.write_private_json(
                         paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
                     )
@@ -312,7 +313,9 @@ def auth_status() -> dict[str, Any]:
     if not overall_ok:
         clean_err = security.sanitize_error_text(primo_err) if primo_err else ""
         out["message"] = clean_err or "서울대 통합 로그인 또는 eTL 액세스 토큰 설정이 필요해."
-    return out
+    sanitized_out = security.deep_sanitize_output(out, redact_error_paths=True)
+    assert isinstance(sanitized_out, dict)
+    return sanitized_out
 
 
 class StrictHostCookiePolicy(http.cookiejar.DefaultCookiePolicy):
@@ -608,11 +611,23 @@ def auth_save() -> dict[str, Any]:
             token = _extract_jwt_from_adapter(browser)
             verified = verify_candidate_user_jwt(token) if token else None
             if verified is not None and token is not None:
-                saved_state = browser.save_state(paths.browser_state_file())
-                paths.write_private_json(
-                    paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
-                )
-                browser.close_role_tab_and_maybe_browser()
+                data_dir = paths.get_data_dir()
+                fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".primo_state.", suffix=".json")
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    saved_state = bool(browser.save_state(tmp_path))
+                    browser.close_role_tab_and_maybe_browser()
+                    if not saved_state:
+                        raise AuthRequiredError(
+                            "열려 있는 브라우저에서 로그인 쿠키를 저장하지 못했어. 로그인을 완료한 뒤 다시 시도해 줘."
+                        )
+                    os.replace(tmp_path, paths.browser_state_file())
+                    paths.write_private_json(
+                        paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
+                    )
+                finally:
+                    tmp_path.unlink(missing_ok=True)
             else:
                 etl_verified = _verify_and_persist_browser_etl_session(browser)
                 if etl_verified is not None:
@@ -622,14 +637,20 @@ def auth_save() -> dict[str, Any]:
                         p_ver = decode_jwt_payload(p_tok)
                         u_name = p_ver.get("userName") or etl_verified.get("userName")
                     except Exception:
+                        paths.auth_file().unlink(missing_ok=True)
                         u_name = etl_verified.get("userName")
-                    return {
-                        "ok": True,
-                        "authenticated": True,
-                        "user_name": u_name,
-                        "browser_state_saved": True,
-                        "data_dir": str(paths.get_data_dir()),
-                    }
+                    res_etl = security.deep_sanitize_output(
+                        {
+                            "ok": True,
+                            "authenticated": True,
+                            "user_name": u_name,
+                            "browser_state_saved": True,
+                            "data_dir": str(paths.get_data_dir()),
+                        },
+                        redact_error_paths=True,
+                    )
+                    assert isinstance(res_etl, dict)
+                    return res_etl
                 data_dir = paths.get_data_dir()
                 fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".cand_state.", suffix=".json")
                 os.close(fd)
@@ -646,12 +667,17 @@ def auth_save() -> dict[str, Any]:
                     saved_state = paths.browser_state_file().exists()
                 finally:
                     tmp_path.unlink(missing_ok=True)
-            return {
-                "ok": True,
-                "authenticated": True,
-                "user_name": (verified or {}).get("userName"),
-                "browser_state_saved": saved_state,
-                "data_dir": str(paths.get_data_dir()),
-            }
+            res_ok = security.deep_sanitize_output(
+                {
+                    "ok": True,
+                    "authenticated": True,
+                    "user_name": (verified or {}).get("userName"),
+                    "browser_state_saved": saved_state,
+                    "data_dir": str(paths.get_data_dir()),
+                },
+                redact_error_paths=True,
+            )
+            assert isinstance(res_ok, dict)
+            return res_ok
         finally:
             browser.close()

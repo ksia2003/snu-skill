@@ -373,7 +373,7 @@ def handle_jsonrpc_message(
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32602, "message": str(ve)},
+                    "error": {"code": -32602, "message": security.sanitize_error_text(str(ve))},
                 }
 
             try:
@@ -405,7 +405,7 @@ def handle_jsonrpc_message(
                     "result": {"isError": is_tool_error, "content": content_blocks},
                 }
             except auth.AuthRequiredError as ae:
-                err_txt = security.sanitize_error_text(str(ae)) if is_http else str(ae)
+                err_txt = security.sanitize_error_text(str(ae))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -415,7 +415,7 @@ def handle_jsonrpc_message(
                     },
                 }
             except (security.SecurityPolicyError, security.InputValidationError) as se:
-                err_txt = security.sanitize_error_text(str(se)) if is_http else str(se)
+                err_txt = security.sanitize_error_text(str(se))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -425,7 +425,7 @@ def handle_jsonrpc_message(
                     },
                 }
             except Exception as te:
-                err_txt = security.sanitize_error_text(str(te)) if is_http else str(te)
+                err_txt = security.sanitize_error_text(str(te))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

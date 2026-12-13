@@ -398,6 +398,24 @@ def resolve_pdf_input_target(target: str, *, allow_arbitrary_local: bool = False
     return None
 
 
+def _assert_no_forbidden_hidden_segments(resolved: Path) -> None:
+    """Block dot-directories/files (`.ssh`, `.bashrc`) while allowing standard OS `get_data_dir()` (`~/.local/share/snu`)."""
+    data_root = paths.get_data_dir()
+    dl_root = paths.downloads_dir()
+    vw_root = paths.views_dir()
+    if resolved == dl_root or resolved.is_relative_to(dl_root):
+        check_parts = resolved.relative_to(dl_root).parts
+    elif resolved == vw_root or resolved.is_relative_to(vw_root):
+        check_parts = resolved.relative_to(vw_root).parts
+    elif resolved == data_root or resolved.is_relative_to(data_root):
+        raise SecurityPolicyError("인증 데이터 보호 폴더 내부에는 직접 저장할 수 없어.")
+    else:
+        check_parts = resolved.parts
+    for part in check_parts:
+        if part.startswith(".") and part not in (".", ".."):
+            raise SecurityPolicyError("숨김 폴더나 설정 파일 경로에는 저장할 수 없어.")
+
+
 def validate_cli_attachment_output_path(
     out_path: str,
     *,
@@ -412,13 +430,11 @@ def validate_cli_attachment_output_path(
     ext = resolved.suffix.lower()
     if not ext or ext not in {e.lower() for e in allowed_exts}:
         raise SecurityPolicyError(f"허용되지 않는 저장 확장자야: '{ext or '(확장자 없음)'}'")
-    for part in resolved.parts:
-        if part.startswith(".") and part not in (".", ".."):
-            raise SecurityPolicyError("숨김 폴더나 설정 파일 경로에는 저장할 수 없어.")
     data_root = paths.get_data_dir()
     dl_root = paths.downloads_dir()
     if resolved.is_relative_to(data_root) and not resolved.is_relative_to(dl_root):
         raise SecurityPolicyError("인증 데이터 폴더 내부에는 직접 저장할 수 없어.")
+    _assert_no_forbidden_hidden_segments(resolved)
     return resolved
 
 
@@ -433,48 +449,191 @@ def validate_cli_output_dir(out_dir: str) -> Path:
     if cand.exists() and paths._is_link_or_junction(cand):
         raise SecurityPolicyError("심볼릭 링크/연결점 폴더에는 저장할 수 없어.")
     resolved = cand.resolve()
-    for part in resolved.parts:
-        if part.startswith(".") and part not in (".", ".."):
-            raise SecurityPolicyError("숨김 폴더 내부에는 직접 저장할 수 없어.")
-    data_root = paths.get_data_dir()
-    dl_root = paths.downloads_dir()
-    vw_root = paths.views_dir()
-    if resolved.is_relative_to(data_root) and not (
-        resolved.is_relative_to(dl_root) or resolved.is_relative_to(vw_root)
-    ):
-        raise SecurityPolicyError("인증 데이터 보호 폴더 내부에는 저장할 수 없어.")
+    _assert_no_forbidden_hidden_segments(resolved)
     return resolved
 
 
-_SENSITIVE_PARAM_NAMES = (
-    r"(?:token|key|sig|signature|pds_handle|ticket|jwt|session|access_token|verifier"
-    r"|authenticity_token|csrf_token|code|state|api_key|apikey|client_secret|password|passwd|auth"
-    r"|x-amz-signature|x-amz-credential|x-amz-security-token|awsaccesskeyid"
-    r"|x-goog-signature|x-goog-credential|googleaccessid|sas)"
-)
-_SENSITIVE_QUERY_PARAM_RE = re.compile(
-    rf"([?&]{_SENSITIVE_PARAM_NAMES}=)[^&\s#\"'<>]+",
+_SENSITIVE_PARAM_SET = {
+    "token",
+    "id_token",
+    "refresh_token",
+    "key",
+    "sig",
+    "signature",
+    "pds_handle",
+    "ticket",
+    "jwt",
+    "session",
+    "access_token",
+    "verifier",
+    "authenticity_token",
+    "csrf_token",
+    "code",
+    "state",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "password",
+    "passwd",
+    "auth",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "awsaccesskeyid",
+    "x-goog-signature",
+    "x-goog-credential",
+    "googleaccessid",
+    "sas",
+}
+_URL_TOKEN_IN_TEXT_RE = re.compile(
+    r"(?:https?://[^\s\"'<>]+|(?:[?&#]|%(?:25)*3[fF]|%(?:25)*26|%(?:25)*23)[^\s\"'<>]+)",
     re.I,
 )
-_SENSITIVE_ENCODED_PARAM_RE = re.compile(
-    rf"((?:%3[fF]|%26|[?&]){_SENSITIVE_PARAM_NAMES}(?:%3[dD]|=))(?:(?!(?:%26|%23|[&\s#\"'<>])).)+",
-    re.I,
-)
+
+
+def _unquote_bounded(s: str, max_rounds: int = 5) -> str:
+    cur = s
+    for _ in range(max_rounds):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _sanitize_kv_chain(chain: str, *, depth: int = 0) -> tuple[str, bool]:
+    if not chain or depth > 5:
+        return chain, False
+    if "%" in chain and "=" not in chain:
+        dec_chain = _unquote_bounded(chain, 5)
+        if "=" in dec_chain or "?" in dec_chain or "#" in dec_chain:
+            san_c, chg_c = _sanitize_url_token(dec_chain, depth=depth + 1)
+            if chg_c:
+                return san_c, True
+    changed = False
+    out_parts: list[str] = []
+    for part in chain.split("&"):
+        eq_source = part
+        if "=" not in eq_source and "%" in eq_source:
+            cand_dec = _unquote_bounded(eq_source, 5)
+            if "=" in cand_dec or "?" in cand_dec or "#" in cand_dec:
+                san_sub, sub_chg = _sanitize_url_token(cand_dec, depth=depth + 1)
+                if sub_chg:
+                    changed = True
+                    out_parts.append(urllib.parse.quote(san_sub, safe="?&#=/"))
+                    continue
+        if "=" in eq_source:
+            raw_k, raw_v = eq_source.split("=", 1)
+            dec_k = _unquote_bounded(raw_k, 5).strip().lower()
+            if dec_k in _SENSITIVE_PARAM_SET:
+                if raw_v != "<redacted>" or raw_k != dec_k:
+                    changed = True
+                out_parts.append(f"{dec_k}=<redacted>")
+                continue
+            if "%" in raw_v or "http" in raw_v.lower() or any(c in raw_v for c in ("?", "&", "#", "=")):
+                dec_v = _unquote_bounded(raw_v, 5)
+                san_v, v_chg = _sanitize_text_with_flag(dec_v, depth=depth + 1)
+                if v_chg:
+                    changed = True
+                    out_parts.append(f"{raw_k}={urllib.parse.quote(san_v, safe='')}")
+                    continue
+        out_parts.append(part)
+    return "&".join(out_parts), changed
+
+
+def _sanitize_fragment(frag: str, *, depth: int = 0) -> tuple[str, bool]:
+    if not frag or depth > 5:
+        return frag, False
+    if "?" in frag:
+        prefix, fq = frag.split("?", 1)
+        p_san, p_chg = _sanitize_kv_chain(prefix, depth=depth) if "=" in _unquote_bounded(prefix, 5) else (prefix, False)
+        q_san, q_chg = _sanitize_kv_chain(fq, depth=depth)
+        return f"{p_san}?{q_san}", (p_chg or q_chg)
+    return _sanitize_kv_chain(frag, depth=depth)
+
+
+def _sanitize_url_token(token: str, *, depth: int = 0) -> tuple[str, bool]:
+    if not token or depth > 5:
+        return token, False
+    trail = ""
+    core = token
+    while core and core[-1] in ("'", '"', ")", "]", ",", ";"):
+        trail = core[-1] + trail
+        core = core[:-1]
+    if not core:
+        return token, False
+
+    sp = urllib.parse.urlsplit(core)
+    changed = False
+    path = sp.path
+    query = sp.query
+    frag = sp.fragment
+
+    if "%" in path:
+        dec_path = _unquote_bounded(path, 5)
+        if any(c in dec_path for c in ("?", "#", "&", "=")):
+            rebuilt = urllib.parse.urlunsplit((sp.scheme, sp.netloc, dec_path, query, frag))
+            san_reb, reb_chg = _sanitize_url_token(rebuilt, depth=depth + 1)
+            if reb_chg:
+                return san_reb + trail, True
+
+    if query:
+        query, q_chg = _sanitize_kv_chain(query, depth=depth)
+        changed = changed or q_chg
+    if frag:
+        frag, f_chg = _sanitize_fragment(frag, depth=depth)
+        changed = changed or f_chg
+
+    if not sp.scheme and not sp.netloc and core.startswith(("?", "&", "#")):
+        lead = core[0]
+        body = core[1:]
+        san_b, b_chg = (
+            _sanitize_fragment(body, depth=depth)
+            if lead == "#"
+            else _sanitize_kv_chain(body, depth=depth)
+        )
+        if b_chg:
+            return f"{lead}{san_b}{trail}", True
+
+    if not changed:
+        return token, False
+    return urllib.parse.urlunsplit((sp.scheme, sp.netloc, path, query, frag)) + trail, True
+
+
+def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
+    if not text or depth > 5:
+        return text, False
+    any_changed = False
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal any_changed
+        san, chg = _sanitize_url_token(m.group(0), depth=depth)
+        if chg:
+            any_changed = True
+        return san
+
+    out = _URL_TOKEN_IN_TEXT_RE.sub(_repl, text)
+    if not any_changed and "=" in _unquote_bounded(text, 5):
+        kv_san, kv_chg = _sanitize_kv_chain(text, depth=depth)
+        if kv_chg:
+            return kv_san, True
+    return out, any_changed
 
 
 def sanitize_url_for_remote(url: str) -> str:
-    """Strip plain and percent-encoded session/token/verifier/signature parameters from URLs."""
+    """Strip plain, multi-encoded, encoded-key, and fragment session/token/verifier/signature parameters."""
     if not url:
         return ""
-    s = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1<redacted>", str(url))
-    return _SENSITIVE_ENCODED_PARAM_RE.sub(r"\1<redacted>", s)
+    san, _ = _sanitize_text_with_flag(str(url), depth=0)
+    return san
 
 
 def sanitize_urls_in_text(text: str) -> str:
-    """Redact plain and percent-encoded sensitive query parameters inside arbitrary text."""
+    """Redact plain, multi-encoded, encoded-key, and fragment sensitive parameters inside arbitrary text."""
     if not text:
         return ""
-    return sanitize_url_for_remote(str(text))
+    san, _ = _sanitize_text_with_flag(str(text), depth=0)
+    return san
 
 
 def _redact_local_paths_in_string(text: str) -> str:

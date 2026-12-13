@@ -991,7 +991,8 @@ class LocalCDPBrowserAdapter:
                         if verify_token_fn is not None:
                             verified_payload = verify_token_fn(val)
                         if verified_payload:
-                            self.save_state(paths.browser_state_file())
+                            if not self.save_state(paths.browser_state_file()):
+                                continue
                             paths.write_private_json(
                                 paths.auth_file(), {"jwt": val, "saved_at": int(time.time())}
                             )

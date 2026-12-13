@@ -30,7 +30,7 @@ def _ensure_utf8_streams() -> None:
 def _emit(
     data: dict[str, Any], as_json: bool, formatter, exit_code: int | None = None
 ) -> int:
-    clean_data = security.deep_sanitize_output(data)
+    clean_data = security.deep_sanitize_output(data, redact_error_paths=True)
     assert isinstance(clean_data, dict)
     if as_json:
         print(json.dumps(clean_data, ensure_ascii=False, indent=2))
@@ -110,18 +110,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ast.add_argument("--json", action="store_true")
 
     def _cmd_ast(a: argparse.Namespace) -> int:
-        res = security.deep_sanitize_output(auth.auth_status())
+        res = security.deep_sanitize_output(auth.auth_status(), redact_error_paths=True)
         assert isinstance(res, dict)
         if a.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif res["authenticated"]:
-            if res.get("etl_authenticated"):
-                etl_note = f", eTL 인증됨({res.get('etl_token_source')})"
-            elif res.get("etl_token_configured"):
-                etl_note = ", eTL 토큰 검증 실패(재발급 필요)"
+            if res.get("primo_authenticated") and res.get("etl_authenticated"):
+                print(
+                    f"서울대 통합 로그인(도서관) 및 eTL 모두 연결됨: {res['user_name']} "
+                    f"(eTL: {res.get('etl_token_source')}, 데이터 폴더: {res['data_dir']})"
+                )
+            elif res.get("primo_authenticated"):
+                etl_warn = ", eTL 토큰 검증 실패(재발급 필요)" if res.get("etl_token_configured") else ""
+                print(
+                    f"서울대 통합 로그인(도서관) 연결됨: {res['user_name']}{etl_warn} "
+                    f"(데이터 폴더: {res['data_dir']})"
+                )
             else:
-                etl_note = ""
-            print(f"서울대 통합 로그인 연결됨: {res['user_name']}{etl_note} (데이터 폴더: {res['data_dir']})")
+                print(
+                    f"서울대 eTL 단독 인증됨({res.get('etl_token_source')}): {res['user_name']} "
+                    f"[도서관 통합 로그인은 미연결] (데이터 폴더: {res['data_dir']})"
+                )
         else:
             print(f"재로그인 필요: {res.get('message')}")
         return 0 if res["authenticated"] else 3
@@ -851,21 +860,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except auth.AuthRequiredError as e:
-        msg_e = security.sanitize_urls_in_text(str(e))
+        msg_e = security.sanitize_error_text(str(e))
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "auth_required": True, "error": msg_e}, ensure_ascii=False))
         else:
             print(f"[재로그인 필요] {msg_e}", file=sys.stderr)
         return 3
     except (security.SecurityPolicyError, security.InputValidationError) as se:
-        msg_se = security.sanitize_urls_in_text(str(se))
+        msg_se = security.sanitize_error_text(str(se))
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": msg_se}, ensure_ascii=False))
         else:
             print(f"[입력/보안 오류] {msg_se}", file=sys.stderr)
         return 2
     except Exception as e:
-        msg_ex = security.sanitize_urls_in_text(str(e))
+        msg_ex = security.sanitize_error_text(str(e))
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": msg_ex}, ensure_ascii=False))
         else:
