@@ -1,12 +1,11 @@
 """
 OS-standard secure storage paths strictly outside the Git repository.
 
-Hardened in Round 2:
-- Rejects `SNU_DATA_DIR` or `XDG_DATA_HOME` paths located inside the skill repository.
-- Rejects symlinked or Windows-junction `data_dir`, `downloads`, or `views` directories
-  and verifies every path component up to `data_dir` in `is_safe_media_file`.
-- Provides re-entrant cross-thread and cross-process file locking (`file_lock`,
-  `browser_operation_lock`) so nested calls in the same thread never self-deadlock `flock`.
+Hardened in Round 3:
+- Detects Windows directory junctions / reparse points on Python 3.10+ (`st_file_attributes & 0x400`)
+  as well as Python 3.12+ `Path.is_junction()`.
+- Uses bounded non-blocking retry loop (`msvcrt.LK_NBLCK` up to 60s) on Windows so cross-process
+  file locks do not fail after `LK_LOCK`'s 10-second cap.
 """
 
 from __future__ import annotations
@@ -17,12 +16,14 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _PROC_THREAD_LOCK = threading.RLock()
 _THREAD_HELD_LOCKS = threading.local()
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 def _is_link_or_junction(p: Path) -> bool:
@@ -32,6 +33,12 @@ def _is_link_or_junction(p: Path) -> bool:
         is_junc = getattr(p, "is_junction", None)
         if callable(is_junc) and is_junc():
             return True
+        if os.name == "nt":
+            st = os.lstat(p)
+            if getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
     return False
@@ -53,11 +60,6 @@ def _real_user_home() -> Path:
 def _assert_not_symlink_or_inside_repo(p: Path) -> None:
     if _is_link_or_junction(p):
         raise PermissionError(f"보안을 위해 데이터 폴더에는 심볼릭 링크/연결점을 허용하지 않아: {p}")
-    for parent in p.parents:
-        if _is_link_or_junction(parent):
-            # Allow standard OS root symlinks like macOS `/var -> /private/var` or `/tmp`,
-            # but reject symlinks inside the skill repository
-            break
     resolved_repo = REPO_ROOT.resolve()
     resolved_target = p.resolve() if p.exists() else p.parent.resolve() / p.name
     if resolved_target == resolved_repo or resolved_target.is_relative_to(resolved_repo):
@@ -160,7 +162,7 @@ def chrome_profile_dir() -> Path:
 
 
 @contextlib.contextmanager
-def file_lock(lock_path: Path) -> Iterator[None]:
+def file_lock(lock_path: Path, *, timeout_sec: float = 60.0) -> Iterator[None]:
     """Re-entrant cross-thread and cross-process exclusive file lock."""
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = str(lock_path.resolve())
@@ -179,40 +181,53 @@ def file_lock(lock_path: Path) -> Iterator[None]:
 
     with _PROC_THREAD_LOCK:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
         try:
             if os.name == "nt":
                 import msvcrt  # type: ignore
 
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                deadline = time.monotonic() + max(1.0, timeout_sec)
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"파일 잠금 대기 시간({timeout_sec}s)을 초과했어: {lock_path.name}")
+                        time.sleep(0.15)
             else:
                 import fcntl
 
                 fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+
             held[key] = 1
             try:
                 yield
             finally:
                 held.pop(key, None)
         finally:
-            try:
-                if os.name == "nt":
-                    import msvcrt  # type: ignore
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt  # type: ignore
 
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
 
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            except Exception:
-                pass
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except Exception:
+                    pass
             os.close(fd)
 
 
 @contextlib.contextmanager
 def browser_operation_lock() -> Iterator[None]:
-    with file_lock(browser_lock_file()):
+    with file_lock(browser_lock_file(), timeout_sec=90.0):
         yield
 
 
@@ -224,7 +239,6 @@ def is_safe_media_file(candidate: Path) -> bool:
         vw_root = views_dir()
         if _is_link_or_junction(candidate):
             return False
-        # Walk parents up to data_root to verify no intermediate directory is a symlink/junction
         cur = candidate
         for _ in range(8):
             if _is_link_or_junction(cur):

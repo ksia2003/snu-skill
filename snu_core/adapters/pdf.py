@@ -1,17 +1,14 @@
 """
 Cross-platform PDF adapter (macOS / Windows / Linux).
 
-Hardened in Round 2:
-- Global `_PDFIUM_LOCK` serializes all `pypdfium2` calls (PDFium C library is not thread-safe).
-- Accurate capability reporting: checks `PIL` (`Pillow`) before advertising `pypdfium2` image
-  rendering, and reports macOS Quick Look (`qlmanage`) cover-only support separately.
-- Caps maximum rendered pixels per page (`MAX_PAGE_PIXELS = 25_000_000`) and bounds fallback
-  pure-Python regex scan bytes (`16 MB`) to prevent memory exhaustion on oversized PDFs.
-- Atomic PNG writes via `.tmp` replacement so concurrent readers never see partial files.
+Hardened in Round 3:
+- Pre-render page dimension inspection (`pdfinfo`) and `-scale-to` pixel cap on `pdftoppm`
+  so oversized poster/architectural PDFs cannot exhaust memory before PNG size checks run.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -23,8 +20,9 @@ from pathlib import Path
 from typing import Any
 
 _PDFIUM_LOCK = threading.RLock()
-MAX_PAGE_PIXELS = 25_000_000        # ~5000 x 5000 pixels per page ceiling
-MAX_FALLBACK_SCAN_BYTES = 16_777_216  # 16 MB cap on pure-Python fallback header/page count scan
+MAX_PAGE_PIXELS = 25_000_000          # ~5000 x 5000 pixels per page ceiling
+MAX_POPPLER_DIMENSION_PX = 5000       # Pre-render raster dimension cap for pdftoppm
+MAX_FALLBACK_SCAN_BYTES = 16_777_216  # 16 MB cap on pure-Python fallback scan
 
 
 def assert_valid_pdf_file(pdf_path: Path) -> None:
@@ -74,6 +72,34 @@ def detect_pdf_capabilities() -> dict[str, bool]:
         "engine_poppler": has_poppler_render or has_poppler_text,
         "engine_quicklook": has_quicklook,
     }
+
+
+def _poppler_safe_dpi(pdf_path: Path, requested_dpi: int) -> int:
+    """Compute a safe DPI for `pdftoppm` from `pdfinfo` page dimensions before rasterizing."""
+    if not shutil.which("pdfinfo"):
+        return requested_dpi
+    try:
+        proc = subprocess.run(
+            ["pdfinfo", str(pdf_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+        if proc.returncode == 0:
+            m = re.search(r"Page size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts", proc.stdout)
+            if m:
+                w_pt = max(1.0, float(m.group(1)))
+                h_pt = max(1.0, float(m.group(2)))
+                est_px = (w_pt * requested_dpi / 72.0) * (h_pt * requested_dpi / 72.0)
+                if est_px > MAX_PAGE_PIXELS:
+                    scaled = int(math.sqrt(MAX_PAGE_PIXELS * 72.0 * 72.0 / (w_pt * h_pt)))
+                    return max(36, min(requested_dpi, scaled))
+    except Exception:
+        pass
+    return requested_dpi
 
 
 def get_pdf_info(pdf_path: Path) -> dict[str, Any]:
@@ -289,6 +315,7 @@ def render_pdf_pages(
                         pass
 
     if _has_poppler():
+        eff_dpi = _poppler_safe_dpi(pdf_path, clamped_dpi)
         for p in pages[:10]:
             fd, tmp_prefix_raw = tempfile.mkstemp(dir=str(out_dir), prefix=f".ppm{p:04d}.")
             os.close(fd)
@@ -296,26 +323,27 @@ def render_pdf_pages(
             tmp_png = Path(f"{tmp_prefix_raw}.png")
             dest = out_dir / f"p{p:04d}.png"
             try:
+                cmd = [
+                    "pdftoppm",
+                    "-png",
+                    "-r",
+                    str(eff_dpi),
+                    "-singlefile",
+                    "-f",
+                    str(p),
+                    "-l",
+                    str(p),
+                ]
+                if eff_dpi < clamped_dpi:
+                    cmd.extend(["-scale-to", str(MAX_POPPLER_DIMENSION_PX)])
+                cmd.extend([str(pdf_path), tmp_prefix_raw])
                 proc = subprocess.run(
-                    [
-                        "pdftoppm",
-                        "-png",
-                        "-r",
-                        str(clamped_dpi),
-                        "-singlefile",
-                        "-f",
-                        str(p),
-                        "-l",
-                        str(p),
-                        str(pdf_path),
-                        tmp_prefix_raw,
-                    ],
+                    cmd,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=25,
                 )
                 if proc.returncode == 0 and tmp_png.exists():
-                    # Guard against oversized raster output (> 25 MB single PNG)
                     if tmp_png.stat().st_size > 25 * 1024 * 1024:
                         tmp_png.unlink(missing_ok=True)
                         raise ValueError("렌더링된 페이지 이미지 크기가 안전 한도를 초과했어.")

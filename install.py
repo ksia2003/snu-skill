@@ -2,13 +2,11 @@
 """
 Cross-platform installer for `snu-skill` (macOS / Windows / Linux).
 
-Hardened in Round 2:
-- Protects existing symlinks/junctions pointing elsewhere AND existing `mcpServers.snu` entries
-  unless `--force` is explicitly passed.
-- Validates `mcpServers` JSON structure before modifying and writes atomically with `.bak` backup.
-- Copies an explicit allowlist of distribution files into a temporary directory first, then swaps
-  into place (restoring backup automatically if copy fails).
-- Registers the copied launcher path in MCP configs when `--copy` is used.
+Hardened in Round 3:
+- Compares the ENTIRE `mcpServers.snu` object before writing: leaves identical entries untouched,
+  and refuses to overwrite ANY customized field (`command`, `env`, `disabled`, etc.) without `--force`.
+- Preserves existing `.bak` backups by writing timestamped `.bak.<ts>` files when `.bak` exists.
+- Detects Windows directory junctions on Python 3.10+ via `st_file_attributes & 0x400`.
 """
 
 from __future__ import annotations
@@ -44,6 +42,7 @@ DIST_ITEMS = (
     "references",
     "tests",
 )
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 def _is_link(p: Path) -> bool:
@@ -51,9 +50,15 @@ def _is_link(p: Path) -> bool:
         if p.is_symlink():
             return True
         is_junc = getattr(p, "is_junction", None)
-        return bool(callable(is_junc) and is_junc())
+        if callable(is_junc) and is_junc():
+            return True
+        if os.name == "nt":
+            st = os.lstat(p)
+            if getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
     except OSError:
         return False
+    return False
 
 
 def _stage_clean_copy(staging_dir: Path) -> None:
@@ -77,7 +82,6 @@ def _link_or_copy_skill(
     dest.parent.mkdir(parents=True, exist_ok=True)
     exists_or_link = dest.exists() or _is_link(dest)
 
-    # Guard 1: never delete the repository itself if cloned directly into the target skill path
     if exists_or_link:
         try:
             if dest.resolve() == REPO_ROOT.resolve():
@@ -108,7 +112,6 @@ def _link_or_copy_skill(
                 backup_link.rename(dest)
                 exists_or_link = True
 
-    # Safe staged copy -> atomic swap (restores backup on failure)
     tmp_stage = Path(tempfile.mkdtemp(dir=str(dest.parent), prefix=f".{dest.name}.stage."))
     backup_dir: Path | None = None
     try:
@@ -149,22 +152,27 @@ def _register_mcp_json(config_path: Path, *, launcher_path: Path, force: bool = 
         return f"skipped (`mcpServers` in {config_path} is not a JSON object)"
 
     servers = data.setdefault("mcpServers", {})
-    desired_args = ["-B", str(launcher_path), "mcp"]
-    if "snu" in servers and not force:
-        cur_entry = servers["snu"]
-        if not (isinstance(cur_entry, dict) and cur_entry.get("args") == desired_args):
+    desired_entry = {
+        "command": sys.executable,
+        "args": ["-B", str(launcher_path), "mcp"],
+        "env": {"PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+    }
+    if "snu" in servers:
+        if servers["snu"] == desired_entry:
+            return f"already up-to-date -> {config_path}"
+        if not force:
             return (
-                f"skipped (existing `mcpServers.snu` in {config_path}; re-run with `--force` to replace)"
+                f"skipped (existing customized `mcpServers.snu` in {config_path}; "
+                "re-run with `--force` to back up and replace)"
             )
 
     if had_existing:
-        shutil.copy2(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
+        bak_path = config_path.with_suffix(config_path.suffix + ".bak")
+        if bak_path.exists():
+            bak_path = config_path.with_suffix(f"{config_path.suffix}.bak.{int(time.time())}")
+        shutil.copy2(config_path, bak_path)
 
-    servers["snu"] = {
-        "command": sys.executable,
-        "args": desired_args,
-        "env": {"PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"},
-    }
+    servers["snu"] = desired_entry
 
     fd, tmp_name = tempfile.mkstemp(dir=str(config_path.parent), prefix=".mcp.", suffix=".tmp")
     try:

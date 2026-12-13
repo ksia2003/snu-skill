@@ -1,22 +1,11 @@
 """
 Universal MCP & OpenAPI Website AI Connector Server (`snu_core.mcp_server`).
 
-Hardened in Round 2:
-- String-first validation (`validate_safe_media_relpath_syntax`, hex signature, expiry check)
-  in `verify_media_signature` BEFORE any OS filesystem / `Path` call (Windows UNC/SMB safe).
-- Live secret reloading on `connector_secret.json` `mtime_ns` changes so `--rotate-token`
-  immediately updates running `snu serve` instances without restart, protected by `file_lock`.
-- Three-tier access modes (`public`, `personal-read`, `full`) isolating unauthenticated public
-  tools from personal account data and state mutations.
-- Strict MCP Streamable HTTP & JSON-RPC 2.0 compliance:
-  - Validates `MCP-Protocol-Version` HTTP header (returns 400 on unsupported versions).
-  - Disallows JSON-RPC batch arrays under `2025-06-18` HTTP transport.
-  - Rejects boolean `id` (`True`/`False`) and `id: null` requests (`-32600`), accepts client
-    JSON-RPC responses with `202 Accepted`, and maps tool `ok: False` to MCP `isError: True`.
-- ChatGPT Actions `openaiFileResponse` compliance: includes ONLY PDFs `<= 10 MB` (never PNGs,
-  max 10 files), while streaming `/files/...` in 64 KB chunks with RFC 5987 `Content-Disposition`.
-- Bounded HTTP concurrency semaphore (12 slots), 30s per-connection socket timeout, and strict
-  RFC 3986 `Host` parsing (`::1` only permitted when bound to IPv6).
+Hardened in Round 3:
+- `sign_media_file` and `verify_media_signature` both call `security.validate_safe_media_relpath_syntax`
+  so signed file URLs are guaranteed 1:1 verifiable with zero character-set divergence.
+- `run_stdio_mcp` tracks the negotiated `protocolVersion` and rejects JSON-RPC batch arrays
+  when `2025-06-18` was negotiated (matching Streamable HTTP behavior).
 """
 
 from __future__ import annotations
@@ -124,14 +113,17 @@ def sign_media_file(target_fp: Path, secret: str, exp_ts: int) -> tuple[str, str
     data_root = paths.get_data_dir()
     resolved = target_fp.resolve()
     rel = resolved.relative_to(data_root).as_posix()
+    try:
+        clean_rel = security.validate_safe_media_relpath_syntax(rel)
+    except security.SecurityPolicyError:
+        return None
     mtime_ns = resolved.stat().st_mtime_ns
-    payload = f"{rel}:{exp_ts}:{mtime_ns}".encode("utf-8")
+    payload = f"{clean_rel}:{exp_ts}:{mtime_ns}".encode("utf-8")
     sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()[:28]
-    return rel, sig
+    return clean_rel, sig
 
 
 def verify_media_signature(rel_path: str, exp_str: str, sig: str, secret: str) -> Path | None:
-    # 1. Pure string & clock validation BEFORE touching OS filesystem (Windows UNC/SMB safe)
     if not sig or not re.fullmatch(r"[0-9a-f]{28}", sig):
         return None
     try:
@@ -145,7 +137,6 @@ def verify_media_signature(rel_path: str, exp_str: str, sig: str, secret: str) -
     except security.SecurityPolicyError:
         return None
 
-    # 2. Safe sandboxed path check & HMAC verification
     data_root = paths.get_data_dir()
     candidate = data_root / clean_rel
     if not paths.is_safe_media_file(candidate):
@@ -186,7 +177,6 @@ def sanitize_remote_result(
         if u and pdf_fp is not None:
             out["pdf_download_url"] = u
             out["url_expires_at"] = exp_ts
-            # Official GPT Actions spec: max 10 MB per file, max 10 files, non-image documents ONLY
             try:
                 if pdf_fp.stat().st_size <= OPENAI_ACTION_MAX_FILE_BYTES:
                     openai_files.append(u)
@@ -270,7 +260,6 @@ def handle_jsonrpc_message(
             "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 message"},
         }
 
-    # 1. JSON-RPC Response sent by client (accepted silently -> HTTP 202)
     if ("result" in msg or "error" in msg) and "method" not in msg:
         if "id" not in msg:
             return {
@@ -287,7 +276,6 @@ def handle_jsonrpc_message(
             }
         return None
 
-    # 2. Classify Request (`"id" in msg`) vs Notification (`"id" not in msg`)
     is_notification = "id" not in msg
     req_id: str | int | None = None
     if not is_notification:
@@ -454,6 +442,7 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
     mode = _resolve_effective_access_mode(access_mode, read_only_mode)
     in_buf = sys.stdin.buffer
     out_buf = sys.stdout.buffer
+    negotiated_version = ""
 
     def _write_obj(obj: Any) -> None:
         out_buf.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -464,7 +453,6 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
         if not raw_bytes:
             break
         if len(raw_bytes) > MAX_STDIO_LINE_BYTES and not raw_bytes.endswith(b"\n"):
-            # Drain remainder of oversized line so it is never split into bogus messages
             while True:
                 extra = in_buf.readline(MAX_STDIO_LINE_BYTES)
                 if not extra or extra.endswith(b"\n"):
@@ -494,21 +482,44 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
             continue
 
         if isinstance(msg, list):
+            if negotiated_version == "2025-06-18":
+                _write_obj(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": "JSON-RPC batch arrays are not supported in MCP 2025-06-18",
+                        },
+                    }
+                )
+                continue
             if not msg:
                 _write_obj({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Empty batch"}})
                 continue
-            responses = [
-                r
-                for r in (
-                    handle_jsonrpc_message(m, is_http=False, access_mode=mode)
-                    for m in msg
-                )
-                if r is not None
-            ]
+            responses = []
+            for m in msg:
+                r = handle_jsonrpc_message(m, is_http=False, access_mode=mode)
+                if (
+                    isinstance(m, dict)
+                    and m.get("method") == "initialize"
+                    and isinstance(r, dict)
+                    and isinstance(r.get("result"), dict)
+                ):
+                    negotiated_version = str(r["result"].get("protocolVersion") or "")
+                if r is not None:
+                    responses.append(r)
             if responses:
                 _write_obj(responses)
         else:
             resp = handle_jsonrpc_message(msg, is_http=False, access_mode=mode)
+            if (
+                isinstance(msg, dict)
+                and msg.get("method") == "initialize"
+                and isinstance(resp, dict)
+                and isinstance(resp.get("result"), dict)
+            ):
+                negotiated_version = str(resp["result"].get("protocolVersion") or "")
             if resp is not None:
                 _write_obj(resp)
     return 0
@@ -636,7 +647,6 @@ def create_http_connector_server(
 
     secret_store = _LiveSecretStore()
     host_for_url = f"[{clean_host}]" if is_ipv6 else clean_host
-    # Resolve actual bound port if port == 0 after server creation below
     allowed_hosts = {h.lower() for h in (*loopback_hosts, clean_host.lower())}
     allowed_origins = set(TRUSTED_WEB_AI_ORIGINS)
     if public_url:
@@ -825,7 +835,6 @@ def create_http_connector_server(
 
             raw_body = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else ""
 
-            # 1. MCP Streamable HTTP (`POST /mcp`)
             if route == "/mcp":
                 ver_hdr = (self.headers.get("MCP-Protocol-Version") or "").strip()
                 if ver_hdr and ver_hdr not in SUPPORTED_HTTP_MCP_VERSIONS:
@@ -912,7 +921,6 @@ def create_http_connector_server(
                 self._send_json(200, resp, allowed_origin=origin)
                 return
 
-            # 2. OpenAPI REST Tool Call (`POST /api/tools/<tool_name>`)
             if route.startswith("/api/tools/"):
                 try:
                     body = json.loads(raw_body) if raw_body.strip() else {}

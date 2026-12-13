@@ -1,17 +1,17 @@
 """
 Universal SNU Central Library Engine (`snu_core.library`).
 
-Hardened in Round 2:
-- DNS-pinned `security.build_safe_opener()` on all HTTP/HTTPS requests and cookie-jar downloads.
-- Cross-process `paths.browser_operation_lock()` + `ephemeral` / `reader` tab-role isolation on
-  `library_hold`, `library_download`, and `library_web_view`.
-- Browser `fetch()` streams via `ReadableStream` with a hard 20 MB byte ceiling (no `arrayBuffer`
-  pre-check OOM) and validates post-redirect `r.url` against SSRF in Python.
-- Strict `record_id` verification on BOTH direct and fallback lookups in `fetch_record_by_id`,
-  pre-click page identity check in `library_hold`, and exact new-hold matching on confirmation.
-- Accurate `ok: False` + `status: "failed"` + `error` propagation on failed `renew`, `cancel`, and `hold`.
-- Unique per-render output directories in `library_pdf_view` so concurrent renders never collide
-  or invalidate existing `mtime_ns`-bound signed URLs.
+Hardened in Round 3:
+- Python 3.10 / 3.11 syntax compatibility (eliminated PEP 701 backslash inside f-string).
+- Unified Primo account response validator (`_assert_primo_account_ok`) so account query errors
+  never turn into silent empty loan/request lists.
+- Nested `data.loans.loan` renewal parsing (`_extract_primo_loan_items`) with affirmative
+  per-item renewal verification (fixes false-positive renewal confirmation on nested failures).
+- Strict filename normalization (`sanitize_filename` -> `[A-Za-z0-9가-힣._\\-]`) aligned 1:1 with
+  remote media signature & `resolve_pdf_input_target` regexes, plus cached PDF reuse so repeated
+  downloads preserve `mtime_ns` and existing signed URLs.
+- RFC 6265 `_StrictHostCookiePolicy` preventing host-only cookies (`example.org`) from leaking
+  to subdomains (`sub.example.org`).
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ from .adapters.browser import get_browser_adapter
 PRIMO_HOST = auth.PRIMO_HOST
 PRIMO_REST = auth.PRIMO_REST
 PROXY_PREFIX = "https://libproxy.snu.ac.kr/link.n2s?url="
+_PROXY_BASE_SAFE_CHARS = ":/?&=%+@~-._!$'()*,;"
+_PROXY_FRAG_SAFE_CHARS = ":@/-._~!$&'()*+,;="
 KST = dt.timezone(dt.timedelta(hours=9))
 MAX_PDF_DOWNLOAD_BYTES = 80 * 1024 * 1024  # 80 MB hard ceiling
 WINDOWS_RESERVED_NAMES = {
@@ -171,13 +173,16 @@ def parse_due_days(date_str: str) -> tuple[str, int | None]:
 
 
 def sanitize_filename(name: str, fallback: str = "document") -> str:
-    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (name or "").strip())
-    clean = re.sub(r"\s+", "_", clean).strip("._ ")
+    """Normalize filename strictly to `[A-Za-z0-9가-힣._-]` so remote media validators always accept it."""
+    clean = re.sub(r"[^A-Za-z0-9가-힣._\-]+", "_", (name or "").strip())
+    clean = re.sub(r"_+", "_", clean).strip("._- ")
     if not clean or clean.upper().split(".")[0] in WINDOWS_RESERVED_NAMES:
         clean = fallback
-    encoded = clean.encode("utf-8")[:120]
-    clean = encoded.decode("utf-8", "ignore").strip("._ ")
-    return clean or fallback
+    encoded = clean.encode("utf-8")[:100]
+    clean = encoded.decode("utf-8", "ignore").strip("._- ")
+    if not clean or clean.upper().split(".")[0] in WINDOWS_RESERVED_NAMES:
+        return fallback
+    return clean
 
 
 def _safe_http_get_text(url: str, timeout: int = 12) -> tuple[str, str]:
@@ -394,12 +399,7 @@ def library_search(
 
 
 def _to_snu_proxy_url(url: str) -> str:
-    """Build SNU N2S off-campus proxy URL.
-
-    Note: `libproxy.snu.ac.kr/link.n2s?url=` reads the raw query tail after `url=` and
-    double-encodes `%3A` if `://` is pre-quoted; we normalize unsafe characters/whitespace
-    while keeping RFC-3986 URL delimiters intact and placing `#fragment` at the end.
-    """
+    """Build SNU N2S off-campus proxy URL (Python 3.10+ compatible)."""
     parsed = urllib.parse.urlsplit(url.strip())
     host = (parsed.hostname or "").lower()
     if (
@@ -410,9 +410,11 @@ def _to_snu_proxy_url(url: str) -> str:
     ):
         return url.strip()
     no_frag = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
-    normalized = urllib.parse.quote(no_frag, safe=":/?&=%+@~-._!$'()*,;")
-    frag_suffix = f"#{urllib.parse.quote(parsed.fragment, safe=':@/-._~!$&\'()*+,;=')}" if parsed.fragment else ""
-    return f"{PROXY_PREFIX}{normalized}{frag_suffix}"
+    normalized = urllib.parse.quote(no_frag, safe=_PROXY_BASE_SAFE_CHARS)
+    if parsed.fragment:
+        quoted_frag = urllib.parse.quote(parsed.fragment, safe=_PROXY_FRAG_SAFE_CHARS)
+        return f"{PROXY_PREFIX}{normalized}#{quoted_frag}"
+    return f"{PROXY_PREFIX}{normalized}"
 
 
 def library_resolve(target: str) -> dict[str, Any]:
@@ -553,7 +555,6 @@ def _check_room_open_status(
     prev_open_t: str | None = None,
     prev_close_t: str | None = None,
 ) -> str:
-    # Early-morning carryover from yesterday's midnight-crossing shift (e.g. 07:00 - 02:00)
     p_open = open_t if prev_open_t is None else prev_open_t
     p_close = close_t if prev_close_t is None else prev_close_t
     if p_open and p_close and p_open != "-" and p_close != "-":
@@ -574,7 +575,6 @@ def _check_room_open_status(
         en = int(close_t.replace(":", ""))
         if st <= en:
             return "운영 중" if st <= cur_hhmm <= en else "운영 종료"
-        # Today's midnight-crossing shift is open today once `cur_hhmm >= st`
         return "운영 중" if cur_hhmm >= st else "운영 종료"
     except ValueError:
         return "안내확인"
@@ -590,7 +590,6 @@ def library_hours(*, branch: str = "") -> dict[str, Any]:
     branches_out: list[dict[str, Any]] = []
     now_kst = dt.datetime.now(KST)
     cur_hhmm = now_kst.hour * 100 + now_kst.minute
-    # Estimate yesterday's schedule index (0=weekday, 1=Saturday, 2=Sunday/holiday)
     prev_weekday = (now_kst.date() - dt.timedelta(days=1)).weekday()
     prev_day_type = 1 if prev_weekday == 5 else (2 if prev_weekday == 6 else 0)
     parse_ok = False
@@ -686,12 +685,63 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _extract_primo_error_message(res: Any, default_msg: str) -> str:
+    if not isinstance(res, dict):
+        return default_msg
+    for key in ("error", "message", "reply-text", "errorMessage"):
+        val = res.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default_msg
+
+
+def _is_primo_response_ok(res: Any) -> bool:
+    if not isinstance(res, dict) or res.get("error"):
+        return False
+    st = str(res.get("status") or "").strip().lower()
+    rc = str(res.get("reply-code") or "").strip()
+    if st in ("error", "fail", "failed", "nok"):
+        return False
+    if rc and rc != "0000":
+        return False
+    if st == "ok" or rc == "0000":
+        return True
+    return isinstance(res.get("data"), dict)
+
+
+def _assert_primo_account_ok(res: Any, default_msg: str) -> dict[str, Any]:
+    """Ensure Primo `myaccount` response succeeded instead of silently turning errors into `[]`."""
+    if not _is_primo_response_ok(res):
+        raise RuntimeError(_extract_primo_error_message(res, default_msg))
+    assert isinstance(res, dict)
+    return res
+
+
+def _extract_primo_loan_items(res: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract loan items accurately from both `data.loans.loan` (nested) and `data.loans` (flat list)."""
+    data = res.get("data")
+    if not isinstance(data, dict):
+        return []
+    loans_node = data.get("loans")
+    if isinstance(loans_node, list):
+        return [x for x in loans_node if isinstance(x, dict)]
+    if isinstance(loans_node, dict):
+        if "loan" in loans_node:
+            return as_list(loans_node, "loan")
+        if any(k in loans_node for k in ("loanid", "renewed", "title", "duedate")):
+            return [loans_node]
+    return []
+
+
 def fetch_loans(loan_type: str = "active", limit: int = 50) -> list[dict[str, Any]]:
     clamped = max(1, min(int(limit), 100))
-    res = auth.authed_primo_call(
-        f"myaccount/loans?bulk={clamped}&lang=ko_KR&offset=1&type={loan_type}"
+    res = _assert_primo_account_ok(
+        auth.authed_primo_call(
+            f"myaccount/loans?bulk={clamped}&lang=ko_KR&offset=1&type={loan_type}"
+        ),
+        "대출 목록을 조회하지 못했어.",
     )
-    raw_loans = as_list(res.get("data", {}).get("loans"), "loan")
+    raw_loans = _extract_primo_loan_items(res)
     parsed: list[dict[str, Any]] = []
     for item in raw_loans:
         due_fmt, d_day = parse_due_days(str(item.get("duedate", "")))
@@ -729,13 +779,22 @@ def fetch_loans(loan_type: str = "active", limit: int = 50) -> list[dict[str, An
 
 def library_status() -> dict[str, Any]:
     loans = fetch_loans("active")
-    counters_res = auth.authed_primo_call("myaccount/counters?lang=ko_KR")
-    actions = as_list(counters_res.get("data", {}).get("listofactions"), "action")
+    counters_res = _assert_primo_account_ok(
+        auth.authed_primo_call("myaccount/counters?lang=ko_KR"),
+        "도서관 계정 요약 정보를 조회하지 못했어.",
+    )
+    actions = as_list((counters_res.get("data") or {}).get("listofactions"), "action")
     counts = {str(a.get("type", "")): _safe_int(a.get("value"), 0) for a in actions}
-    fines_res = auth.authed_primo_call("myaccount/fines?lang=ko_KR&vid=82SNU")
-    fines = as_list(fines_res.get("data", {}).get("fines"), "fine")
-    blocks_res = auth.authed_primo_call("myaccount/blocks_messages?lang=ko_KR")
-    blocks = as_list(blocks_res.get("data", {}).get("blocksmessages"), "blockmessage")
+    fines_res = _assert_primo_account_ok(
+        auth.authed_primo_call("myaccount/fines?lang=ko_KR&vid=82SNU"),
+        "연체·요금 정보를 조회하지 못했어.",
+    )
+    fines = as_list((fines_res.get("data") or {}).get("fines"), "fine")
+    blocks_res = _assert_primo_account_ok(
+        auth.authed_primo_call("myaccount/blocks_messages?lang=ko_KR"),
+        "제재·알림 정보를 조회하지 못했어.",
+    )
+    blocks = as_list((blocks_res.get("data") or {}).get("blocksmessages"), "blockmessage")
 
     cached = paths.read_private_json(paths.auth_file()) or {}
     user_name = auth.decode_jwt_payload(cached.get("jwt", "")).get("userName", "로그인 사용자")
@@ -759,26 +818,18 @@ def library_loans(*, history: bool = False, limit: int = 50) -> dict[str, Any]:
     return {"ok": True, "type": kind, "count": len(loans), "loans": loans}
 
 
-def _extract_primo_error_message(res: Any, default_msg: str) -> str:
-    if not isinstance(res, dict):
-        return default_msg
-    for key in ("error", "message", "reply-text", "errorMessage"):
-        val = res.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return default_msg
-
-
-def _is_primo_item_renew_failed(item: dict[str, Any]) -> bool:
-    renewed_flag = str(item.get("renewed") or "").strip().upper()
-    if renewed_flag == "N":
-        return True
+def _is_primo_item_renew_succeeded(item: dict[str, Any]) -> bool:
+    """Require explicit renewal success or a valid non-failed loan item; reject wrapper/unknown dicts."""
+    if not isinstance(item, dict):
+        return False
     status_txt = " ".join(
         str(item.get(k) or "") for k in ("loanstatus", "renewstatus", "message", "error")
     ).lower()
-    if any(tok in status_txt for tok in ("not renewed", "cannot renew", "failed", "연장불가", "연장 실패", "초과")):
-        return True
-    return False
+    if any(tok in status_txt for tok in ("not renewed", "cannot renew", "failed", "연장불가", "연장 실패", "초과", "불가")):
+        return False
+    if "renewed" in item:
+        return str(item.get("renewed") or "").strip().upper() in ("Y", "P", "TRUE", "1")
+    return bool(item.get("loanid") or item.get("duedate"))
 
 
 def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any]:
@@ -811,14 +862,8 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
             body={"id": target_id},
         )
 
-    api_ok = (
-        isinstance(res, dict)
-        and (str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000")
-        and not res.get("error")
-    )
-    renewed_items = as_list((res.get("data") or {}) if isinstance(res, dict) else None, "loans")
-    if not renewed_items and isinstance(res, dict):
-        renewed_items = as_list((res.get("data") or {}).get("loans"), "loan")
+    api_ok = _is_primo_response_ok(res)
+    renewed_items = _extract_primo_loan_items(res) if isinstance(res, dict) else []
 
     if not api_ok or not renewed_items:
         err = _extract_primo_error_message(
@@ -832,12 +877,15 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
             "results": renewed_items,
         }
 
-    succeeded = [it for it in renewed_items if not _is_primo_item_renew_failed(it)]
+    succeeded = [it for it in renewed_items if _is_primo_item_renew_succeeded(it)]
+    failed_count = len(renewed_items) - len(succeeded)
     if not succeeded:
         err = "요청한 도서가 연장되지 않았어(연장 횟수 초과 또는 예약 도서 여부 확인 필요)."
         return {
             "ok": False,
             "status": "failed",
+            "renewed_count": 0,
+            "failed_count": failed_count,
             "error": err,
             "message": err,
             "results": renewed_items,
@@ -845,8 +893,9 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
 
     return {
         "ok": True,
-        "status": "confirmed" if len(succeeded) == len(renewed_items) else "partial",
+        "status": "confirmed" if failed_count == 0 else "partial",
         "renewed_count": len(succeeded),
+        "failed_count": failed_count,
         "results": renewed_items,
     }
 
@@ -858,12 +907,7 @@ def library_requests(*, cancel_id: str = "", cancel_type: str = "hold") -> dict[
             method="POST",
             body={"id": cancel_id, "type": cancel_type},
         )
-        ok_cancel = (
-            isinstance(res, dict)
-            and (str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000")
-            and not res.get("error")
-        )
-        if not ok_cancel:
+        if not _is_primo_response_ok(res):
             err = _extract_primo_error_message(res, f"신청({cancel_id}) 취소에 실패했어.")
             return {
                 "ok": False,
@@ -879,8 +923,11 @@ def library_requests(*, cancel_id: str = "", cancel_type: str = "hold") -> dict[
             "response": res,
         }
 
-    res = auth.authed_primo_call("myaccount/requests?lang=ko_KR&vid=82SNU")
-    data = (res.get("data") or {}) if isinstance(res, dict) else {}
+    res = _assert_primo_account_ok(
+        auth.authed_primo_call("myaccount/requests?lang=ko_KR&vid=82SNU"),
+        "예약·신청 내역을 조회하지 못했어.",
+    )
+    data = res.get("data") or {}
     categories = [
         ("holds", "hold"),
         ("acqs", "acq"),
@@ -906,15 +953,18 @@ def _hold_key(h: dict[str, Any]) -> str:
 
 
 def _hold_matches_record(h: dict[str, Any], rec: dict[str, Any]) -> bool:
-    rid = rec["record_id"].lower()
-    raw_blob = json.dumps(h, ensure_ascii=False).lower()
-    if rid in raw_blob:
-        return True
+    rid = rec["record_id"].strip().lower()
+    # If the hold item exposes any record/MMS/doc identifier, require exact match against `record_id`
+    id_candidates = [
+        str(h.get(k) or "").strip().lower()
+        for k in ("recordid", "docid", "mmsid", "ilsid")
+        if str(h.get(k) or "").strip()
+    ]
+    if id_candidates:
+        return any(cid == rid or rid.endswith(cid) for cid in id_candidates)
     rec_title = re.sub(r"\W+", "", rec.get("title") or "").lower()
     hold_title = re.sub(r"\W+", "", clean_pnx_text(h.get("title"))).lower()
-    if rec_title and hold_title and (rec_title[:16] in hold_title or hold_title[:16] in rec_title):
-        return True
-    return False
+    return bool(rec_title and hold_title and rec_title == hold_title)
 
 
 def _assert_on_expected_record_page(browser: Any, expected_record_id: str) -> None:
@@ -1012,7 +1062,7 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
                     "title": rec["title"],
                     "error": err,
                 }
-            time.sleep(2.5)
+            browser.wait(2.5)
 
             _assert_on_expected_record_page(browser, rec["record_id"])
             js_confirm = r"""
@@ -1039,7 +1089,7 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
                     "step1_clicked": step1,
                     "error": err,
                 }
-            time.sleep(2.0)
+            browser.wait(2.0)
             browser.save_state(paths.browser_state_file())
         finally:
             browser.close()
@@ -1080,15 +1130,35 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 원문 PDF 다운로드 · 목차 탐색 · 페이지 열람 · 웹 열람기
 # ---------------------------------------------------------------------------
+class _StrictHostCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    """RFC 6265 cookie policy enforcing exact host match on host-only cookies (`not domain_initial_dot`)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            rfc2965=False,
+            strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain,
+        )
+
+    def return_ok_domain(self, cookie: http.cookiejar.Cookie, request: urllib.request.Request) -> bool:
+        req_host = (urllib.parse.urlparse(request.full_url).hostname or "").lower().rstrip(".")
+        c_dom = (cookie.domain or "").lower().rstrip(".")
+        if not req_host or not c_dom:
+            return False
+        if not cookie.domain_initial_dot:
+            return req_host == c_dom
+        base_dom = c_dom.lstrip(".")
+        return req_host == base_dom or req_host.endswith("." + base_dom)
+
+
 def _build_cookie_opener() -> urllib.request.OpenerDirector:
-    jar = http.cookiejar.CookieJar()
+    jar = http.cookiejar.CookieJar(policy=_StrictHostCookiePolicy())
     sf = paths.browser_state_file()
     if sf.exists():
         try:
             st = json.loads(sf.read_text(encoding="utf-8"))
             for c in st.get("cookies") or []:
-                domain = str(c.get("domain") or "")
-                name = str(c.get("name") or "")
+                domain = str(c.get("domain") or "").strip()
+                name = str(c.get("name") or "").strip()
                 value = str(c.get("value") or "")
                 if not domain or not name:
                     continue
@@ -1102,7 +1172,7 @@ def _build_cookie_opener() -> urllib.request.OpenerDirector:
                         value=value,
                         port=None,
                         port_specified=False,
-                        domain=domain,
+                        domain=domain.lower(),
                         domain_specified=is_wildcard,
                         domain_initial_dot=is_wildcard,
                         path=c.get("path") or "/",
@@ -1241,6 +1311,29 @@ def library_download(
     else:
         stem = sanitize_filename(title, fallback=f"snu_{short_hash}")
         dest = paths.downloads_dir() / f"{stem}_{short_hash}.pdf"
+        # Reuse valid cached PDF so existing `mtime_ns`-bound signed URLs stay valid
+        if dest.exists() and paths.is_safe_media_file(dest):
+            try:
+                meta = pdf.get_pdf_info(dest)
+                cached_info: dict[str, Any] = {
+                    "ok": True,
+                    "method": "cache",
+                    "source_url": security.sanitize_url_for_remote(
+                        (resolved["direct_urls"] or [""])[0]
+                    ),
+                    "pdf_path": str(dest),
+                    "pdf_filename": dest.name,
+                    **meta,
+                    "title": title or meta.get("title") or dest.stem,
+                }
+                if discord_channel:
+                    msg = message or f"📄 **{cached_info['title']}** ({cached_info.get('pages') or '?'}쪽, {cached_info['size_mb']} MB)"
+                    cached_info["discord_delivery"] = delivery.send_to_discord_if_requested(
+                        channel_id=discord_channel, message=msg, files=[dest]
+                    )
+                return cached_info
+            except Exception:
+                pass
 
     opener = _build_cookie_opener()
     try_queue: list[str] = []
@@ -1356,7 +1449,6 @@ def library_download(
                         except Exception:
                             pass
 
-                        # Bounded streaming ReadableStream fetch (aborts immediately >20 MiB)
                         fetch_stream_js = f"""
                         (async () => {{
                           const MAX_B = 20 * 1024 * 1024;
@@ -1520,7 +1612,6 @@ def library_pdf_view(
         )
 
     short_hash = hashlib.sha1(str(pdf_path).encode("utf-8")).hexdigest()[:8]
-    # Unique per-render output directory prevents concurrent overwrites and keeps signed URLs valid
     unique_tag = f"pdf_{short_hash}_{int(dpi)}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
     dest_dir = (
         Path(out_dir).expanduser().resolve()
@@ -1683,7 +1774,7 @@ def library_web_view(
             for idx in range(1, n_shots + 1):
                 if (idx == 1 and action in ("next", "prev")) or idx > 1:
                     _advance()
-                    time.sleep(clamped_wait / 1000.0)
+                    browser.wait(clamped_wait / 1000.0)
                 sp = dest_dir / f"shot_{idx:02d}.png"
                 if browser.screenshot(sp):
                     shots.append(sp)
