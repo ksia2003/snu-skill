@@ -2345,6 +2345,55 @@ class SecurityAndProtocolTests(unittest.TestCase):
         safe = '안내 state="ready" code=\'001\' (state=1) 확인'
         self.assertEqual(security.sanitize_urls_in_text(safe), safe)
 
+    def test_s2_r12_m12_01_slashless_prefix_all_33_boundaries_and_mid_parentheses_redacted(self) -> None:
+        """Stage 2 Round 12 M12-01: All 29 Unicode whitespace + quote/angle/bracket boundaries after `notice` or `files/3` redact."""
+        ws_chars = [chr(i) for i in range(0x110000) if chr(i).isspace()]
+        self.assertEqual(len(ws_chars), 29)
+        for ch in [*ws_chars, '"', "'", "<", ">"]:
+            enc_sep = urllib.parse.quote(ch, safe="")
+            for prefix in ("notice", "files%2F3"):
+                u = f"https://example.org/?next={prefix}{enc_sep}access_token%3DTEST_SECRET"
+                rem = mcp_server.sanitize_remote_result(
+                    {"message_text": etl.strip_html(f"<p>링크 {u}</p>")},
+                    base_url="https://example.org",
+                )
+                self.assertNotIn("TEST_SECRET", rem["message_text"], msg=f"{prefix} + {ch!r}: {rem['message_text']}")
+
+        for mid_u in (
+            "https://example.org/?next=files%2F3%28access_token%3DTEST_SECRET%29",
+            "https://example.org/?next=notice%28access_token%3DTEST_SECRET%29",
+            "https://example.org/?next=notice%5Baccess_token%3DTEST_SECRET%5D",
+            "안내 files/3(access_token=TEST_SECRET) 확인",
+            "안내 notice(access_token=TEST_SECRET) 확인",
+            "안내 notice[access_token=TEST_SECRET] 확인",
+            "https://example.org/a?verifier=TEST_SECRET(PART2_SECRET)",
+        ):
+            rem = mcp_server.sanitize_remote_result({"message_text": mid_u}, base_url="https://example.org")
+            self.assertNotIn("TEST_SECRET", rem["message_text"], msg=mid_u)
+            self.assertNotIn("PART2_SECRET", rem["message_text"], msg=mid_u)
+            self.assertEqual(
+                security.sanitize_urls_in_text(rem["message_text"]),
+                rem["message_text"],
+            )
+
+        safe_mid = "안내 notice(state=1) files/3(code=001) 확인"
+        self.assertEqual(security.sanitize_urls_in_text(safe_mid), safe_mid)
+
+    def test_s2_r12_l12_01_empty_param_html_attributes_and_adjacent_links_preserved(self) -> None:
+        """Stage 2 Round 12 L12-01: Empty secret params inside HTML `href=\"...?verifier=\"` never consume next HTML attributes."""
+        h1 = '<a href="https://example.org/a?verifier=" title="자료">링크</a>'
+        self.assertEqual(
+            security.sanitize_urls_in_text(h1),
+            '<a href="https://example.org/a?verifier=<redacted>" title="자료">링크</a>',
+        )
+        h2 = '<a href="https://example.org/a?verifier=">자료</a> <a href="https://example.org/b">추가</a>'
+        self.assertEqual(
+            security.sanitize_urls_in_text(h2),
+            '<a href="https://example.org/a?verifier=<redacted>">자료</a> <a href="https://example.org/b">추가</a>',
+        )
+        h3 = '<a data-info="foo verifier=" title="자료">링크</a>'
+        self.assertIn('title="자료">링크</a>', security.sanitize_urls_in_text(h3))
+
 
 if __name__ == "__main__":
     unittest.main()

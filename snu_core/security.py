@@ -497,12 +497,16 @@ _ACTIVE_SENSITIVE_SET: contextvars.ContextVar[frozenset[str]] = contextvars.Cont
     "_ACTIVE_SENSITIVE_SET", default=_SENSITIVE_PARAM_SET
 )
 _QUOTED_SECRET_KV_RE = re.compile(
-    r"(?<![A-Za-z0-9_.\-])("
+    r"(?<![A-Za-z0-9_.\-?&#;/=:])("
     + "|".join(re.escape(k) for k in sorted(_HIGH_CONFIDENCE_SECRET_PARAM_SET, key=len, reverse=True))
-    + r")\s*=\s*(\"[^\"\r\n]*\"|'[^'\r\n]*')",
+    + r")\s*=\s*(\"[^\"\r\n<>]*\"|'[^'\r\n<>]*')",
     re.I,
 )
-_DECODED_BOUNDARY_RE = re.compile(r"[\s\"'<>()]")
+_CLEAN_PARAM_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_DECODED_BOUNDARY_RE = re.compile(r"[\s\"'<>()\[\]{}]")
+_MID_BRACKET_RE = re.compile(r"[(\[{)\]}]")
+_MID_BRACKET_SPLIT_RE = re.compile(r"([(\[{)\]}])")
+_WHITESPACE_RE = re.compile(r"\s")
 _TOKEN_SCAN_RE = re.compile(r"(?:<redacted>|<local-path>|[^\s\"'<>])+", re.I)
 _MULTI_URL_JOIN_RE = re.compile(r"([,;])(?=https?://)", re.I)
 _MAX_SANITIZE_DEPTH = 8
@@ -544,16 +548,16 @@ def _part_has_clean_kv_key(part: str, *, reject_padding_only: bool = False) -> b
         return False
     if reject_padding_only and "=" not in part.rstrip("="):
         return False
-    cand_k = _unquote_bounded(part.split("=", 1)[0], 6).strip().lower()
+    cand_k = _unquote_bounded(part.split("=", 1)[0], 6).lower()
     check_k = cand_k[4:] if cand_k.startswith("amp;") else cand_k
-    return bool(check_k) and not any(c in check_k for c in ("=", "&", ";", "?", "#", "/"))
+    return bool(_CLEAN_PARAM_KEY_RE.match(check_k))
 
 
 def _starts_with_clean_kv_key(s: str, *, reject_padding_only: bool = False) -> bool:
     first_part = s.split("&", 1)[0]
     if _part_has_clean_kv_key(first_part, reject_padding_only=reject_padding_only):
         return True
-    if "&" in s and not any(c in first_part for c in ("?", "/", ";")):
+    if "&" in s and not any(c in first_part for c in ("?", "/", ";")) and not _DECODED_BOUNDARY_RE.search(first_part):
         return any(_part_has_clean_kv_key(p, reject_padding_only=True) for p in s.split("&")[1:])
     return False
 
@@ -564,20 +568,20 @@ def _part_has_encoded_kv_key(raw_p: str) -> bool:
     unq_fp = _unquote_bounded(raw_p, 6)
     if "=" not in unq_fp or "=" not in unq_fp.rstrip("="):
         return False
-    cand_k = unq_fp.split("=", 1)[0].strip().lower()
+    cand_k = unq_fp.split("=", 1)[0].lower()
     check_k = cand_k[4:] if cand_k.startswith("amp;") else cand_k
-    return bool(check_k) and not any(c in check_k for c in ("=", "&", ";", "?", "#", "/"))
+    return bool(_CLEAN_PARAM_KEY_RE.match(check_k))
 
 
 def _starts_with_encoded_kv_key(s: str) -> bool:
-    """True when `s` contains `key%3D...` (encoded `=`) in `&`-chain before any `/`, `;`, `?`, `#` in key."""
+    """True when `s` contains `key%3D...` (encoded `=`) in `&`-chain before any non-key delimiter."""
     if "%" not in s:
         return False
     first_raw = s.split("&", 1)[0]
     if _part_has_encoded_kv_key(first_raw):
         return True
     unq_first = _unquote_bounded(first_raw, 6)
-    if "&" in s and not any(c in unq_first for c in ("?", "/", ";")):
+    if "&" in s and not any(c in unq_first for c in ("?", "/", ";")) and not _DECODED_BOUNDARY_RE.search(unq_first):
         return any(_part_has_encoded_kv_key(raw_p) for raw_p in s.split("&")[1:])
     return False
 
@@ -740,13 +744,13 @@ def _sanitize_kv_chain_no_hash(chain: str, *, depth: int = 0) -> tuple[str, bool
         lookup_k = ""
         if "=" in part:
             raw_k, raw_v = part.split("=", 1)
-            dec_k = _unquote_bounded(raw_k, 6).strip().lower()
+            dec_k = _unquote_bounded(raw_k, 6).lower()
             if dec_k.startswith("amp;"):
                 html_prefix = "amp;"
                 lookup_k = dec_k[4:]
             else:
                 lookup_k = dec_k
-            if lookup_k and not any(c in lookup_k for c in ("=", "&", ";", "?", "#")):
+            if _CLEAN_PARAM_KEY_RE.match(lookup_k):
                 has_clean_eq = True
 
         if has_clean_eq:
@@ -777,6 +781,22 @@ def _sanitize_kv_chain_no_hash(chain: str, *, depth: int = 0) -> tuple[str, bool
                     changed = True
                     out_parts.append(urllib.parse.quote(san_sub, safe=";/<>"))
                     continue
+        elif _MID_BRACKET_RE.search(part):
+            b_tokens = _MID_BRACKET_SPLIT_RE.split(part)
+            b_out: list[str] = []
+            b_chg = False
+            for b_idx, bt in enumerate(b_tokens):
+                if b_idx % 2 == 1 or not bt:
+                    b_out.append(bt)
+                    continue
+                san_bt, bt_c = _sanitize_decoded_segment(bt, depth=depth + 1)
+                if bt_c:
+                    b_chg = True
+                b_out.append(san_bt)
+            if b_chg:
+                changed = True
+                out_parts.append("".join(b_out))
+                continue
 
         out_parts.append(part)
     return "&".join(out_parts), changed
@@ -1019,12 +1039,17 @@ def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
     if "=" in work and ('"' in work or "'" in work):
         def _q_repl(qm: re.Match[str]) -> str:
             nonlocal any_changed
+            q_val = qm.group(2)
+            q_ch = q_val[0]
+            line_start = work.rfind("\n", 0, qm.start()) + 1
+            if work[line_start : qm.start()].count(q_ch) % 2 == 1:
+                return qm.group(0)
             any_changed = True
             return f"{qm.group(1).lower()}=<redacted>"
 
         work = _QUOTED_SECRET_KV_RE.sub(_q_repl, work)
 
-    has_ws = any(ws in work for ws in (" ", "\n", "\t", "\r", "\v", "\f"))
+    has_ws = bool(_WHITESPACE_RE.search(work))
     stripped_wrap = work.strip("\"'<>") if not has_ws else ""
 
     def _repl(m: re.Match[str]) -> str:
