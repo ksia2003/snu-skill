@@ -1071,6 +1071,13 @@ _QUOTE_OPEN_PREFIX_DELIMS = frozenset({"(", "[", "{", "<", ":", ",", ";"})
 _TIGHT_OPEN_AFTER_EQ_DELIMS = frozenset({">", ")", "]", "}"})
 _QUOTE_PAIR_COUNT_BONUS = 6
 _UNMATCHED_SECRET_PENALTY = 24
+_HTML_BLOCK_END_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9:\-]*\s*>|<br\s*/?>", re.I)
+_HTML_CLOSE_ONLY_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9:\-]*\s*>", re.I)
+
+
+def _find_unclosed_secret_end(line: str, after_pos: int) -> int:
+    m_tag = _HTML_BLOCK_END_TAG_RE.search(line, after_pos)
+    return m_tag.start() if m_tag is not None else len(line)
 
 
 def _match_key_before_quote(s: str) -> re.Match[str] | None:
@@ -1190,8 +1197,7 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
     if m_cnt == 1:
         if is_secret[0]:
             op = q_pos[0]
-            tag_lt = line.find("<", op + 1)
-            end_p = tag_lt if tag_lt >= 0 else n
+            end_p = _find_unclosed_secret_end(line, op + 1)
             return f"{line[:key_starts[0]]}{canon_keys[0]}=<redacted>{line[end_p:]}", True
         return line, False
 
@@ -1251,7 +1257,8 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
                 if cp == op + 1:
                     o_sc = 3
                 elif not op_next.isspace():
-                    o_sc = 6
+                    # Bare quoted key example (`"password="`) vs URL (`"https://.../?password="`)
+                    o_sc = 8 if (is_secret[j] and "://" not in line[op + 1 : cp]) else 6
                 else:
                     o_sc = 0
             elif q_ch[idx] == "'" and op_prev.isascii() and op_prev.isdigit() and op_next.isascii() and op_next.isdigit():
@@ -1300,8 +1307,10 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
             else:
                 if empty_before_next_secret or glued_secret_next:
                     c_sc = -20
+                elif is_secret[idx]:
+                    c_sc = 1
                 else:
-                    c_sc = (-2 if is_secret[idx] else -6) if cp_prev.isspace() else -1
+                    c_sc = -6 if cp_prev.isspace() else -1
 
         raw_aff = o_sc + c_sc
         if is_secret[idx] and raw_aff <= 0 and not glued_secret_next and not empty_before_next_secret:
@@ -1381,53 +1390,84 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
         if is_secret[idx] and idx not in matched_indices:
             op = q_pos[idx]
             j = nxt_same[idx]
-            if j >= 0:
-                end_p = q_pos[j] + 1
-            else:
-                tag_lt = line.find("<", op + 1)
-                end_p = tag_lt if tag_lt >= 0 else n
+            end_p = (q_pos[j] + 1) if j >= 0 else _find_unclosed_secret_end(line, op + 1)
             unclosed_tails.append((key_starts[idx], end_p, canon_keys[idx]))
 
     def emit_pairs(span_start: int, span_end: int, pairs: list[Any]) -> tuple[str, bool]:
-        if not pairs and not unclosed_tails:
+        is_top = span_start == 0 and span_end == n
+        if not pairs and (not is_top or not unclosed_tails):
             return line[span_start:span_end], False
-        events: list[tuple[int, str, Any]] = [(q_pos[p[0]], "pair", p) for p in pairs]
-        if span_start == 0 and span_end == n:
+
+        events: list[tuple[int, int, str, Any]] = [(q_pos[p[0]], 1, "pair", p) for p in pairs]
+        if is_top:
             for ks, ep, ck in unclosed_tails:
-                events.append((ks, "tail", (ks, ep, ck)))
-        events.sort(key=lambda x: x[0])
+                events.append((ks, 0, "tail", (ks, ep, ck)))
+        events.sort(key=lambda x: (x[0], x[1]))
+
+        # First pass: resolve and merge any overlapping secret redaction spans so adjacent/nested secrets never leak
+        ops: list[tuple[str, int, int, Any]] = []
+        cur_red: list[Any] | None = None  # [start, end, canon_key]
+
+        def push_redact(rs: int, re_pos: int, rkey: str) -> None:
+            nonlocal cur_red
+            if cur_red is None:
+                cur_red = [rs, re_pos, rkey]
+            elif rs <= cur_red[1]:
+                if re_pos > cur_red[1]:
+                    cur_red[1] = re_pos
+            else:
+                ops.append(("redact", cur_red[0], cur_red[1], cur_red[2]))
+                cur_red = [rs, re_pos, rkey]
+
+        for _, _, kind, payload in events:
+            if kind == "tail":
+                ks, ep, ck = payload
+                push_redact(ks, ep, ck)
+            else:
+                i_idx, j_idx, inner_p = payload
+                op = q_pos[i_idx]
+                cp = q_pos[j_idx]
+                if cur_red is not None and op < cur_red[1]:
+                    if is_secret[i_idx]:
+                        push_redact(key_starts[i_idx], cp + 1, canon_keys[i_idx])
+                    if is_secret[j_idx]:
+                        j_next = nxt_same[j_idx]
+                        j_end = (q_pos[j_next] + 1) if j_next >= 0 else _find_unclosed_secret_end(line, cp + 1)
+                        push_redact(key_starts[j_idx], j_end, canon_keys[j_idx])
+                    continue
+                if is_secret[i_idx]:
+                    push_redact(key_starts[i_idx], cp + 1, canon_keys[i_idx])
+                elif inner_p:
+                    if cur_red is not None:
+                        ops.append(("redact", cur_red[0], cur_red[1], cur_red[2]))
+                        cur_red = None
+                    ops.append(("inner", op, cp, inner_p))
+
+        if cur_red is not None:
+            ops.append(("redact", cur_red[0], cur_red[1], cur_red[2]))
+
+        if not ops:
+            return line[span_start:span_end], False
 
         out_chunks: list[str] = []
         emit_cur = span_start
         chg = False
-        for _, kind, payload in events:
-            if kind == "pair":
-                i_idx, j_idx, inner_p = payload
-                op = q_pos[i_idx]
-                cp = q_pos[j_idx]
-                if op < emit_cur:
-                    continue
-                if is_secret[i_idx] and key_starts[i_idx] >= emit_cur:
-                    out_chunks.append(line[emit_cur : key_starts[i_idx]])
-                    out_chunks.append(f"{canon_keys[i_idx]}=<redacted>")
-                    emit_cur = cp + 1
-                    chg = True
-                elif inner_p:
-                    in_str, in_c = emit_pairs(op + 1, cp, inner_p)
-                    if in_c:
-                        out_chunks.append(line[emit_cur : op + 1])
-                        out_chunks.append(in_str)
-                        out_chunks.append(line[cp])
-                        emit_cur = cp + 1
-                        chg = True
-            else:
-                ks, ep, ck = payload
-                if ks < emit_cur:
-                    continue
-                out_chunks.append(line[emit_cur:ks])
-                out_chunks.append(f"{ck}=<redacted>")
-                emit_cur = ep
+        for op_kind, s_pos, e_pos, extra in ops:
+            if s_pos < emit_cur:
+                continue
+            if op_kind == "redact":
+                out_chunks.append(line[emit_cur:s_pos])
+                out_chunks.append(f"{extra}=<redacted>")
+                emit_cur = e_pos
                 chg = True
+            else:
+                in_str, in_c = emit_pairs(s_pos + 1, e_pos, extra)
+                if in_c:
+                    out_chunks.append(line[emit_cur : s_pos + 1])
+                    out_chunks.append(in_str)
+                    out_chunks.append(line[e_pos])
+                    emit_cur = e_pos + 1
+                    chg = True
         if not chg:
             return line[span_start:span_end], False
         out_chunks.append(line[emit_cur:span_end])
@@ -1436,8 +1476,45 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
     return emit_pairs(0, n, top_pairs)
 
 
+def _find_line_unclosed_secret_open(body: str) -> tuple[int, str, str] | None:
+    """If `body` ends inside an unclosed `secret_key=<quote>...` span, return `(key_start_in_body, canon_key, quote_char)`."""
+    if ('"' not in body and "'" not in body) or ("=" not in body and "%" not in body):
+        return None
+    for ch in ('"', "'"):
+        if ch not in body:
+            continue
+        positions: list[int] = []
+        bn = len(body)
+        for p_idx, c_val in enumerate(body):
+            if c_val == ch and (ch == '"' or not _is_word_internal_contraction(body, p_idx, bn)):
+                positions.append(p_idx)
+        if len(positions) % 2 == 1:
+            last_q = positions[-1]
+            bound_s = 0 if len(positions) == 1 else positions[-2] + 1
+            win_s = max(bound_s, last_q - 128)
+            tail = body[win_s:last_q]
+            km = _match_key_before_quote(tail)
+            if km is not None:
+                if "%" in tail:
+                    raw_k, k_start = _trim_leading_encoded_ws_prefix(km.group(1), win_s + km.start(1))
+                    norm_k = _unquote_bounded(raw_k, 6).strip().lower()
+                else:
+                    raw_k = km.group(1)
+                    k_start = win_s + km.start(1)
+                    norm_k = raw_k.lower()
+                before_k_ch = body[k_start - 1] if k_start > 0 else ""
+                html_amp = "amp;" if norm_k.startswith("amp;") else ""
+                lookup_k = norm_k[4:] if html_amp else norm_k
+                if (
+                    lookup_k in _HIGH_CONFIDENCE_SECRET_PARAM_SET
+                    or (lookup_k in _PROSE_AMBIGUOUS_PARAM_KEYS and before_k_ch in ("?", "&", "#", ";"))
+                ):
+                    return k_start, f"{html_amp}{lookup_k}", ch
+    return None
+
+
 def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, bool]:
-    """O(n) single-line and multi-line quote-span redactor using per-line optimal quote pairing."""
+    """O(n) single-line and multi-line quote-span redactor supporting multi-line quoted secrets."""
     if depth > _MAX_SANITIZE_DEPTH:
         return text, False
     if ('"' not in text and "'" not in text) or ("=" not in text and "%" not in text):
@@ -1445,9 +1522,58 @@ def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, boo
     if "\n" not in text and "\r" not in text:
         return _redact_quoted_line(text)
 
+    raw_lines = text.splitlines(keepends=True)
+    line_offsets: list[int] = []
+    acc = 0
+    for rl in raw_lines:
+        line_offsets.append(acc)
+        acc += len(rl)
+
+    # Fast O(n) check for multi-line quoted secrets (`password="LINE1\nLINE2"`): zero overhead when all lines balance
+    has_cross_line = False
+    for rl in raw_lines:
+        if ("=" in rl or "%" in rl) and ((rl.count('"') % 2 == 1) or ("'" in rl)):
+            body_chk = rl.rstrip("\r\n")
+            if _find_line_unclosed_secret_open(body_chk) is not None:
+                has_cross_line = True
+                break
+
+    work = text
+    pre_changed = False
+    if has_cross_line:
+        chunks: list[str] = []
+        emit_pos = 0
+        n_len = len(text)
+        for ln_idx, rl in enumerate(raw_lines):
+            ln_start = line_offsets[ln_idx]
+            if ln_start < emit_pos:
+                continue
+            if ("=" not in rl and "%" not in rl) or ((rl.count('"') % 2 == 0) and ("'" not in rl)):
+                continue
+            body_chk = rl.rstrip("\r\n")
+            u_info = _find_line_unclosed_secret_open(body_chk)
+            if u_info is None:
+                continue
+            k_rel, c_key, q_char = u_info
+            abs_ks = ln_start + k_rel
+            after_ln = ln_start + len(rl)
+            close_pos = text.find(q_char, after_ln)
+            if close_pos >= 0 and _HTML_CLOSE_ONLY_TAG_RE.search(text, after_ln, close_pos) is None:
+                if abs_ks >= emit_pos:
+                    chunks.append(text[emit_pos:abs_ks])
+                    chunks.append(f"{c_key}=<redacted>")
+                    emit_pos = close_pos + 1
+                    pre_changed = True
+        if pre_changed:
+            chunks.append(text[emit_pos:n_len])
+            work = "".join(chunks)
+            if "\n" not in work and "\r" not in work:
+                s_single, c_single = _redact_quoted_line(work)
+                return (s_single, True) if c_single else (work, True)
+
     out_lines: list[str] = []
-    any_chg = False
-    for raw_ln in text.splitlines(keepends=True):
+    any_chg = pre_changed
+    for raw_ln in work.splitlines(keepends=True):
         body = raw_ln.rstrip("\r\n")
         ending = raw_ln[len(body) :]
         s_body, c_body = _redact_quoted_line(body)

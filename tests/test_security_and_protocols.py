@@ -2592,7 +2592,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
             ),
             (
                 '<p>예시 "password=" stray " https://example.org/?password="TEST_SECRET SECOND_SECRET"</p>',
-                '예시 "password=<redacted> https://example.org/?password=<redacted>',
+                '예시 "password=<redacted>" stray " https://example.org/?password=<redacted>',
             ),
             (
                 '<p>stray " monitor password="TEST_SECRET SECOND_SECRET" stray2 "</p>',
@@ -2860,6 +2860,70 @@ class SecurityAndProtocolTests(unittest.TestCase):
             )
             self.assertEqual(rem["message_text"], expected)
             self.assertNotIn("SECRET", security.sanitize_urls_in_text(html_in))
+
+    def test_s2_r20_m20_01b_url_adjacent_stray_quote_before_padded_secret_and_glued_following_quote(self) -> None:
+        """Stage 2 Round 20 M20-01b: `stray \"https://.../?password=\" TEST SECRET \"다음 \"안내\"` redacts secret completely."""
+        for html_in, expected in (
+            (
+                '<p>stray "https://example.org/?password=" TEST_SECRET "다음 "안내"</p>',
+                'stray "https://example.org/?password=<redacted> "안내"',
+            ),
+            (
+                "<p>stray 'https://example.org/?password=' TEST_SECRET '다음 '안내'</p>",
+                "stray 'https://example.org/?password=<redacted> '안내'",
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r20_m20_02_overlapping_secret_redaction_spans_merged_completely(self) -> None:
+        """Stage 2 Round 20 M20-02: overlapping secret spans (`password=\" password=\" TEST SECRET\"`) merge without leaks."""
+        for html_in in (
+            '<p>password=" password=" TEST_SECRET SECOND_SECRET"</p>',
+            "<p>password=' password=' TEST_SECRET SECOND_SECRET'</p>",
+            '<p>password=" TEST_SECRET TOKEN="다음 password=" NEXT_SECRET END_SECRET</p>',
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertNotIn("SECRET", rem["message_text"])
+            self.assertNotIn("NEXT_", rem["message_text"])
+
+    def test_s2_r20_m20_03_html_unescaped_less_than_inside_unclosed_secret_redacted(self) -> None:
+        """Stage 2 Round 20 M20-03: `<p>password=\" TEST &lt;SECRET</p>` never mistakes `<SECRET` for an HTML tag."""
+        for html_in in (
+            '<p>password=" TEST_A &lt;TEST_SECRET</p>',
+            '<p>password=" TEST_A &lt;b&gt;TEST_SECRET</p>',
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], "password=<redacted>")
+        self.assertEqual(
+            security.sanitize_urls_in_text('<p>password=" TEST_SECRET</p>'),
+            "<p>password=<redacted></p>",
+        )
+
+    def test_s2_r20_m20_04_multiline_quoted_secret_across_br_or_newline_redacted(self) -> None:
+        """Stage 2 Round 20 M20-04: `<p>password=\" TEST SECRET<br>SECOND SECRET\"</p>` redacts across line breaks."""
+        for html_in in (
+            '<p>password=" TEST_SECRET<br>SECOND_SECRET"</p>',
+            "<p>password=' TEST_SECRET<br/>SECOND_SECRET<br>THIRD_SECRET'</p>",
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], "password=<redacted>")
+        self.assertEqual(
+            security.sanitize_urls_in_text('<p>password=" TEST_SECRET\nSECOND_SECRET"</p>'),
+            "<p>password=<redacted></p>",
+        )
 
 
 if __name__ == "__main__":
