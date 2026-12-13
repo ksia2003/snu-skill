@@ -2305,6 +2305,46 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertTrue(out.endswith("," * 64000))
         self.assertLess(elapsed_ms, 25.0)
 
+    def test_s2_r11_m11_01_encoded_whitespace_and_quote_boundaries_inside_params_redacted(self) -> None:
+        """Stage 2 Round 11 M11-01: Encoded `%09`, `%0A`, `%0D`, `%22`, `%27`, `%20` boundaries redact secrets."""
+        for sep_enc in ("%09", "%0A", "%0D", "%22", "%27", "%20"):
+            u = f"https://example.org/?next=files%2F3{sep_enc}access_token%3DTEST_SECRET"
+            once = security.sanitize_url_for_remote(u)
+            twice = security.sanitize_url_for_remote(once)
+            self.assertNotIn("TEST_SECRET", once, msg=f"{u} -> {once}")
+            self.assertEqual(twice, once, msg=f"{once} -> {twice}")
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(f"<p>링크 {u}</p>")},
+                base_url="https://example.org",
+            )
+            self.assertNotIn("TEST_SECRET", rem["message_text"])
+
+    def test_s2_r11_l11_01_repeated_trailing_semicolons_complete_in_linear_time(self) -> None:
+        """Stage 2 Round 11 L11-01: `\"안내 verifier=TEST\" + \";\" * 64000 + \" 확인\"` runs in O(n) time (<35ms)."""
+        heavy_semis = "안내 verifier=TEST_SECRET" + (";" * 64000) + " 확인"
+        t0 = time.perf_counter()
+        out = security.sanitize_urls_in_text(heavy_semis)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertNotIn("TEST_SECRET", out)
+        self.assertIn(";" * 64000, out)
+        self.assertLess(elapsed_ms, 35.0)
+
+    def test_s2_r11_quoted_values_and_parenthesized_auth_tokens_redacted(self) -> None:
+        """Stage 2 Round 11 bonus: `access_token=\"TEST\"`, `password='TEST'`, and `(access_token=TEST)` redact cleanly."""
+        for raw in (
+            '안내 access_token="TEST_SECRET" 확인',
+            "안내 password='TEST_SECRET' 확인",
+            "안내 (access_token=TEST_SECRET) 확인",
+            "안내 [access_token=TEST_SECRET] 확인",
+            "안내 (https://example.org/a?verifier=TEST_SECRET) 확인",
+        ):
+            once = security.sanitize_urls_in_text(raw)
+            twice = security.sanitize_urls_in_text(once)
+            self.assertNotIn("TEST_SECRET", once, msg=f"{raw} -> {once}")
+            self.assertEqual(twice, once, msg=f"{once} -> {twice}")
+        safe = '안내 state="ready" code=\'001\' (state=1) 확인'
+        self.assertEqual(security.sanitize_urls_in_text(safe), safe)
+
 
 if __name__ == "__main__":
     unittest.main()

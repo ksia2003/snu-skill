@@ -496,24 +496,33 @@ _HIGH_CONFIDENCE_SECRET_PARAM_SET = _SENSITIVE_PARAM_SET - _PROSE_AMBIGUOUS_PARA
 _ACTIVE_SENSITIVE_SET: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "_ACTIVE_SENSITIVE_SET", default=_SENSITIVE_PARAM_SET
 )
+_QUOTED_SECRET_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])("
+    + "|".join(re.escape(k) for k in sorted(_HIGH_CONFIDENCE_SECRET_PARAM_SET, key=len, reverse=True))
+    + r")\s*=\s*(\"[^\"\r\n]*\"|'[^'\r\n]*')",
+    re.I,
+)
+_DECODED_BOUNDARY_RE = re.compile(r"[\s\"'<>()]")
 _TOKEN_SCAN_RE = re.compile(r"(?:<redacted>|<local-path>|[^\s\"'<>])+", re.I)
 _MULTI_URL_JOIN_RE = re.compile(r"([,;])(?=https?://)", re.I)
 _MAX_SANITIZE_DEPTH = 8
 
 
+def _split_leading_punct(s: str) -> tuple[str, str]:
+    rest = s.lstrip("([")
+    if len(rest) == len(s):
+        return "", s
+    return s[: len(s) - len(rest)], rest
+
+
 def _split_trailing_punct(s: str, *, strip_semi: bool = False) -> tuple[str, str]:
-    end_idx = len(s)
-    while end_idx > 0:
-        ch = s[end_idx - 1]
-        if ch in ("'", '"', ")", "]", ","):
-            end_idx -= 1
-        elif strip_semi and ch == ";" and not s[: end_idx - 1].lower().endswith("&amp"):
-            end_idx -= 1
-        else:
-            break
-    if end_idx == len(s):
+    chars = "'\")],;" if strip_semi else "'\")],"
+    core = s.rstrip(chars)
+    if len(core) == len(s):
         return s, ""
-    return s[:end_idx], s[end_idx:]
+    if strip_semi and s[len(core)] == ";" and core[-4:].lower() == "&amp":
+        core = s[: len(core) + 1]
+    return core, s[len(core) :]
 
 
 def _unquote_bounded(s: str, max_rounds: int = 6) -> str:
@@ -619,7 +628,7 @@ def _sanitize_decoded_segment(seg: str, *, depth: int) -> tuple[str, bool]:
                 san_pre = f"{h_san}?{q_san}"
                 pre_chg = h_chg or q_chg
         else:
-            if " " in pre_hash or "<" in pre_hash or ">" in pre_hash:
+            if _DECODED_BOUNDARY_RE.search(pre_hash):
                 t_san, t_chg = _sanitize_text_with_flag(pre_hash, depth=depth + 1)
             else:
                 t_san, t_chg = pre_hash, False
@@ -960,7 +969,8 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
                 sub_out.append(s_piece)
             return ("".join(sub_out), True) if sub_chg else (tok, False)
 
-    core, trail = _split_trailing_punct(tok, strip_semi=False)
+    lead, rest = _split_leading_punct(tok)
+    core, trail = _split_trailing_punct(rest, strip_semi=False)
     if not core:
         return tok, False
 
@@ -974,7 +984,7 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
         finally:
             _ACTIVE_SENSITIVE_SET.reset(ctx_tok)
         if chg:
-            return f"{san}{trail}", True
+            return f"{lead}{san}{trail}", True
         return tok, False
 
     if standalone or depth >= 1:
@@ -982,7 +992,7 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
         if "=" in unq or (";" in unq and _has_matrix_param_structure(unq)):
             san, chg = _sanitize_decoded_segment(core, depth=depth + 1)
             if chg:
-                return f"{san}{trail}", True
+                return f"{lead}{san}{trail}", True
         return tok, False
 
     core_prose, semi_trail = _split_trailing_punct(core, strip_semi=True)
@@ -995,7 +1005,7 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
             finally:
                 _ACTIVE_SENSITIVE_SET.reset(ctx_hc)
             if chg_p:
-                return f"{san_p}{semi_trail}{trail}", True
+                return f"{lead}{san_p}{semi_trail}{trail}", True
     return tok, False
 
 
@@ -1004,9 +1014,18 @@ def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
         return text, False
     if not any(c in text for c in ("?", "&", "#", ";", "=", "%")):
         return text, False
-    has_ws = any(ws in text for ws in (" ", "\n", "\t", "\r"))
-    stripped_wrap = text.strip("\"'<>") if not has_ws else ""
     any_changed = False
+    work = text
+    if "=" in work and ('"' in work or "'" in work):
+        def _q_repl(qm: re.Match[str]) -> str:
+            nonlocal any_changed
+            any_changed = True
+            return f"{qm.group(1).lower()}=<redacted>"
+
+        work = _QUOTED_SECRET_KV_RE.sub(_q_repl, work)
+
+    has_ws = any(ws in work for ws in (" ", "\n", "\t", "\r", "\v", "\f"))
+    stripped_wrap = work.strip("\"'<>") if not has_ws else ""
 
     def _repl(m: re.Match[str]) -> str:
         nonlocal any_changed
@@ -1017,7 +1036,7 @@ def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
             any_changed = True
         return san
 
-    out = _TOKEN_SCAN_RE.sub(_repl, text)
+    out = _TOKEN_SCAN_RE.sub(_repl, work)
     return out, any_changed
 
 
