@@ -497,9 +497,11 @@ _ACTIVE_SENSITIVE_SET: contextvars.ContextVar[frozenset[str]] = contextvars.Cont
     "_ACTIVE_SENSITIVE_SET", default=_SENSITIVE_PARAM_SET
 )
 _QUOTED_SECRET_KV_RE = re.compile(
-    r"(?<![A-Za-z0-9_.\-?&#;/=:])("
+    r"(?:(?<![A-Za-z0-9_.\-])("
     + "|".join(re.escape(k) for k in sorted(_HIGH_CONFIDENCE_SECRET_PARAM_SET, key=len, reverse=True))
-    + r")\s*=\s*(\"[^\"\r\n<>]*\"|'[^'\r\n<>]*')",
+    + r")|(?<=[?&#;])("
+    + "|".join(re.escape(k) for k in sorted(_PROSE_AMBIGUOUS_PARAM_KEYS, key=len, reverse=True))
+    + r"))\s*=\s*(\"[^\"\r\n]*\"|'[^'\r\n]*')",
     re.I,
 )
 _CLEAN_PARAM_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
@@ -548,7 +550,7 @@ def _part_has_clean_kv_key(part: str, *, reject_padding_only: bool = False) -> b
         return False
     if reject_padding_only and "=" not in part.rstrip("="):
         return False
-    cand_k = _unquote_bounded(part.split("=", 1)[0], 6).lower()
+    cand_k = _unquote_bounded(part.split("=", 1)[0], 6).strip().lower()
     check_k = cand_k[4:] if cand_k.startswith("amp;") else cand_k
     return bool(_CLEAN_PARAM_KEY_RE.match(check_k))
 
@@ -568,7 +570,7 @@ def _part_has_encoded_kv_key(raw_p: str) -> bool:
     unq_fp = _unquote_bounded(raw_p, 6)
     if "=" not in unq_fp or "=" not in unq_fp.rstrip("="):
         return False
-    cand_k = unq_fp.split("=", 1)[0].lower()
+    cand_k = unq_fp.split("=", 1)[0].strip().lower()
     check_k = cand_k[4:] if cand_k.startswith("amp;") else cand_k
     return bool(_CLEAN_PARAM_KEY_RE.match(check_k))
 
@@ -744,7 +746,7 @@ def _sanitize_kv_chain_no_hash(chain: str, *, depth: int = 0) -> tuple[str, bool
         lookup_k = ""
         if "=" in part:
             raw_k, raw_v = part.split("=", 1)
-            dec_k = _unquote_bounded(raw_k, 6).lower()
+            dec_k = _unquote_bounded(raw_k, 6).strip().lower()
             if dec_k.startswith("amp;"):
                 html_prefix = "amp;"
                 lookup_k = dec_k[4:]
@@ -796,6 +798,24 @@ def _sanitize_kv_chain_no_hash(chain: str, *, depth: int = 0) -> tuple[str, bool
             if b_chg:
                 changed = True
                 out_parts.append("".join(b_out))
+                continue
+
+        if "=" in part and not has_clean_eq:
+            sk, ck = (
+                _sanitize_decoded_segment(raw_k, depth=depth + 1)
+                if ("=" in raw_k or "%" in raw_k or ";" in raw_k or _MID_BRACKET_RE.search(raw_k))
+                else (raw_k, False)
+            )
+            if "%" in raw_v:
+                sv_raw, cv = _sanitize_decoded_segment(urllib.parse.unquote(raw_v), depth=depth + 1)
+                sv = urllib.parse.quote(sv_raw, safe="") if cv else raw_v
+            elif "http" in raw_v.lower() or any(c in raw_v for c in ("?", "&", "#", "=", ";")) or _MID_BRACKET_RE.search(raw_v):
+                sv, cv = _sanitize_decoded_segment(raw_v, depth=depth + 1)
+            else:
+                sv, cv = raw_v, False
+            if ck or cv:
+                changed = True
+                out_parts.append(f"{sk}={sv}")
                 continue
 
         out_parts.append(part)
@@ -1007,7 +1027,9 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
             return f"{lead}{san}{trail}", True
         return tok, False
 
-    if standalone or depth >= 1:
+    if depth >= 1 or (
+        standalone and (_starts_with_clean_kv_key(core) or _starts_with_encoded_kv_key(core))
+    ):
         unq = _unquote_bounded(core, 6)
         if "=" in unq or (";" in unq and _has_matrix_param_structure(unq)):
             san, chg = _sanitize_decoded_segment(core, depth=depth + 1)
@@ -1039,13 +1061,16 @@ def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
     if "=" in work and ('"' in work or "'" in work):
         def _q_repl(qm: re.Match[str]) -> str:
             nonlocal any_changed
-            q_val = qm.group(2)
+            matched_k = (qm.group(1) or qm.group(2) or "").lower()
+            q_val = qm.group(3)
             q_ch = q_val[0]
-            line_start = work.rfind("\n", 0, qm.start()) + 1
-            if work[line_start : qm.start()].count(q_ch) % 2 == 1:
-                return qm.group(0)
+            lt_pos = work.rfind("<", 0, qm.start())
+            if lt_pos >= 0 and ">" not in work[lt_pos : qm.start()]:
+                tag_head = work[lt_pos : qm.start()]
+                if tag_head.count(q_ch) % 2 == 1 or ">" in q_val or "<" in q_val:
+                    return qm.group(0)
             any_changed = True
-            return f"{qm.group(1).lower()}=<redacted>"
+            return f"{matched_k}=<redacted>"
 
         work = _QUOTED_SECRET_KV_RE.sub(_q_repl, work)
 

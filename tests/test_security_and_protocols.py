@@ -2394,6 +2394,54 @@ class SecurityAndProtocolTests(unittest.TestCase):
         h3 = '<a data-info="foo verifier=" title="자료">링크</a>'
         self.assertIn('title="자료">링크</a>', security.sanitize_urls_in_text(h3))
 
+    def test_s2_r13_m13_01_quoted_secrets_with_apostrophes_url_prefixes_and_angle_chars_redacted(self) -> None:
+        """Stage 2 Round 13 M13-01: Apostrophes (`don't`), `?access_token=\"...\"`, and `>` inside quoted secrets redact."""
+        for raw in (
+            "don't share password='TEST_SECRET'",
+            '?access_token="TEST_SECRET"',
+            '?state="TEST_SECRET"',
+            'password="abc>TEST_SECRET"',
+            "<p>don't share password=\"abc>TEST_SECRET\"</p>",
+        ):
+            once = security.sanitize_urls_in_text(raw)
+            twice = security.sanitize_urls_in_text(once)
+            self.assertNotIn("TEST_SECRET", once, msg=f"{raw} -> {once}")
+            self.assertEqual(twice, once, msg=f"{once} -> {twice}")
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(raw)},
+                base_url="https://example.org",
+            )
+            self.assertNotIn("TEST_SECRET", rem["message_text"], msg=raw)
+
+    def test_s2_r13_m13_02_nonstandard_param_keys_and_whitespace_padded_keys_redact_nested_secrets(self) -> None:
+        """Stage 2 Round 13 M13-02: `next+url=...`, `next:link=...`, `access_token%20=...`, and `next=access_token%20%3D...` redact."""
+        for raw in (
+            "https://example.org/?next+url=https://example.org/?access_token=TEST_SECRET",
+            "https://example.org/?next:link=https://example.org/?access_token=TEST_SECRET",
+            "https://example.org/?next+url=https%3A%2F%2Fexample.org%2F%3Faccess_token%3DTEST_SECRET",
+            "https://example.org/?access_token%20=TEST_SECRET",
+            "https://example.org/?next=access_token%20%3DTEST_SECRET",
+        ):
+            once = security.sanitize_url_for_remote(raw)
+            twice = security.sanitize_url_for_remote(once)
+            self.assertNotIn("TEST_SECRET", once, msg=f"{raw} -> {once}")
+            self.assertEqual(twice, once, msg=f"{once} -> {twice}")
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(f"<p>{raw}</p>")},
+                base_url="https://example.org",
+            )
+            self.assertNotIn("TEST_SECRET", rem["message_text"], msg=raw)
+
+    def test_s2_r13_l13_01_standalone_label_parentheses_preserve_ambiguous_prose_keys(self) -> None:
+        """Stage 2 Round 13 L13-01: Standalone `notice(state=1)` preserves `state=1`, while `state=1` and `notice(access_token=...)` redact."""
+        self.assertEqual(security.sanitize_urls_in_text("notice(state=1)"), "notice(state=1)")
+        self.assertEqual(security.sanitize_urls_in_text("files/3(code=001)"), "files/3(code=001)")
+        self.assertEqual(security.sanitize_urls_in_text("state=1"), "state=<redacted>")
+        self.assertEqual(
+            security.sanitize_urls_in_text("notice(access_token=TEST_SECRET)"),
+            "notice(access_token=<redacted>)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
