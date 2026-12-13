@@ -1,11 +1,13 @@
 """
 Universal SNU Central Library Engine (`snu_core.library`).
 
-Pure structured functions returning JSON-serializable dicts so the exact same engine
-powers:
-1. CLI & Agent Skills (`SKILL.md` + `snu library ...`)
-2. MCP Server (`stdio` and Streamable HTTP `/mcp` with inline base64 page images)
-3. OpenAPI 3.1 Website AI Connector (`/openapi.json`, `/api/tools/...`, signed `/files/...`)
+Hardened after Opus & Astra review:
+- Strict SSRF & SafeRedirectHandler on all outbound requests, download byte cap (80 MB),
+  and atomic `0600` `.part` writes.
+- Remote calls cannot touch arbitrary local filesystem paths or pass `out_path`.
+- Fixed multi-author `$$Q` cleaning, `DDMMYYYY` dates starting with `20`, `no_fulltext` online flag,
+  midnight-crossing library hours, exact non-contiguous `pdf-view` text pages, persistent local
+  `web-view` tab session, DoS-safe `parse_page_spec`, and strict `record_id` matching for holds.
 """
 
 from __future__ import annotations
@@ -16,14 +18,17 @@ import hashlib
 import html as html_lib
 import http.cookiejar
 import json
+import os
 import re
+import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
-from . import auth, paths
+from . import auth, paths, security
 from .adapters import delivery, pdf
 from .adapters.browser import get_browser_adapter
 
@@ -31,6 +36,15 @@ PRIMO_HOST = auth.PRIMO_HOST
 PRIMO_REST = auth.PRIMO_REST
 PROXY_PREFIX = "https://libproxy.snu.ac.kr/link.n2s?url="
 KST = dt.timezone(dt.timedelta(hours=9))
+MAX_PDF_DOWNLOAD_BYTES = 80 * 1024 * 1024  # 80 MB hard ceiling
+WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
 
 SEARCH_MODES: dict[str, tuple[str, str, str, str]] = {
     "books": ("books", "BOOKS", "", "소장도서"),
@@ -65,14 +79,19 @@ AVAIL_LABELS: dict[str, str] = {
 }
 
 
-def clean_pnx_text(val: Any) -> str:
-    if isinstance(val, list):
-        val = " ; ".join(str(x) for x in val if x)
-    s = str(val or "")
+def _clean_single_pnx_item(item: Any) -> str:
+    s = str(item or "")
     s = re.sub(r"\$\$[A-Za-z0-9].*?(?=\$\$|$)", "", s)
     s = re.sub(r"<[^>]+>", "", s)
     s = html_lib.unescape(s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def clean_pnx_text(val: Any) -> str:
+    if isinstance(val, list):
+        cleaned = [_clean_single_pnx_item(x) for x in val]
+        return " ; ".join(x for x in cleaned if x)
+    return _clean_single_pnx_item(val)
 
 
 def extract_subfield_urls(entries: Any) -> list[str]:
@@ -85,8 +104,9 @@ def extract_subfield_urls(entries: Any) -> list[str]:
         for m in re.findall(r"\$\$U(https?://[^\s$]+)", str(raw)):
             if m not in urls:
                 urls.append(m)
-        if str(raw).startswith(("http://", "https://")) and str(raw) not in urls:
-            urls.append(str(raw))
+        s = str(raw).strip()
+        if s.startswith(("http://", "https://")) and s not in urls:
+            urls.append(s)
     return urls
 
 
@@ -115,18 +135,28 @@ def parse_due_days(date_str: str) -> tuple[str, int | None]:
         return ("", None)
     digits = re.sub(r"\D", "", raw)
     parsed: dt.date | None = None
-    for fmt, candidate in (
-        ("%Y%m%d", digits if len(digits) == 8 and digits.startswith("20") else ""),
-        ("%d%m%Y", digits if len(digits) == 8 and not digits.startswith("20") else ""),
+
+    candidates: list[tuple[str, str]] = [
         ("%Y-%m-%d", raw[:10]),
         ("%Y.%m.%d", raw[:10]),
         ("%Y/%m/%d", raw[:10]),
         ("%d/%m/%Y", raw[:10]),
-    ):
-        if not candidate:
+    ]
+    if len(digits) == 8:
+        # Try YYYYMMDD if first 4 digits are a plausible year AND month is 01..12;
+        # also add DDMMYYYY so dates like "20012026" (20 Jan 2026) parse accurately!
+        y_first = int(digits[:4])
+        m_first = int(digits[4:6])
+        if 1990 <= y_first <= 2100 and 1 <= m_first <= 12:
+            candidates.append(("%Y%m%d", digits))
+        candidates.append(("%d%m%Y", digits))
+        candidates.append(("%Y%m%d", digits))
+
+    for fmt, cand in candidates:
+        if not cand:
             continue
         try:
-            parsed = dt.datetime.strptime(candidate, fmt).date()
+            parsed = dt.datetime.strptime(cand, fmt).date()
             break
         except ValueError:
             continue
@@ -137,9 +167,26 @@ def parse_due_days(date_str: str) -> tuple[str, int | None]:
 
 
 def sanitize_filename(name: str, fallback: str = "document") -> str:
-    clean = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (name or "").strip())
-    clean = re.sub(r"\s+", "_", clean).strip("._")
-    return clean[:80] if clean else fallback
+    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (name or "").strip())
+    clean = re.sub(r"\s+", "_", clean).strip("._ ")
+    if not clean or clean.upper().split(".")[0] in WINDOWS_RESERVED_NAMES:
+        clean = fallback
+    # Cap UTF-8 byte length safely under filesystem 255-byte limits
+    encoded = clean.encode("utf-8")[:120]
+    clean = encoded.decode("utf-8", "ignore").strip("._ ")
+    return clean or fallback
+
+
+def _safe_http_get_text(url: str, timeout: int = 12) -> tuple[str, str]:
+    security.validate_external_url(url)
+    opener = urllib.request.build_opener(security.SafeRedirectHandler())
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        final_u = resp.geturl()
+        body = resp.read(2_000_000).decode("utf-8", "ignore")
+        return final_u, body
 
 
 def parse_doc_entry(doc: dict[str, Any], tab: str, scope: str) -> dict[str, Any]:
@@ -181,19 +228,20 @@ def parse_doc_entry(doc: dict[str, Any], tab: str, scope: str) -> dict[str, Any]
             }
         )
 
-    online_links: list[str] = []
+    fulltext_links: list[str] = []
+    citation_doi_links: list[str] = []
     uresolver_links: list[str] = []
     links_obj = pnx.get("links") or {}
     for lkey in ("linktopdf", "linkunpaywall", "linktorsrc"):
         for u in extract_subfield_urls(links_obj.get(lkey)):
-            if u not in online_links:
-                online_links.append(u)
+            if u not in fulltext_links:
+                fulltext_links.append(u)
     for doi in (pnx.get("addata") or {}).get("doi") or []:
         clean_doi = clean_pnx_text(doi)
         if clean_doi:
             doi_url = clean_doi if clean_doi.startswith("http") else f"https://doi.org/{clean_doi}"
-            if doi_url not in online_links:
-                online_links.append(doi_url)
+            if doi_url not in fulltext_links and doi_url not in citation_doi_links:
+                citation_doi_links.append(doi_url)
 
     for g in deliv.get("GetIt1") or []:
         for lk in g.get("links") or []:
@@ -209,15 +257,20 @@ def parse_doc_entry(doc: dict[str, Any], tab: str, scope: str) -> dict[str, Any]
                         uresolver_links.append(href)
                 elif href not in uresolver_links:
                     uresolver_links.append(href)
-            elif lk.get("isLinktoOnline") and href not in online_links:
-                online_links.append(href)
+            elif lk.get("isLinktoOnline") and href not in fulltext_links:
+                fulltext_links.append(href)
 
     avail_codes = deliv.get("availability") or []
     avail_summary = ", ".join(AVAIL_LABELS.get(c, c) for c in avail_codes if c)
-    is_online = bool(online_links) or any(
-        c in ("fulltext", "fulltext_linktorsrc", "fulltext_multiple", "not_restricted")
-        for c in avail_codes
+    explicitly_no_fulltext = "no_fulltext" in avail_codes and not fulltext_links
+    is_online = (not explicitly_no_fulltext) and (
+        bool(fulltext_links)
+        or any(
+            c in ("fulltext", "fulltext_linktorsrc", "fulltext_multiple", "not_restricted")
+            for c in avail_codes
+        )
     )
+    online_links = [*fulltext_links, *(citation_doi_links if not explicitly_no_fulltext else [])]
     is_available = (
         any(h["status_code"] == "available" for h in holdings_out)
         or is_online
@@ -246,7 +299,7 @@ def parse_doc_entry(doc: dict[str, Any], tab: str, scope: str) -> dict[str, Any]
     }
 
 
-def fetch_record_by_id(record_id: str) -> dict[str, Any] | None:
+def fetch_record_by_id(record_id: str, *, strict: bool = False) -> dict[str, Any] | None:
     rid = record_id.strip()
     is_pc = rid.startswith("TN_")
     ctx = "PC" if is_pc else "L"
@@ -263,6 +316,7 @@ def fetch_record_by_id(record_id: str) -> dict[str, Any] | None:
             return parse_doc_entry(doc, tab, scope)
     except Exception:
         pass
+
     q_param = urllib.parse.quote(f"any,contains,{rid}")
     params = (
         f"blendFacetsSeparately=false&getMore=0&inst=82SNU&lang=ko_KR"
@@ -275,7 +329,7 @@ def fetch_record_by_id(record_id: str) -> dict[str, Any] | None:
     for doc in data.get("docs") or []:
         if clean_pnx_text(doc.get("pnx", {}).get("control", {}).get("recordid")) == rid:
             return parse_doc_entry(doc, tab, scope)
-    if data.get("docs"):
+    if not strict and data.get("docs"):
         return parse_doc_entry(data["docs"][0], tab, scope)
     return None
 
@@ -292,18 +346,29 @@ def library_search(
 ) -> dict[str, Any]:
     if search_type not in SEARCH_MODES:
         search_type = "books"
+    if sort not in ("rank", "date", "scdate", "title", "author"):
+        sort = "rank"
     tab, scope, qi, mode_label = SEARCH_MODES[search_type]
     resolved_field = COURSE_FIELDS.get(field, "any") if search_type == "course" else field
     if resolved_field not in ("any", "title", "creator", "sub", "lsr03", "lsr04", "lsr05"):
         resolved_field = "any"
 
+    if available_only and not qi:
+        qi = (
+            "facet_tlevel,exact,available"
+            if search_type == "books"
+            else "facet_tlevel,exact,online_resources"
+        )
+
     clean_q = query.strip().replace(",", " ")
     q_param = urllib.parse.quote(f"{resolved_field},contains,{clean_q}")
     qi_param = urllib.parse.quote(qi)
+    clamped_limit = max(1, min(int(limit), 30))
+    clamped_offset = max(0, int(offset))
     params = (
         f"blendFacetsSeparately=false&getMore=0&inst=82SNU&lang=ko_KR"
-        f"&limit={max(1, min(limit, 30))}&newspapersActive=false&newspapersSearch=false"
-        f"&offset={max(0, offset)}&pcAvailability=true&q={q_param}"
+        f"&limit={clamped_limit}&newspapersActive=false&newspapersSearch=false"
+        f"&offset={clamped_offset}&pcAvailability=true&q={q_param}"
         f"&qExclude=&qInclude={qi_param}&refEntryActive=false&rtaLinks=true"
         f"&scope={scope}&skipDelivery=N&sort={sort}&tab={tab}&vid=82SNU"
     )
@@ -322,6 +387,19 @@ def library_search(
     }
 
 
+def _to_snu_proxy_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if (
+        host == "libproxy.snu.ac.kr"
+        or host == "snu.ac.kr"
+        or host.endswith(".snu.ac.kr")
+        or host in ("arxiv.org", "www.arxiv.org", "doaj.org", "www.doaj.org")
+    ):
+        return url
+    return f"{PROXY_PREFIX}{url}"
+
+
 def library_resolve(target: str) -> dict[str, Any]:
     t = target.strip()
     if "docid=" in t and "primo-explore/fulldisplay" in t:
@@ -334,45 +412,36 @@ def library_resolve(target: str) -> dict[str, Any]:
     rec_info: dict[str, Any] | None = None
 
     if re.match(r"^https?://", t, re.I):
+        security.validate_external_url(t)
         direct_urls.append(t)
     else:
         rec_info = fetch_record_by_id(t)
         if not rec_info:
             raise RuntimeError(f"자료 '{t}'를 중앙도서관 목록에서 찾지 못했어.")
         title = rec_info["title"]
-        direct_urls.extend(rec_info["online_links"])
+        for u in rec_info["online_links"]:
+            try:
+                security.validate_external_url(u)
+                direct_urls.append(u)
+            except Exception:
+                continue
         for ures in rec_info["uresolver_links"]:
             try:
-                req = urllib.request.Request(ures, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    final_u = resp.geturl()
-                    body = resp.read().decode("utf-8", "ignore")
-                    if final_u and "uresolver" not in final_u and final_u not in direct_urls:
-                        direct_urls.append(final_u)
-                    for m in re.findall(
-                        r'https?://libproxy\.snu\.ac\.kr/link\.n2s\?url=[^\s"\'<>]+', body
-                    ):
-                        cm = html_lib.unescape(m)
-                        if cm not in direct_urls:
-                            direct_urls.append(cm)
+                final_u, body = _safe_http_get_text(ures, timeout=10)
+                if final_u and "uresolver" not in final_u and final_u not in direct_urls:
+                    direct_urls.append(final_u)
+                for m in re.findall(
+                    r'https?://libproxy\.snu\.ac\.kr/link\.n2s\?url=[^\s"\'<>]+', body
+                ):
+                    cm = html_lib.unescape(m)
+                    if cm not in direct_urls:
+                        direct_urls.append(cm)
             except Exception:
                 continue
         if not direct_urls:
             direct_urls.append(rec_info["url"])
 
-    proxied_urls: list[str] = []
-    for u in direct_urls:
-        host = urllib.parse.urlparse(u).netloc.lower()
-        if (
-            "libproxy.snu.ac.kr" in host
-            or host.endswith(".snu.ac.kr")
-            or "arxiv.org" in host
-            or "doaj.org" in host
-        ):
-            proxied_urls.append(u)
-        else:
-            proxied_urls.append(f"{PROXY_PREFIX}{u}")
-
+    proxied_urls = [_to_snu_proxy_url(u) for u in direct_urls]
     return {
         "ok": True,
         "input": target,
@@ -387,8 +456,8 @@ def library_proxy(url: str) -> dict[str, Any]:
     target = url.strip()
     if not re.match(r"^https?://", target, re.I):
         target = "https://" + target
-    proxied = target if "libproxy.snu.ac.kr" in target else f"{PROXY_PREFIX}{target}"
-    return {"ok": True, "original": target, "proxied": proxied}
+    security.validate_external_url(target)
+    return {"ok": True, "original": target, "proxied": _to_snu_proxy_url(target)}
 
 
 def library_domestic(
@@ -396,19 +465,13 @@ def library_domestic(
 ) -> dict[str, Any]:
     kw = query.strip()
     enc = urllib.parse.quote(kw)
+    clamped_limit = max(1, min(int(limit), 20))
     results: dict[str, Any] = {}
 
     if platform in ("all", "bookcube"):
         u = f"https://snu.bookcube.biz/FxLibrary/product/list/?searchType=search&keyword={enc}"
         try:
-            html = (
-                urllib.request.urlopen(
-                    urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}),
-                    timeout=10,
-                )
-                .read()
-                .decode("utf-8", "ignore")
-            )
+            _, html = _safe_http_get_text(u, timeout=10)
             titles = []
             for m in re.findall(
                 r'<a[^>]+href=["\']([^"\']*product/view[^"\']*|\s*javascript:goView\([^)]*)["\'][^>]*>(.*?)</a>',
@@ -425,21 +488,14 @@ def library_domestic(
                     entry = {"title": t, "url": full}
                     if entry not in titles:
                         titles.append(entry)
-            results["bookcube"] = {"search_url": u, "items": titles[:limit]}
+            results["bookcube"] = {"search_url": u, "items": titles[:clamped_limit]}
         except Exception as e:
             results["bookcube"] = {"search_url": u, "error": str(e), "items": []}
 
     if platform in ("all", "yes24"):
         u = f"https://snu.yes24library.com/search/?srch_order=total&src_key={enc}"
         try:
-            html = (
-                urllib.request.urlopen(
-                    urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}),
-                    timeout=10,
-                )
-                .read()
-                .decode("utf-8", "ignore")
-            )
+            _, html = _safe_http_get_text(u, timeout=10)
             titles = []
             for m in re.findall(
                 r'<a[^>]+href=["\'](/ebook/detail/\?goods_id=\d+[^"\']*)["\'][^>]*>(.*?)</a>',
@@ -451,110 +507,102 @@ def library_domestic(
                     entry = {"title": t, "url": "https://snu.yes24library.com" + m[0]}
                     if entry not in titles:
                         titles.append(entry)
-            results["yes24"] = {"search_url": u, "items": titles[:limit]}
+            results["yes24"] = {"search_url": u, "items": titles[:clamped_limit]}
         except Exception as e:
             results["yes24"] = {"search_url": u, "error": str(e), "items": []}
 
     if platform in ("all", "kyobo"):
-        # 교보 전자책은 Primo 온라인 전자책 카탈로그에도 연동되어 있어 Primo에서 함께 조회
-        kyobo_primo = library_search(f"{kw} 교보문고", search_type="ebooks", limit=limit)
-        k_items = [
-            {
-                "title": it["title"],
-                "url": (it["online_links"][0] if it["online_links"] else it["url"]),
-            }
-            for it in kyobo_primo.get("items", [])
-            if "dkyobobook" in " ".join(it.get("online_links", [])) or "교보" in it.get("publisher", "")
-        ]
-        results["kyobo"] = {
-            "search_url": f"https://snu.dkyobobook.co.kr/search/searchList.ink?schTxt={enc}",
-            "items": k_items[:limit],
-        }
+        search_u = f"https://snu.dkyobobook.co.kr/search/searchList.ink?schTxt={enc}"
+        try:
+            kyobo_primo = library_search(f"{kw} 교보문고", search_type="ebooks", limit=clamped_limit)
+            k_items = [
+                {
+                    "title": it["title"],
+                    "url": (it["online_links"][0] if it["online_links"] else it["url"]),
+                }
+                for it in kyobo_primo.get("items", [])
+                if "dkyobobook" in " ".join(it.get("online_links", [])) or "교보" in it.get("publisher", "")
+            ]
+            results["kyobo"] = {"search_url": search_u, "items": k_items[:clamped_limit]}
+        except Exception as e:
+            results["kyobo"] = {"search_url": search_u, "error": str(e), "items": []}
 
     return {"ok": True, "query": kw, "platforms": results}
 
 
+def _check_room_open_status(open_t: str, close_t: str, cur_hhmm: int) -> str:
+    if not open_t or not close_t or open_t == "-" or close_t == "-":
+        return "휴실/안내확인"
+    if open_t == "00:00" and close_t in ("00:00", "24:00"):
+        return "24시간 운영 중"
+    try:
+        st = int(open_t.replace(":", ""))
+        en = int(close_t.replace(":", ""))
+        if st <= en:
+            return "운영 중" if st <= cur_hhmm <= en else "운영 종료"
+        # Midnight-crossing window (e.g. 07:00 - 02:00 next day)
+        return "운영 중" if (cur_hhmm >= st or cur_hhmm <= en) else "운영 종료"
+    except ValueError:
+        return "안내확인"
+
+
 def library_hours(*, branch: str = "") -> dict[str, Any]:
-    """중앙도서관 본관·관정관 및 각 분관의 오늘 실시간 운영시간과 열림/닫힘 상태 조회."""
-    day_raw = (
-        urllib.request.urlopen(
-            urllib.request.Request(
-                "https://lib.snu.ac.kr/restapi/getdaytype/",
-                headers={"User-Agent": "Mozilla/5.0"},
-            ),
-            timeout=10,
-        )
-        .read()
-        .decode("utf-8", "ignore")
-        .strip()
-    )
-    # jsonp 호환 제거
+    _, day_raw = _safe_http_get_text("https://lib.snu.ac.kr/restapi/getdaytype/", timeout=10)
     m_json = re.search(r"\{.*\}", day_raw)
     day_info = json.loads(m_json.group(0)) if m_json else {"daytype": "0", "dayname": "평일"}
-    day_type = int(day_info.get("daytype", 0))
+    day_type = int(day_info.get("daytype") or 0)
 
-    front_html = (
-        urllib.request.urlopen(
-            urllib.request.Request("https://lib.snu.ac.kr/", headers={"User-Agent": "Mozilla/5.0"}),
-            timeout=12,
-        )
-        .read()
-        .decode("utf-8", "ignore")
-    )
-    m_lib = re.search(r"var\s+libParams\s*=\s*(\{.*?\});", front_html, re.S)
+    _, front_html = _safe_http_get_text("https://lib.snu.ac.kr/", timeout=12)
     branches_out: list[dict[str, Any]] = []
     now_kst = dt.datetime.now(KST)
     cur_hhmm = now_kst.hour * 100 + now_kst.minute
+    parse_ok = False
 
-    def _is_open(open_t: str, close_t: str) -> str:
-        if not open_t or not close_t or open_t == "-" or close_t == "-":
-            return "휴실/안내확인"
-        if open_t == "00:00" and close_t in ("00:00", "24:00"):
-            return "24시간 운영 중"
+    marker = "var libParams ="
+    pos = front_html.find(marker)
+    if pos != -1:
+        script_chunk = front_html[pos + len(marker) : pos + len(marker) + 40000].lstrip()
         try:
-            st = int(open_t.replace(":", ""))
-            en = int(close_t.replace(":", ""))
-            if st > en:
-                en += 2400
-            return "운영 중" if st <= cur_hhmm <= en else "운영 종료"
-        except ValueError:
-            return "안내확인"
-
-    if m_lib:
-        params_obj = json.loads(m_lib.group(1))
-        libs = json.loads(params_obj.get("lib_info", "[]"))
-        # 도서관 이름 매핑 추출
-        opt_names = {
-            int(val): clean_pnx_text(label)
-            for val, label in re.findall(
-                r'<option[^>]+value=["\'](\d+)["\'][^>]*>(.*?)</option>',
-                front_html[front_html.find("library-select") : front_html.find("library-select") + 3000],
-                re.S,
-            )
-        }
-        for idx, lib in enumerate(libs):
-            bname = opt_names.get(idx) or lib.get("name") or f"도서관 {idx + 1}"
-            if branch and branch.strip().lower() not in bname.lower():
-                continue
-            arch = (lib.get("archiving_room") or [{}])[min(day_type, len(lib.get("archiving_room") or [{}]) - 1)]
-            read = (lib.get("reading_room") or [{}])[min(day_type, len(lib.get("reading_room") or [{}]) - 1)]
-            a_open, a_close = arch.get("open", ""), arch.get("close", "")
-            r_open, r_close = read.get("open", ""), read.get("close", "")
-            branches_out.append(
-                {
-                    "name": bname,
-                    "archive_hours": f"{a_open} - {a_close}".strip(" -"),
-                    "archive_status": _is_open(a_open, a_close),
-                    "reading_hours": f"{r_open} - {r_close}".strip(" -"),
-                    "reading_status": _is_open(r_open, r_close),
-                    "tel": lib.get("tel", ""),
-                    "address": lib.get("address", ""),
-                    "url": lib.get("link", ""),
-                }
-            )
+            params_obj, _ = json.JSONDecoder().raw_decode(script_chunk)
+            libs = json.loads(params_obj.get("lib_info", "[]"))
+            parse_ok = bool(libs)
+            sel_pos = front_html.find("library-select")
+            sel_chunk = front_html[sel_pos : sel_pos + 3000] if sel_pos != -1 else ""
+            opt_names = {
+                int(val): clean_pnx_text(label)
+                for val, label in re.findall(
+                    r'<option[^>]+value=["\'](\d+)["\'][^>]*>(.*?)</option>',
+                    sel_chunk,
+                    re.S,
+                )
+            }
+            for idx, lib in enumerate(libs):
+                bname = opt_names.get(idx) or lib.get("name") or f"도서관 {idx + 1}"
+                if branch and branch.strip().lower() not in bname.lower():
+                    continue
+                arch_arr = lib.get("archiving_room") or [{}]
+                read_arr = lib.get("reading_room") or [{}]
+                arch = arch_arr[min(day_type, len(arch_arr) - 1)]
+                read = read_arr[min(day_type, len(read_arr) - 1)]
+                a_open, a_close = arch.get("open", ""), arch.get("close", "")
+                r_open, r_close = read.get("open", ""), read.get("close", "")
+                branches_out.append(
+                    {
+                        "name": bname,
+                        "archive_hours": f"{a_open} - {a_close}".strip(" -"),
+                        "archive_status": _check_room_open_status(a_open, a_close, cur_hhmm),
+                        "reading_hours": f"{r_open} - {r_close}".strip(" -"),
+                        "reading_status": _check_room_open_status(r_open, r_close, cur_hhmm),
+                        "tel": lib.get("tel", ""),
+                        "address": lib.get("address", ""),
+                        "url": lib.get("link", ""),
+                    }
+                )
+        except Exception:
+            parse_ok = False
 
     return {
-        "ok": True,
+        "ok": parse_ok,
         "today": day_info.get("today"),
         "day_name": day_info.get("dayname"),
         "is_holiday": day_info.get("holiday_yn") == "1",
@@ -564,16 +612,8 @@ def library_hours(*, branch: str = "") -> dict[str, Any]:
 
 
 def library_facilities() -> dict[str, Any]:
-    """중앙도서관 본관·관정관 시설·스터디룸·미디어플렉스 예약 안내 및 진입 링크 조회."""
     url = "https://lib.snu.ac.kr/using/places-carrel/places/"
-    html = (
-        urllib.request.urlopen(
-            urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
-            timeout=10,
-        )
-        .read()
-        .decode("utf-8", "ignore")
-    )
+    _, html = _safe_http_get_text(url, timeout=10)
     items: list[dict[str, str]] = []
     for href, label in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html, re.S):
         t = clean_pnx_text(label)
@@ -585,16 +625,20 @@ def library_facilities() -> dict[str, Any]:
             entry = {"name": t, "url": full}
             if entry not in items:
                 items.append(entry)
-    return {
-        "ok": True,
-        "portal_url": url,
-        "facilities": items[:25],
-    }
+    return {"ok": True, "portal_url": url, "facilities": items[:25]}
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def fetch_loans(loan_type: str = "active", limit: int = 50) -> list[dict[str, Any]]:
+    clamped = max(1, min(int(limit), 100))
     res = auth.authed_primo_call(
-        f"myaccount/loans?bulk={limit}&lang=ko_KR&offset=1&type={loan_type}"
+        f"myaccount/loans?bulk={clamped}&lang=ko_KR&offset=1&type={loan_type}"
     )
     raw_loans = as_list(res.get("data", {}).get("loans"), "loan")
     parsed: list[dict[str, Any]] = []
@@ -636,7 +680,7 @@ def library_status() -> dict[str, Any]:
     loans = fetch_loans("active")
     counters_res = auth.authed_primo_call("myaccount/counters?lang=ko_KR")
     actions = as_list(counters_res.get("data", {}).get("listofactions"), "action")
-    counts = {a.get("type", ""): int(a.get("value", 0)) for a in actions}
+    counts = {str(a.get("type", "")): _safe_int(a.get("value"), 0) for a in actions}
     fines_res = auth.authed_primo_call("myaccount/fines?lang=ko_KR&vid=82SNU")
     fines = as_list(fines_res.get("data", {}).get("fines"), "fine")
     blocks_res = auth.authed_primo_call("myaccount/blocks_messages?lang=ko_KR")
@@ -677,7 +721,9 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
         )
     else:
         if not target:
-            raise RuntimeError("연장할 도서 번호(1, 2...), 대출 ID, 또는 전체 연장 옵션을 지정해 줘.")
+            raise security.InputValidationError(
+                "연장할 도서 번호(1, 2...), 대출 ID, 또는 전체 연장 옵션을 지정해 줘."
+            )
         target_id = target
         if target_id.isdigit() and 1 <= int(target_id) <= len(active_loans):
             target_id = active_loans[int(target_id) - 1]["loan_id"]
@@ -697,7 +743,8 @@ def library_requests(*, cancel_id: str = "", cancel_type: str = "hold") -> dict[
             method="POST",
             body={"id": cancel_id, "type": cancel_type},
         )
-        return {"ok": True, "cancelled_id": cancel_id, "response": res}
+        ok_cancel = str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000"
+        return {"ok": ok_cancel, "cancelled_id": cancel_id, "response": res}
 
     res = auth.authed_primo_call("myaccount/requests?lang=ko_KR&vid=82SNU")
     data = res.get("data", {}) or {}
@@ -718,11 +765,14 @@ def library_requests(*, cancel_id: str = "", cancel_type: str = "hold") -> dict[
 
 
 def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
+    """Strict hold inspection & request on an exact library record_id."""
     auth.get_user_jwt(force_refresh=False)
-    rec = fetch_record_by_id(record_id)
+    rec = fetch_record_by_id(record_id, strict=True)
     if not rec:
-        raise RuntimeError(f"도서 '{record_id}'를 찾지 못했어.")
-    browser = get_browser_adapter(headless=True)
+        raise RuntimeError(f"정확히 일치하는 도서 ID '{record_id}'를 찾지 못했어.")
+
+    before_holds = len((library_requests().get("requests") or {}).get("holds") or [])
+    browser = get_browser_adapter(headless=True, keep_alive=False)
     try:
         browser.load_state(paths.browser_state_file())
         browser.open_url(rec["url"], wait_sec=4.0)
@@ -733,10 +783,12 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
           for (const d of docs) {
             for (const el of d.querySelectorAll('button, a, input[type="submit"]')) {
               const t = (el.innerText || el.value || '').trim();
-              if (/예약|신청|Request|Hold/i.test(t)) found.push(t);
+              if (/^(도서\s*)?예약(하기|\s*신청)?$|^Hold$|^Request$/i.test(t) && el.offsetParent !== null) {
+                found.push(t);
+              }
             }
           }
-          return JSON.stringify(found.slice(0, 20));
+          return JSON.stringify(found.slice(0, 10));
         })()
         """
         btns_raw = browser.eval_js(js_probe.strip())
@@ -745,35 +797,64 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
             return {
                 "ok": True,
                 "submitted": False,
+                "holdable": bool(buttons),
                 "record_id": rec["record_id"],
                 "title": rec["title"],
                 "holdings": rec["holdings"],
-                "detected_buttons": buttons,
+                "detected_hold_buttons": buttons,
             }
-        js_click = r"""
+        if not buttons:
+            return {
+                "ok": False,
+                "submitted": False,
+                "record_id": rec["record_id"],
+                "title": rec["title"],
+                "message": "예약 가능한 버튼이 표시되지 않아(현재 서가에 대출 가능한 권수가 있거나 예약 대상 도서가 아님).",
+            }
+
+        js_open_form = r"""
         (() => {
           const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
           for (const d of docs) {
-            const btn = Array.from(d.querySelectorAll('button, a, input[type="submit"]')).find(e => /예약|Request|Hold/i.test((e.innerText || e.value || '').trim()));
-            if (btn) { btn.click(); return 'clicked:' + (btn.innerText || btn.value || '').trim(); }
+            const btn = Array.from(d.querySelectorAll('button, a, input[type="submit"]')).find(
+              e => /^(도서\s*)?예약(하기|\s*신청)?$|^Hold$|^Request$/i.test((e.innerText || e.value || '').trim()) && e.offsetParent !== null
+            );
+            if (btn) { btn.click(); return (btn.innerText || btn.value || '').trim(); }
           }
-          return 'not_found';
+          return '';
         })()
         """
-        step1 = browser.eval_js(js_click.strip())
+        step1 = str(browser.eval_js(js_open_form.strip()) or "")
         time.sleep(2.5)
-        step2 = browser.eval_js(js_click.strip())
+        js_confirm = r"""
+        (() => {
+          const docs = [document, ...Array.from(document.querySelectorAll('iframe')).map(f => { try { return f.contentDocument; } catch { return null; } }).filter(Boolean)];
+          for (const d of docs) {
+            const btn = Array.from(d.querySelectorAll('button[type="submit"], input[type="submit"], button.md-primary')).find(
+              e => /예약|신청|제출|Send|Submit|Request/i.test((e.innerText || e.value || '').trim()) && e.offsetParent !== null
+            );
+            if (btn) { btn.click(); return (btn.innerText || btn.value || '').trim(); }
+          }
+          return '';
+        })()
+        """
+        step2 = str(browser.eval_js(js_confirm.strip()) or "")
+        time.sleep(2.0)
         browser.save_state(paths.browser_state_file())
-        return {
-            "ok": True,
-            "submitted": True,
-            "record_id": rec["record_id"],
-            "title": rec["title"],
-            "step1": step1,
-            "step2": step2,
-        }
     finally:
         browser.close()
+
+    after_holds = len((library_requests().get("requests") or {}).get("holds") or [])
+    verified = after_holds > before_holds
+    return {
+        "ok": verified,
+        "submitted": verified,
+        "status": "confirmed" if verified else "unverified_check_requests",
+        "record_id": rec["record_id"],
+        "title": rec["title"],
+        "step1_clicked": step1,
+        "step2_clicked": step2,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -786,11 +867,12 @@ def _build_cookie_opener() -> urllib.request.OpenerDirector:
         try:
             st = json.loads(sf.read_text(encoding="utf-8"))
             for c in st.get("cookies") or []:
-                domain = c.get("domain") or ""
-                name = c.get("name") or ""
-                value = c.get("value") or ""
+                domain = str(c.get("domain") or "")
+                name = str(c.get("name") or "")
+                value = str(c.get("value") or "")
                 if not domain or not name:
                     continue
+                is_wildcard = domain.startswith(".")
                 exp = c.get("expires")
                 expires = int(exp) if isinstance(exp, (int, float)) and exp > 0 else None
                 jar.set_cookie(
@@ -801,8 +883,8 @@ def _build_cookie_opener() -> urllib.request.OpenerDirector:
                         port=None,
                         port_specified=False,
                         domain=domain,
-                        domain_specified=True,
-                        domain_initial_dot=domain.startswith("."),
+                        domain_specified=is_wildcard,
+                        domain_initial_dot=is_wildcard,
                         path=c.get("path") or "/",
                         path_specified=True,
                         secure=bool(c.get("secure")),
@@ -816,7 +898,9 @@ def _build_cookie_opener() -> urllib.request.OpenerDirector:
                 )
         except Exception:
             pass
-    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    return urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar), security.SafeRedirectHandler()
+    )
 
 
 def _normalize_known_pdf_url(url: str) -> str:
@@ -844,9 +928,37 @@ def _extract_pdf_candidates_from_html(html: str, base_url: str) -> list[str]:
             if m.startswith("javascript:"):
                 continue
             u = urllib.parse.urljoin(base_url, m.strip())
+            try:
+                security.validate_external_url(u)
+            except Exception:
+                continue
             if u not in candidates:
                 candidates.append(u)
     return candidates
+
+
+def _write_private_bytes_atomic(dest: Path, chunks_iter) -> int:
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".part")
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+        with os.fdopen(fd, "wb") as f:
+            for chunk in chunks_iter:
+                total += len(chunk)
+                if total > MAX_PDF_DOWNLOAD_BYTES:
+                    raise ValueError("PDF 파일 크기가 허용 상한(80 MB)을 초과했어.")
+                f.write(chunk)
+        os.replace(tmp_path, dest)
+        return total
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _try_http_pdf_download(
@@ -856,6 +968,7 @@ def _try_http_pdf_download(
     referer: str = "",
 ) -> tuple[bool, str, str]:
     norm_url = _normalize_known_pdf_url(url)
+    security.validate_external_url(norm_url)
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
         "Accept": "application/pdf,text/html,application/xhtml+xml,*/*;q=0.8",
@@ -865,16 +978,22 @@ def _try_http_pdf_download(
     req = urllib.request.Request(norm_url, headers=headers)
     with opener.open(req, timeout=25) as resp:
         final_u = resp.geturl()
+        cl_hdr = resp.headers.get("Content-Length")
+        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > MAX_PDF_DOWNLOAD_BYTES:
+            raise ValueError("원격 파일 크기가 80 MB 상한을 초과해 다운로드를 중단했어.")
         first_chunk = resp.read(8192)
         if first_chunk.startswith(b"%PDF-") or b"%PDF-" in first_chunk[:1024]:
             idx = first_chunk.find(b"%PDF-")
-            with open(dest, "wb") as f:
-                f.write(first_chunk[idx:])
+
+            def _stream_gen():
+                yield first_chunk[idx:]
                 while True:
                     buf = resp.read(65536)
                     if not buf:
                         break
-                    f.write(buf)
+                    yield buf
+
+            _write_private_bytes_atomic(dest, _stream_gen())
             return (True, final_u, "")
         rest = resp.read(512_000)
         return (False, final_u, (first_chunk + rest).decode("utf-8", "ignore"))
@@ -891,7 +1010,7 @@ def library_download(
     title = resolved["title"]
     short_hash = hashlib.sha1(target.encode("utf-8")).hexdigest()[:8]
     if out_path:
-        dest = Path(out_path).expanduser().resolve()
+        dest = security.validate_cli_pdf_output_path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
     else:
         stem = sanitize_filename(title, fallback=f"snu_{short_hash}")
@@ -918,6 +1037,7 @@ def library_download(
                     "method": "direct_http",
                     "source_url": final_u,
                     "pdf_path": str(dest),
+                    "pdf_filename": dest.name,
                     **meta,
                     "title": title or meta.get("title") or dest.stem,
                 }
@@ -935,6 +1055,7 @@ def library_download(
                             "method": "html_meta_http",
                             "source_url": final_u2,
                             "pdf_path": str(dest),
+                            "pdf_filename": dest.name,
                             **meta,
                             "title": title or meta.get("title") or dest.stem,
                         }
@@ -947,11 +1068,13 @@ def library_download(
             continue
 
     if not found_info:
-        browser = get_browser_adapter(headless=True)
+        browser = get_browser_adapter(headless=True, keep_alive=False)
         try:
             browser.load_state(paths.browser_state_file())
             for bu in (resolved["access_urls"] or resolved["direct_urls"])[:3]:
-                browser.open_url(_normalize_known_pdf_url(bu), wait_sec=3.5)
+                norm_bu = _normalize_known_pdf_url(bu)
+                security.validate_external_url(norm_bu)
+                browser.open_url(norm_bu, wait_sec=3.5)
                 cur_url = browser.get_url()
                 if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
                     raise auth.AuthRequiredError(
@@ -984,6 +1107,10 @@ def library_download(
 
                 for cand in candidates:
                     try:
+                        security.validate_external_url(cand)
+                    except Exception:
+                        continue
+                    try:
                         ok3, final_u3, _ = _try_http_pdf_download(opener, cand, dest, referer=cur_url)
                         if ok3:
                             meta = pdf.get_pdf_info(dest)
@@ -992,6 +1119,7 @@ def library_download(
                                 "method": "browser_session_http",
                                 "source_url": final_u3,
                                 "pdf_path": str(dest),
+                                "pdf_filename": dest.name,
                                 **meta,
                                 "title": title or meta.get("title") or dest.stem,
                             }
@@ -1003,6 +1131,8 @@ def library_download(
                     (async () => {{
                       try {{
                         const r = await fetch({json.dumps(cand)}, {{ credentials: 'include' }});
+                        const cl = parseInt(r.headers.get('content-length') || '0', 10);
+                        if (cl > 20 * 1024 * 1024) return '';
                         const buf = await r.arrayBuffer();
                         if (buf.byteLength < 8 || buf.byteLength > 20 * 1024 * 1024) return '';
                         const bytes = new Uint8Array(buf);
@@ -1018,13 +1148,14 @@ def library_download(
                     if isinstance(b64_str, str) and len(b64_str) > 20:
                         raw_bytes = base64.b64decode(b64_str)
                         if raw_bytes.startswith(b"%PDF-"):
-                            dest.write_bytes(raw_bytes)
+                            _write_private_bytes_atomic(dest, [raw_bytes])
                             meta = pdf.get_pdf_info(dest)
                             found_info = {
                                 "ok": True,
                                 "method": "browser_inpage_fetch",
                                 "source_url": cand,
                                 "pdf_path": str(dest),
+                                "pdf_filename": dest.name,
                                 **meta,
                                 "title": title or meta.get("title") or dest.stem,
                             }
@@ -1040,30 +1171,34 @@ def library_download(
             "웹 전용 열람기 자료라면 `library_web_view`(`snu library web-view`)를 사용해 봐!"
         )
 
-    if discord_channel and found_info["size_bytes"] <= 10 * 1024 * 1024:
+    if discord_channel:
         msg = message or f"📄 **{found_info['title']}** ({found_info.get('pages') or '?'}쪽, {found_info['size_mb']} MB)"
-        deliv = delivery.send_to_discord_if_requested(
+        found_info["discord_delivery"] = delivery.send_to_discord_if_requested(
             channel_id=discord_channel, message=msg, files=[dest]
         )
-        found_info["discord_delivery"] = deliv
 
     return found_info
 
 
-def _resolve_local_or_download_pdf(target: str) -> tuple[Path, str, dict[str, Any]]:
-    cand = Path(target).expanduser()
-    if cand.exists() and cand.is_file():
-        p = cand.resolve()
-        meta = pdf.get_pdf_info(p)
-        return p, (meta.get("title") or p.stem), meta
+def _resolve_local_or_download_pdf(
+    target: str, *, allow_arbitrary_local: bool = False
+) -> tuple[Path, str, dict[str, Any]]:
+    local_p = security.resolve_pdf_input_target(
+        target, allow_arbitrary_local=allow_arbitrary_local
+    )
+    if local_p is not None:
+        meta = pdf.get_pdf_info(local_p)
+        return local_p, (meta.get("title") or local_p.stem), meta
     dl = library_download(target)
     p = Path(dl["pdf_path"])
     return p, dl["title"], pdf.get_pdf_info(p)
 
 
-def parse_page_spec(spec: str, max_pages: int | None) -> list[int]:
+def parse_page_spec(spec: str, max_pages: int | None, max_items: int = 10) -> list[int]:
     pages: list[int] = []
-    for part in spec.split(","):
+    for part in (spec or "").split(","):
+        if len(pages) >= max_items:
+            break
         part = part.strip()
         if not part:
             continue
@@ -1073,27 +1208,37 @@ def parse_page_spec(spec: str, max_pages: int | None) -> list[int]:
             end = int(b)
             if max_pages:
                 end = min(end, max_pages)
+            if end < start:
+                continue
             for p in range(start, end + 1):
                 if p not in pages:
                     pages.append(p)
+                    if len(pages) >= max_items:
+                        break
         else:
             p = max(1, int(part))
             if (not max_pages or p <= max_pages) and p not in pages:
                 pages.append(p)
-    return pages[:10]
+    return pages[:max_items]
 
 
 def library_pdf_toc(
-    target: str, *, keyword: str = "", scan_pages: int = 25
+    target: str,
+    *,
+    keyword: str = "",
+    scan_pages: int = 25,
+    allow_arbitrary_local: bool = False,
 ) -> dict[str, Any]:
-    """긴 논문·학위논문·전자책 PDF의 목차(장·절) 추출 및 본문 키워드 등장 쪽수 검색."""
-    pdf_path, title, _ = _resolve_local_or_download_pdf(target)
+    pdf_path, title, _ = _resolve_local_or_download_pdf(
+        target, allow_arbitrary_local=allow_arbitrary_local
+    )
     toc_data = pdf.extract_toc_and_search(
         pdf_path, keyword=keyword, scan_pages=scan_pages
     )
     return {
         "ok": True,
         "title": title,
+        "pdf_filename": pdf_path.name,
         "pdf_path": str(pdf_path),
         **toc_data,
     }
@@ -1110,31 +1255,44 @@ def library_pdf_view(
     out_dir: str = "",
     discord_channel: str = "",
     message: str = "",
+    allow_arbitrary_local: bool = False,
 ) -> dict[str, Any]:
-    pdf_path, title, meta = _resolve_local_or_download_pdf(target)
+    pdf_path, title, meta = _resolve_local_or_download_pdf(
+        target, allow_arbitrary_local=allow_arbitrary_local
+    )
     total_pages = meta.get("pages")
     page_list = parse_page_spec(pages, total_pages)
     if not page_list:
-        raise RuntimeError(f"요청한 페이지({pages})가 총 페이지({total_pages}) 범위를 벗어났어.")
+        raise security.InputValidationError(
+            f"요청한 페이지({pages})가 총 페이지({total_pages}) 범위를 벗어났어."
+        )
 
     short_hash = hashlib.sha1(str(pdf_path).encode("utf-8")).hexdigest()[:8]
-    dest_dir = Path(out_dir).expanduser().resolve() if out_dir else (paths.views_dir() / f"pdf_{short_hash}")
+    dest_dir = (
+        Path(out_dir).expanduser().resolve()
+        if (out_dir and allow_arbitrary_local)
+        else (paths.views_dir() / f"pdf_{short_hash}")
+    )
     image_paths: list[Path] = []
     if include_images:
         image_paths = pdf.render_pdf_pages(pdf_path, page_list, dest_dir, dpi=dpi)
 
     extracted = ""
     if include_text:
-        extracted = pdf.extract_pdf_text(pdf_path, min(page_list), max(page_list))
+        extracted = pdf.extract_pdf_pages_text(pdf_path, page_list)
 
+    clamped_chars = max(200, min(int(max_chars), 50000))
     out: dict[str, Any] = {
         "ok": True,
         "title": title,
+        "pdf_filename": pdf_path.name,
         "pdf_path": str(pdf_path),
         "total_pages": total_pages,
         "rendered_pages": page_list,
+        "capabilities": meta.get("capabilities"),
         "images": [str(p) for p in image_paths],
-        "text": extracted[:max_chars],
+        "text": extracted[:clamped_chars],
+        "text_truncated": len(extracted) > clamped_chars,
     }
 
     if discord_channel and image_paths:
@@ -1158,6 +1316,7 @@ def library_web_view(
     user_id: str = "",
     discord_channel: str = "",
     message: str = "",
+    allow_arbitrary_local: bool = False,
 ) -> dict[str, Any]:
     title = ""
     target_url = ""
@@ -1167,7 +1326,8 @@ def library_web_view(
         urls = resolved["access_urls"] or resolved["direct_urls"]
         target_url = urls[0]
 
-    browser = get_browser_adapter(headless=(action != "card"))
+    # Keep browser session alive across `open -> next -> prev` calls!
+    browser = get_browser_adapter(headless=(action != "card"), keep_alive=True)
     try:
         browser.load_state(paths.browser_state_file())
         if action == "card":
@@ -1182,6 +1342,10 @@ def library_web_view(
             browser.open_url(target_url, wait_sec=3.5)
 
         cur_url = browser.get_url()
+        if not cur_url or cur_url == "about:blank":
+            raise security.InputValidationError(
+                "현재 열려 있는 웹 열람기 탭이 없어. 먼저 `action='open'`과 자료 ID/URL을 지정해 열어 줘."
+            )
         if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
             raise auth.AuthRequiredError(
                 "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login`을 먼저 진행해 줘."
@@ -1195,16 +1359,18 @@ def library_web_view(
           return docs.map(d => (d.body ? d.body.innerText : '')).filter(Boolean).join('\n\n').trim();
         })()
         """
+        clamped_chars = max(200, min(int(max_chars), 50000))
         if action == "text":
-            txt = str(browser.eval_js(js_txt.strip()) or "")[:max_chars]
+            txt = str(browser.eval_js(js_txt.strip()) or "")[:clamped_chars]
             browser.save_state(paths.browser_state_file())
             return {"ok": True, "title": title, "url": cur_url, "text": txt}
 
-        n_shots = max(1, min(count, 10))
+        n_shots = max(1, min(int(count), 10))
+        clamped_wait = max(100, min(int(wait_ms), 10000))
         dest_dir = (
             Path(out_dir).expanduser().resolve()
-            if out_dir
-            else (paths.views_dir() / f"web_{int(time.time())}")
+            if (out_dir and allow_arbitrary_local)
+            else (paths.views_dir() / f"web_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}")
         )
         dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1250,12 +1416,12 @@ def library_web_view(
         for idx in range(1, n_shots + 1):
             if (idx == 1 and action in ("next", "prev")) or idx > 1:
                 _advance()
-                time.sleep(wait_ms / 1000.0)
+                time.sleep(clamped_wait / 1000.0)
             sp = dest_dir / f"shot_{idx:02d}.png"
             if browser.screenshot(sp):
                 shots.append(sp)
 
-        txt_preview = str(browser.eval_js(js_txt.strip()) or "")[: min(max_chars, 2500)]
+        txt_preview = str(browser.eval_js(js_txt.strip()) or "")[: min(clamped_chars, 2500)]
         browser.save_state(paths.browser_state_file())
 
         out: dict[str, Any] = {

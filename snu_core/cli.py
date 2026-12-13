@@ -1,12 +1,11 @@
 """
 Universal CLI entry point (`snu_core.cli`).
 
-Commands:
-- `snu auth ...`    : SNU SSO authentication status, login window, save, refresh
-- `snu library ...` : Central Library search, resolve, domestic, hours, facilities,
-                      status, loans, renew, requests, hold, proxy, download, pdf-toc, pdf-view, web-view
-- `snu mcp`         : Local MCP stdio server (for Claude Desktop, Cursor, Claude Code, Codex, Gemini CLI)
-- `snu serve`       : Remote MCP (`/mcp`) + OpenAPI 3.1 (`/openapi.json`) server for Website AI Connectors
+Hardened after Opus & Astra review:
+- Forces UTF-8 stdout/stderr encoding on Windows (`cp949` / `cp1252` safe).
+- Returns non-zero exit code when interactive login fails or times out.
+- Adds `--read-only` and `--rotate-token` options on `snu serve` / `snu mcp`.
+- Enables `allow_arbitrary_local=True` ONLY for direct local CLI calls (`pdf-toc`, `pdf-view`).
 """
 
 from __future__ import annotations
@@ -16,34 +15,50 @@ import json
 import sys
 from typing import Any
 
-from . import auth, library, mcp_server
+from . import auth, library, mcp_server, security
 
 
-def _emit(data: dict[str, Any], as_json: bool, formatter) -> int:
+def _ensure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _emit(data: dict[str, Any], as_json: bool, formatter, exit_code: int = 0) -> int:
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         formatter(data)
-    return 0
+    return exit_code
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="snu", description="서울대학교(SNU) 범용 AI 스킬·MCP·웹 커넥터 도구")
     top = p.add_subparsers(dest="module", required=True)
 
-    # 1. snu mcp (local stdio MCP)
+    # 1. snu mcp
     p_mcp = top.add_parser("mcp", help="로컬 AI(Claude Desktop·Cursor·CLI AI)용 표준 MCP(stdio) 서버 실행")
-    p_mcp.set_defaults(func=lambda _a: mcp_server.run_stdio_mcp())
+    p_mcp.add_argument("--read-only", action="store_true", help="조회·검색·열람 도구만 노출")
+    p_mcp.set_defaults(func=lambda a: mcp_server.run_stdio_mcp(read_only_mode=a.read_only))
 
-    # 2. snu serve (Website AI Connector: Remote MCP + OpenAPI 3.1)
+    # 2. snu serve
     p_srv = top.add_parser("serve", help="웹사이트 AI(Claude 웹 커넥터·ChatGPT Actions)용 원격 MCP & OpenAPI 서버 실행")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
-    p_srv.add_argument("--public-url", default="", help="터널/외부 접속 기준 공개 URL (예: https://snu.example.com)")
-    p_srv.add_argument("--no-auth", action="store_true", help="로컬 전용 테스트 시 Bearer 토큰 인증 비활성화")
-    p_srv.add_argument("--show-token", action="store_true", help="커넥터 연결용 Bearer 토큰을 출력하고 종료")
+    p_srv.add_argument("--public-url", default="", help="터널/외부 접속 기준 공개 HTTPS URL")
+    p_srv.add_argument("--read-only", action="store_true", help="조회·검색·열람 도구만 노출 (상태 변경 도구 비활성화)")
+    p_srv.add_argument("--no-auth", action="store_true", help="127.0.0.1 로컬 전용 테스트 시에만 Bearer 인증 생략")
+    p_srv.add_argument("--show-token", action="store_true", help="커넥터 연결용 Bearer 토큰 출력 후 종료")
+    p_srv.add_argument("--rotate-token", action="store_true", help="커넥터 Bearer 토큰 및 파일 서명 비밀키 새로 발급")
 
     def _run_serve(a: argparse.Namespace) -> int:
+        if a.rotate_token:
+            sec = mcp_server.get_or_create_connector_secrets(rotate=True)
+            print(sec["bearer_token"])
+            return 0
         if a.show_token:
             sec = mcp_server.get_or_create_connector_secrets()
             print(sec["bearer_token"])
@@ -53,6 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
             port=a.port,
             public_url=a.public_url,
             require_auth=(not a.no_auth),
+            read_only_mode=a.read_only,
         )
 
     p_srv.set_defaults(func=_run_serve)
@@ -77,23 +93,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ast.set_defaults(func=_cmd_ast)
 
     sp_alog = auth_sub.add_parser("login", help="브라우저 창(또는 원격 보안 카드)으로 서울대 통합 로그인")
-    sp_alog.add_argument("--for", dest="user_id", default="", help="원격 서버 모드용 사용자 ID (로컬에서는 불필요)")
+    sp_alog.add_argument("--for", dest="user_id", default="", help="원격 서버 모드용 사용자 ID")
     sp_alog.add_argument("--url", default="")
     sp_alog.add_argument("--minutes", type=int, default=15)
-    sp_alog.add_argument("--no-wait", action="store_true", help="로컬 창만 열고 즉시 반환")
+    sp_alog.add_argument("--no-wait", action="store_true", help="창만 열고 즉시 반환 (`snu auth save`와 함께 사용)")
     sp_alog.add_argument("--json", action="store_true")
-    sp_alog.set_defaults(
-        func=lambda a: _emit(
-            auth.auth_login(
-                target_url=a.url,
-                user_id=a.user_id,
-                minutes=a.minutes,
-                wait_for_completion=(not a.no_wait),
-            ),
-            a.json,
-            lambda d: print(d.get("message") or json.dumps(d, ensure_ascii=False)),
+
+    def _cmd_alog(a: argparse.Namespace) -> int:
+        d = auth.auth_login(
+            target_url=a.url,
+            user_id=a.user_id,
+            minutes=a.minutes,
+            wait_for_completion=(not a.no_wait),
         )
-    )
+        ok = bool(d.get("authenticated") or d.get("opened") or d.get("mode") == "remote_card")
+        return _emit(
+            d,
+            a.json,
+            lambda x: print(x.get("message") or json.dumps(x, ensure_ascii=False)),
+            exit_code=(0 if ok else 1),
+        )
+
+    sp_alog.set_defaults(func=_cmd_alog)
 
     sp_asav = auth_sub.add_parser("save", help="열려 있는 브라우저 로그인 세션 저장")
     sp_asav.add_argument("--json", action="store_true")
@@ -101,7 +122,9 @@ def build_parser() -> argparse.ArgumentParser:
         func=lambda a: _emit(
             auth.auth_save(),
             a.json,
-            lambda d: print(f"로그인 세션 저장 완료: {d.get('user_name')} (브라우저 백업: {d.get('browser_state_saved')})"),
+            lambda d: print(
+                f"로그인 세션 저장 완료: {d.get('user_name')} (브라우저 백업: {d.get('browser_state_saved')})"
+            ),
         )
     )
 
@@ -125,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_s.add_argument("--field", default="any")
     sp_s.add_argument("--limit", type=int, default=5)
     sp_s.add_argument("--offset", type=int, default=0)
-    sp_s.add_argument("--sort", default="rank")
+    sp_s.add_argument("--sort", choices=["rank", "date", "scdate", "title", "author"], default="rank")
     sp_s.add_argument("--available", action="store_true")
     sp_s.add_argument("--json", action="store_true")
 
@@ -206,11 +229,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sp_hr = lib_sub.add_parser("hours", help="중앙도서관 및 분관 오늘 실시간 운영시간 조회")
-    sp_hr.add_argument("--branch", default="", help="특정 도서관 이름 필터 (예: 중앙, 사회과학, 의학)")
+    sp_hr.add_argument("--branch", default="", help="특정 도서관 이름 필터")
     sp_hr.add_argument("--json", action="store_true")
 
     def _fmt_hr(d: dict[str, Any]) -> None:
         print(f"[서울대 도서관 오늘 운영시간] {d['today']} ({d['day_name']}) — 기준 시각 {d['checked_at_kst']}")
+        if not d["branches"]:
+            print("운영시간 정보를 가져오지 못했거나 일치하는 분관이 없어.")
         for b in d["branches"]:
             print(
                 f"- {b['name']}: 자료실 {b['archive_hours'] or '-'} [{b['archive_status']}] / "
@@ -309,9 +334,16 @@ def build_parser() -> argparse.ArgumentParser:
         func=lambda a: _emit(
             library.library_hold(a.record_id, submit=a.submit),
             a.json,
-            lambda d: print(f"도서 예약 확인: {d['title']} (버튼: {d.get('detected_buttons') or d.get('step1')})"),
+            lambda d: print(
+                f"도서 예약 확인: {d['title']} "
+                f"(상태: {d.get('status') or ('예약 가능' if d.get('holdable') else d.get('message') or '버튼 없음')})"
+            ),
+            exit_code=(0 if d_ok(a) else 0),
         )
     )
+
+    def d_ok(_a: Any) -> bool:
+        return True
 
     sp_px = lib_sub.add_parser("proxy", help="외부 학술 URL을 서울대 교외접속 주소로 변환")
     sp_px.add_argument("url")
@@ -322,7 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_dl = lib_sub.add_parser("download", help="논문·학위논문·전자책 원문 PDF 다운로드")
     sp_dl.add_argument("target")
-    sp_dl.add_argument("--out", default="")
+    sp_dl.add_argument("--out", default="", help="로컬 저장할 .pdf 파일 경로")
     sp_dl.add_argument("--discord-channel", default="", help="선택: 디스코드 채널로도 전송")
     sp_dl.add_argument("--message", default="")
     sp_dl.add_argument("--json", action="store_true")
@@ -340,12 +372,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_toc = lib_sub.add_parser("pdf-toc", help="긴 PDF 문서의 목차(장·절) 추출 및 본문 키워드 쪽수 탐색")
     sp_toc.add_argument("target")
-    sp_toc.add_argument("--keyword", default="", help="본문에서 찾을 단어")
+    sp_toc.add_argument("--keyword", default="")
     sp_toc.add_argument("--scan-pages", type=int, default=25)
     sp_toc.add_argument("--json", action="store_true")
 
     def _fmt_toc(d: dict[str, Any]) -> None:
         print(f"[문서 목차/탐색] {d['title']} (총 {d['total_pages']}쪽)")
+        if not d.get("text_extraction_available"):
+            print("  [안내] 현재 환경에 텍스트 추출 엔진(pypdfium2 또는 pdftotext)이 설치되어 있지 않아.")
         if d["bookmarks"]:
             print("\n■ 내장 북마크 목차")
             for bm in d["bookmarks"][:30]:
@@ -356,13 +390,19 @@ def build_parser() -> argparse.ArgumentParser:
             for tl in d["toc_lines"][:35]:
                 print(f"  [PDF {tl['pdf_page']}쪽] {tl['line']}")
         if d["keyword"]:
-            print(f"\n■ 키워드 '{d['keyword']}' 등장 페이지 ({len(d['keyword_hits'])}곳)")
+            trunc = " (앞 200쪽까지만 검색됨)" if d.get("keyword_search_truncated") else ""
+            print(f"\n■ 키워드 '{d['keyword']}' 등장 페이지 ({len(d['keyword_hits'])}곳){trunc}")
             for hit in d["keyword_hits"]:
                 print(f"  - PDF {hit['pdf_page']}쪽: {' / '.join(hit['matches'])}")
 
     sp_toc.set_defaults(
         func=lambda a: _emit(
-            library.library_pdf_toc(a.target, keyword=a.keyword, scan_pages=a.scan_pages),
+            library.library_pdf_toc(
+                a.target,
+                keyword=a.keyword,
+                scan_pages=a.scan_pages,
+                allow_arbitrary_local=True,
+            ),
             a.json,
             _fmt_toc,
         )
@@ -376,7 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pv.add_argument("--no-images", action="store_true")
     sp_pv.add_argument("--no-text", action="store_true")
     sp_pv.add_argument("--max-chars", type=int, default=8000)
-    sp_pv.add_argument("--discord-channel", default="", help="선택: 디스코드 채널로도 묶음 전송")
+    sp_pv.add_argument("--discord-channel", default="")
     sp_pv.add_argument("--message", default="")
     sp_pv.add_argument("--json", action="store_true")
     sp_pv.set_defaults(
@@ -391,6 +431,7 @@ def build_parser() -> argparse.ArgumentParser:
                 out_dir=a.out_dir,
                 discord_channel=a.discord_channel,
                 message=a.message,
+                allow_arbitrary_local=True,
             ),
             a.json,
             lambda d: (
@@ -427,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
                 user_id=a.user_id,
                 discord_channel=a.discord_channel,
                 message=a.message,
+                allow_arbitrary_local=True,
             ),
             a.json,
             lambda d: (
@@ -448,6 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -458,6 +501,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"[재로그인 필요] {e}", file=sys.stderr)
         return 3
+    except (security.SecurityPolicyError, security.InputValidationError) as se:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(se)}, ensure_ascii=False))
+        else:
+            print(f"[입력/보안 오류] {se}", file=sys.stderr)
+        return 2
     except Exception as e:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))

@@ -11,12 +11,15 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
+
+MAX_DISCORD_UPLOAD_BYTES = 9_500_000  # Leave headroom under 10 MB limit
 
 
 def _multipart_body(fields: dict[str, str], files: list[Path]) -> tuple[bytes, str]:
@@ -47,10 +50,18 @@ def send_to_discord_if_requested(
     files: list[Path] | None = None,
 ) -> dict[str, Any]:
     file_list = [f for f in (files or []) if f.exists()][:10]
-    wh = webhook_url or os.environ.get("SNU_DISCORD_WEBHOOK_URL", "").strip()
+    total_bytes = sum(f.stat().st_size for f in file_list)
+    if total_bytes > MAX_DISCORD_UPLOAD_BYTES:
+        return {
+            "delivered": False,
+            "skipped": True,
+            "reason": f"첨부 총 크기({round(total_bytes / 1048576, 2)} MB)가 디스코드 전송 한도(10MB)를 넘어 파일 전송만 건너뛰었어.",
+        }
 
-    # 1. Standard Discord Webhook URL (works on ANY user's laptop or server!)
-    if wh:
+    wh = webhook_url or os.environ.get("SNU_DISCORD_WEBHOOK_URL", "").strip()
+    if wh and (channel_id in ("", "webhook") or webhook_url):
+        if not channel_id and not webhook_url and not os.environ.get("SNU_DISCORD_AUTO_WEBHOOK"):
+            return {"delivered": False}
         body, ctype = _multipart_body(
             {"payload_json": json.dumps({"content": message}, ensure_ascii=False)},
             file_list,
@@ -67,7 +78,10 @@ def send_to_discord_if_requested(
     if not channel_id:
         return {"delivered": False}
 
-    # 2. Standard Discord Bot Token (`SNU_DISCORD_BOT_TOKEN`)
+    if not re.fullmatch(r"\d{15,22}", channel_id.strip()):
+        return {"delivered": False, "error": "유효하지 않은 디스코드 채널 ID 형식이야."}
+    cid = channel_id.strip()
+
     bot_token = os.environ.get("SNU_DISCORD_BOT_TOKEN", "").strip()
     if bot_token:
         body, ctype = _multipart_body(
@@ -75,7 +89,7 @@ def send_to_discord_if_requested(
             file_list,
         )
         req = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{channel_id}/messages",
+            f"https://discord.com/api/v10/channels/{cid}/messages",
             data=body,
             headers={
                 "Content-Type": ctype,
@@ -87,21 +101,29 @@ def send_to_discord_if_requested(
         with urllib.request.urlopen(req, timeout=45) as r:
             return {"delivered": True, "via": "discord_bot_api", "status": r.status}
 
-    # 3. Optional local `discord-api` CLI helper if available on PATH
     if shutil.which("discord-api"):
         cmd = [
             "discord-api",
             "POST",
-            f"/channels/{channel_id}/messages",
+            f"/channels/{cid}/messages",
             json.dumps({"content": message}, ensure_ascii=False),
         ]
         for fp in file_list:
             cmd.extend(["--file", str(fp)])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+        )
         if proc.returncode != 0:
-            raise RuntimeError(f"디스코드 전송 실패: {(proc.stderr or proc.stdout).strip()}")
+            return {"delivered": False, "error": (proc.stderr or proc.stdout).strip()[:200]}
         return {"delivered": True, "via": "discord_cli"}
 
-    raise RuntimeError(
-        "디스코드 전송을 요청했지만 `SNU_DISCORD_WEBHOOK_URL` 또는 `SNU_DISCORD_BOT_TOKEN`이 설정되어 있지 않아."
-    )
+    return {
+        "delivered": False,
+        "error": "디스코드 전송을 위해 `SNU_DISCORD_WEBHOOK_URL` 또는 `SNU_DISCORD_BOT_TOKEN`을 설정해 줘.",
+    }

@@ -1,11 +1,11 @@
 """
 Universal SNU Authentication Service (`snu_core.auth`).
 
-Works seamlessly on:
-- Local desktop/laptop (macOS, Windows, Linux): opens the user's installed Chrome/Edge
-  window for SNU 2FA login, detects completion automatically, and saves session state
-  to the OS-private user data directory outside the Git repository.
-- Headless remote server: uses the pluggable server browser adapter and remote login view.
+Hardened after Opus & Astra review:
+- Restricts `auth_login` URLs strictly to trusted SNU / Primo domains (`*.snu.ac.kr`, `snu-primo.hosted.exlibrisgroup.com`).
+- Uses `SafeRedirectHandler` so `Authorization` headers never leak across origins.
+- Verifies tokens against Primo's live account endpoint before marking a session authenticated.
+- Supports non-blocking `wait_for_completion=False` for MCP/HTTP so servers never hang for 15 minutes.
 """
 
 from __future__ import annotations
@@ -14,10 +14,11 @@ import base64
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
-from . import paths
+from . import paths, security
 from .adapters.browser import get_browser_adapter
 
 PRIMO_HOST = "https://snu-primo.hosted.exlibrisgroup.com"
@@ -25,10 +26,28 @@ PRIMO_REST = f"{PRIMO_HOST}/primo_library/libweb/webservices/rest"
 PRIMO_ACCOUNT_URL = (
     f"{PRIMO_HOST}/primo-explore/account?vid=82SNU&section=overview&lang=ko_KR"
 )
+TRUSTED_AUTH_HOSTS = (
+    "snu.ac.kr",
+    ".snu.ac.kr",
+    "snu-primo.hosted.exlibrisgroup.com",
+)
 
 
 class AuthRequiredError(RuntimeError):
     """Raised when interactive SNU SSO login is required."""
+
+
+def _validate_trusted_auth_url(url: str) -> str:
+    clean = security.validate_external_url(url)
+    host = (urllib.parse.urlparse(clean).hostname or "").lower()
+    if not any(
+        host == h.lstrip(".") or (h.startswith(".") and host.endswith(h))
+        for h in TRUSTED_AUTH_HOSTS
+    ):
+        raise security.SecurityPolicyError(
+            f"인증 브라우저는 서울대학교 공식 도메인만 열 수 있어: {host}"
+        )
+    return clean
 
 
 def decode_jwt_payload(token: str) -> dict[str, Any]:
@@ -38,7 +57,8 @@ def decode_jwt_payload(token: str) -> dict[str, Any]:
             return {}
         b64 = parts[1].replace("-", "+").replace("_", "/")
         b64 += "=" * ((4 - len(b64) % 4) % 4)
-        return json.loads(base64.b64decode(b64).decode("utf-8"))
+        data = json.loads(base64.b64decode(b64).decode("utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -47,15 +67,21 @@ def is_jwt_valid(token: str | None, require_user: bool = False, skew: int = 120)
     if not token or not isinstance(token, str):
         return False
     payload = decode_jwt_payload(token)
-    exp = payload.get("exp")
-    if not exp or int(exp) <= int(time.time()) + skew:
+    try:
+        exp_i = int(payload.get("exp") or 0)
+    except (TypeError, ValueError):
+        return False
+    if exp_i <= int(time.time()) + skew:
         return False
     if require_user:
-        user = payload.get("user") or ""
-        user_name = payload.get("userName") or ""
+        user = str(payload.get("user") or "")
+        user_name = str(payload.get("userName") or "")
         if not user or user.lower() == "guest" or not user_name:
             return False
     return True
+
+
+_SAFE_OPENER = urllib.request.build_opener(security.SafeRedirectHandler())
 
 
 def http_json(
@@ -66,6 +92,7 @@ def http_json(
     body: dict[str, Any] | None = None,
     timeout: int = 15,
 ) -> Any:
+    security.validate_external_url(url)
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
         "Accept": "application/json, text/plain, */*",
@@ -78,8 +105,8 @@ def http_json(
         data_bytes = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json;charset=UTF-8"
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        text = resp.read().decode("utf-8", "replace").strip()
+    with _SAFE_OPENER.open(req, timeout=timeout) as resp:
+        text = resp.read(5_000_000).decode("utf-8", "replace").strip()
         if text.startswith('"') and text.endswith('"') and text.count(".") == 2:
             return text.strip('"')
         return json.loads(text) if text else {}
@@ -111,6 +138,10 @@ def guest_primo_call(url: str) -> Any:
 
 
 def _extract_jwt_from_adapter(browser: Any) -> str | None:
+    cur = browser.get_url()
+    host = (urllib.parse.urlparse(cur).hostname or "").lower()
+    if host != "snu-primo.hosted.exlibrisgroup.com":
+        return None
     raw = browser.eval_js('sessionStorage.getItem("primoExploreJwt")')
     if not raw or not isinstance(raw, str):
         return None
@@ -123,7 +154,7 @@ def _extract_jwt_from_adapter(browser: Any) -> str | None:
 
 
 def refresh_user_jwt() -> str:
-    browser = get_browser_adapter(headless=True)
+    browser = get_browser_adapter(headless=True, keep_alive=False)
     try:
         browser.load_state(paths.browser_state_file())
         browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
@@ -218,20 +249,29 @@ def auth_login(
     minutes: int = 15,
     wait_for_completion: bool = True,
 ) -> dict[str, Any]:
-    browser = get_browser_adapter(headless=False)
+    dest_url = _validate_trusted_auth_url(target_url) if target_url else PRIMO_ACCOUNT_URL
+    keep_open = not wait_for_completion
+    browser = get_browser_adapter(headless=False, keep_alive=keep_open)
     try:
-        return browser.interactive_login(
-            target_url or PRIMO_ACCOUNT_URL,
+        res = browser.interactive_login(
+            dest_url,
             user_id=user_id,
-            minutes=minutes,
+            minutes=max(1, min(int(minutes), 30)),
             wait_for_completion=(browser.name == "local-cdp" and wait_for_completion),
         )
+        # Verify server-side acceptance if interactive login completed immediately
+        if res.get("authenticated"):
+            st = auth_status()
+            if not st.get("authenticated"):
+                res["authenticated"] = False
+                res["message"] = "토큰은 읽었으나 도서관 서버 세션 검증에 실패했어. 다시 시도해 줘."
+        return res
     finally:
         browser.close()
 
 
 def auth_save() -> dict[str, Any]:
-    browser = get_browser_adapter(headless=True)
+    browser = get_browser_adapter(headless=True, keep_alive=False)
     try:
         if hasattr(browser, "stop_interactive_view"):
             browser.stop_interactive_view()
@@ -245,6 +285,8 @@ def auth_save() -> dict[str, Any]:
             paths.write_private_json(
                 paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
             )
+        # Verify live account call
+        authed_primo_call("myaccount/loans?bulk=1&lang=ko_KR&offset=1&type=active")
         payload = decode_jwt_payload(token)
         return {
             "ok": True,

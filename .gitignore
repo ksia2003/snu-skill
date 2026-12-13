@@ -2,6 +2,10 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.tmp
+*.part
+*.bak
+*.bak.*
 build/
 dist/
 *.egg-info/
@@ -12,7 +16,11 @@ venv/
 .state/
 *auth*.json
 *cookie*.json
+guest_jwt.json
 browser_state.json
+local_browser.json
+browser.lock
+connector_secret.json
 connector_token.txt
 downloads/
 views/

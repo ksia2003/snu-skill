@@ -1,10 +1,20 @@
-#!/usr/bin/env -S python3 -B
+#!/usr/bin/env python3
 """Universal standalone launcher for `snu` (requires zero pip install)."""
 
 from __future__ import annotations
 
 import sys
-from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+from pathlib import Path  # noqa: E402
+
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
