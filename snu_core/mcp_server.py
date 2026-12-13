@@ -366,7 +366,7 @@ def handle_jsonrpc_message(
                     "id": req_id,
                     "error": {
                         "code": -32602,
-                        "message": f"Unknown or disabled tool: {security.sanitize_error_text(tname)}",
+                        "message": "Unknown or disabled tool",
                     },
                 }
             try:
@@ -447,7 +447,7 @@ def handle_jsonrpc_message(
             "id": req_id,
             "error": {
                 "code": -32601,
-                "message": f"Method not found: {security.sanitize_error_text(method)}",
+                "message": "Method not found",
             },
         }
     except Exception as exc:
@@ -607,8 +607,16 @@ def build_openapi_spec(
 
 
 def _sanitize_log_path(raw_path: str) -> str:
-    no_query = re.sub(r"\?[^\s]*", "", raw_path)
-    return re.sub(r"/files/\d+/[0-9a-fA-F]+/", "/files/<redacted>/", no_query)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_path))
+    no_query = re.sub(r"(?:\?|%(?:25)*3[fF])[^\s\"']*", "", cleaned, flags=re.I)
+    no_files = re.sub(r"/files/\d+/[0-9a-fA-F]+/[^\s\"']*", "/files/<redacted>", no_query)
+
+    def _mask_unknown_tool(m: re.Match[str]) -> str:
+        cand = m.group(1).strip("/")
+        return f"/api/tools/{cand}" if cand in TOOL_MAP else "/api/tools/<unknown>"
+
+    masked_tools = re.sub(r"/api/tools/([^\s\"']+)", _mask_unknown_tool, no_files)
+    return security.sanitize_urls_in_text(masked_tools)
 
 
 _SAFE_ATTACHMENT_MIMES = {
@@ -733,7 +741,7 @@ def create_http_connector_server(
 
         def log_message(self, fmt: str, *args: Any) -> None:
             safe_args = tuple(
-                _sanitize_log_path(a) if isinstance(a, str) and "/" in a else a
+                _sanitize_log_path(a) if isinstance(a, str) else a
                 for a in args
             )
             sys.stderr.write(f"[snu-serve] {self.address_string()} - {fmt % safe_args}\n")
@@ -914,7 +922,7 @@ def create_http_connector_server(
                             "id": None,
                             "error": {
                                 "code": -32600,
-                                "message": f"Unsupported MCP-Protocol-Version header: {security.sanitize_error_text(ver_hdr)}",
+                                "message": "Unsupported MCP-Protocol-Version header",
                             },
                         },
                         allowed_origin=origin,
@@ -1001,7 +1009,7 @@ def create_http_connector_server(
                 if spec is None or not is_tool_allowed_in_mode(spec, mode):
                     self._send_json(
                         404,
-                        {"ok": False, "error": f"Unknown or disabled tool: {security.sanitize_error_text(tname)}"},
+                        {"ok": False, "error": "Unknown or disabled tool"},
                         allowed_origin=origin,
                     )
                     return

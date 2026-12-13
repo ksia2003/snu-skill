@@ -1132,7 +1132,7 @@ class ServerBrowserAdapter:
 
     def save_state(self, state_path: Path) -> bool:
         proc = self._run(["state", "save", str(state_path)], timeout=20)
-        if proc.returncode == 0 and state_path.exists():
+        if proc.returncode == 0 and paths.is_valid_browser_state_file(state_path):
             try:
                 os.chmod(state_path, 0o600)
             except OSError:

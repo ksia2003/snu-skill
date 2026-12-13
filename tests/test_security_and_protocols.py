@@ -420,6 +420,9 @@ class SecurityAndProtocolTests(unittest.TestCase):
         ).decode("ascii").rstrip("=")
         fake_jwt = f"eyJhbGciOiJIUzI1NiJ9.{fake_payload}.sig"
         fake_browser.eval_js.return_value = fake_jwt
+        fake_browser.save_state.side_effect = lambda p: (
+            paths.write_private_json(p, {"cookies": [{"name": "sid", "value": "ok", "domain": ".snu.ac.kr"}]}) or True
+        )
 
         with (
             mock.patch.object(auth, "get_browser_adapter", return_value=fake_browser),
@@ -1583,9 +1586,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("Application Support", cli_err_out)
         self.assertNotIn("CLI_SEC", cli_err_out)
 
-    def test_s2_r3_m3_03_auth_save_all_branches_require_browser_state_persistence(self) -> None:
-        """Stage 2 M2-03 & M3-03: Both candidate branch AND direct Primo JWT branch fail closed if `save_state` fails."""
-        # 1. Candidate fallback branch (`save_state -> False`) must NOT call `refresh_user_jwt`
+    def test_s2_r3_m3_03_auth_save_candidate_branch_requires_save_state(self) -> None:
+        """Stage 2 M2-03: Candidate fallback branch fails closed without calling `refresh_user_jwt` if `save_state` fails."""
         b_fail = mock.MagicMock()
         b_fail.get_url.return_value = "https://lib.snu.ac.kr/"
         b_fail.save_state.return_value = False
@@ -1598,7 +1600,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 auth.auth_save()
             m_refresh.assert_not_called()
 
-        # 2. Direct Primo JWT branch (`verify_candidate_user_jwt -> valid`, `save_state -> False`) MUST fail & NOT write auth.json
+    def test_s2_r3_m3_03_auth_save_direct_jwt_branch_requires_save_state(self) -> None:
+        """Stage 2 M3-03: Direct Primo JWT branch fails closed without writing `auth.json` if `save_state` fails."""
         b_direct_fail = mock.MagicMock()
         b_direct_fail.get_url.return_value = "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account"
         b_direct_fail.eval_js.return_value = "eyJ.eyJ.sig"
@@ -1611,6 +1614,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 auth.auth_save()
         self.assertFalse(paths.auth_file().exists())
 
+    def test_s2_exact_myetl_self_url_validator(self) -> None:
+        """Stage 2: `_is_exact_myetl_self_url` only accepts the canonical `/api/v1/users/self` URL."""
         for non_exact in (
             "https://myetl.snu.ac.kr//api/v1/users/self",
             "https://myetl.snu.ac.kr/api/v1/users/self/",
@@ -1621,10 +1626,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertFalse(auth._is_exact_myetl_self_url(non_exact), msg=f"Accepted {non_exact}")
         self.assertTrue(auth._is_exact_myetl_self_url("https://myetl.snu.ac.kr/api/v1/users/self"))
 
-    def test_s2_r3_l3_01_l3_02_linux_dot_local_views_dir_and_etl_only_status_label(self) -> None:
-        """Stage 2 L3-01 & L3-02: Allow `~/.local/share/snu/views` on `--out-dir`; clear eTL-only CLI status wording."""
-        import io
-
+    def test_s2_r3_l3_01_linux_dot_local_views_and_downloads_out_dir_allowed(self) -> None:
+        """Stage 2 L3-01: Allow `~/.local/share/snu/views` and `downloads` on `--out-dir` while blocking hidden subdirs."""
         dot_local_data = Path(self._tmp.name) / ".local" / "share" / "snu"
         old_dd = os.environ["SNU_DATA_DIR"]
         try:
@@ -1636,7 +1639,6 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 security.validate_cli_pdf_output_path(str(dl / "slide.pdf")),
                 (dl / "slide.pdf").resolve(),
             )
-            # Hidden subfolder inside views/ or auth.json inside data_dir MUST still be blocked!
             with self.assertRaises(security.SecurityPolicyError):
                 security.validate_cli_output_dir(str(vw / ".hidden"))
             with self.assertRaises(security.SecurityPolicyError):
@@ -1644,7 +1646,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
         finally:
             os.environ["SNU_DATA_DIR"] = old_dd
 
-        # L3-02: When Primo fails and only eTL token succeeds, human CLI output must state eTL-only (NOT 통합 로그인 연결됨)
+    def test_s2_r3_l3_02_etl_only_cli_status_human_label(self) -> None:
+        """Stage 2 L3-02: When Primo fails and only eTL token succeeds, human CLI output states eTL-only."""
+        import io
+
         os.environ["SNU_ETL_TOKEN"] = "tok_etl_only"
         buf = io.StringIO()
         with (
@@ -1672,11 +1677,14 @@ class SecurityAndProtocolTests(unittest.TestCase):
         with self.assertRaises(security.SecurityPolicyError):
             strict_cookie_op.open("http://myetl.snu.ac.kr/api/v1/users/self", timeout=2)
 
-    def test_s2_ole2_8byte_magic_and_library_http206_rejection(self) -> None:
-        """Stage 2 M2-04: Require full 8-byte OLE2 Compound File magic and reject HTTP 206 partial PDF responses."""
+    def test_s2_ole2_8byte_magic_validation(self) -> None:
+        """Stage 2 M2-04: Require full 8-byte OLE2 Compound File magic for legacy `.doc`/`.ppt`/`.xls`/`.hwp`."""
         with self.assertRaises(RuntimeError):
             etl._validate_attachment_magic_bytes(".doc", b"\xd0\xcf\x11\xe0" + b"0" * 32)
         etl._validate_attachment_magic_bytes(".doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"0" * 32)
+
+    def test_s2_library_http206_partial_pdf_rejection(self) -> None:
+        """Stage 2 M2-04: Reject HTTP 206 partial PDF responses during direct library PDF downloads."""
 
         class _Partial206Resp:
             status = 206
@@ -1728,10 +1736,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
             cleaned = security.sanitize_url_for_remote(mixed_url)
             self.assertNotIn("TEST_SECRET", cleaned, msg=f"Leaked in {mixed_url} -> {cleaned}")
 
-    def test_s2_r4_h4_02_and_m4_02_cross_account_invalidation_and_rollback(self) -> None:
-        """Stage 2 Round 4 H4-02 & M4-02: eTL login invalidates stale Primo JWT; Primo auth write failure rolls back cookies."""
-        # 1. H4-02: Account A in both `auth.json` and `browser_state.json`; Account B completes interactive eTL login ->
-        #    `browser_state.json` becomes Account B AND stale Account A `auth.json` is unlinked!
+    def test_s2_r4_h4_02_etl_login_invalidates_stale_primo_jwt(self) -> None:
+        """Stage 2 Round 4 H4-02: eTL browser session commit invalidates any stale Primo `auth.json` from a prior account."""
         paths.write_private_json(paths.auth_file(), {"jwt": "account_A.jwt.token", "saved_at": 1})
         paths.write_private_json(
             paths.browser_state_file(),
@@ -1751,8 +1757,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
             "ACCOUNT_B",
         )
 
-        # 2. M4-02: Initial `auth=A, cookies=A`; `save_state` writes `cookies=B`, then writing `auth.json` raises OSError ->
-        #    `cookies` MUST roll back to `A` (`auth=A, cookies=A`)!
+    def test_s2_r4_m4_02_primo_auth_write_failure_rolls_back_cookies(self) -> None:
+        """Stage 2 Round 4 M4-02: If writing `auth.json` fails after replacing `browser_state.json`, cookies roll back."""
         auth_a = {"jwt": "account_A.jwt.token", "saved_at": 1}
         cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": ".snu.ac.kr"}]}
         paths.write_private_json(paths.auth_file(), auth_a)
@@ -1777,15 +1783,18 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
         self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
 
-    def test_s2_r4_m4_01_malformed_ipv6_url_and_unknown_mcp_tool_method_sanitization(self) -> None:
-        """Stage 2 Round 4 M4-01: Malformed `https://[bad?verifier=...` never raises; unknown tool/method redacted."""
-        import io
-
+    def test_s2_r4_m4_01_malformed_ipv6_url_error_redaction(self) -> None:
+        """Stage 2 Round 4 M4-01: Malformed `https://[bad?verifier=...` never raises `ValueError` during sanitization."""
         malformed = "bad https://[bad?verifier=MAL_SECRET#access_token=FRAG_SECRET"
         cleaned = security.sanitize_error_text(malformed)
         self.assertNotIn("MAL_SECRET", cleaned)
         self.assertNotIn("FRAG_SECRET", cleaned)
 
+    def test_s2_r4_m4_01_cli_json_malformed_url_error_redaction(self) -> None:
+        """Stage 2 Round 4 M4-01: CLI `--json` error output safely redacts malformed URLs without crashing."""
+        import io
+
+        malformed = "bad https://[bad?verifier=MAL_SECRET#access_token=FRAG_SECRET"
         buf = io.StringIO()
         with (
             mock.patch.object(auth, "auth_status", side_effect=RuntimeError(malformed)),
@@ -1794,28 +1803,32 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(cli.main(["auth", "status", "--json"]), 1)
         self.assertNotIn("MAL_SECRET", buf.getvalue())
 
+    def test_s2_r4_m4_01_unknown_mcp_tool_and_method_safe_errors(self) -> None:
+        """Stage 2 Round 4 M4-01 & Round 5 L5-02: Unknown MCP tool/method errors never echo caller-supplied secrets."""
         r_bad_tool = mcp_server.handle_jsonrpc_message(
             {
                 "jsonrpc": "2.0",
                 "id": 91,
                 "method": "tools/call",
-                "params": {"name": "/Users/Fake User/private?verifier=TOOL_SECRET", "arguments": {}},
+                "params": {"name": "/Users/Fake User/private?verifier=TOOL_SECRET Bearer RAW_TOK", "arguments": {}},
             }
         )
         assert r_bad_tool is not None
         self.assertNotIn("Fake User", r_bad_tool["error"]["message"])
         self.assertNotIn("TOOL_SECRET", r_bad_tool["error"]["message"])
+        self.assertNotIn("RAW_TOK", r_bad_tool["error"]["message"])
 
         r_bad_method = mcp_server.handle_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 92, "method": "custom?verifier=METHOD_SECRET"}
+            {"jsonrpc": "2.0", "id": 92, "method": "custom?verifier=METHOD_SECRET Bearer RAW_TOK"}
         )
         assert r_bad_method is not None
         self.assertNotIn("METHOD_SECRET", r_bad_method["error"]["message"])
+        self.assertNotIn("RAW_TOK", r_bad_method["error"]["message"])
 
     def test_s2_r4_l4_01_interactive_login_waits_when_save_state_fails(self) -> None:
         """Stage 2 Round 4 L4-01: `interactive_login` must call `self.wait(1.5)` even when `commit_primo_session_pair` fails."""
         ad = browser_mod.LocalCDPBrowserAdapter(headless=False, keep_alive=False)
-        ticks = [0.0, 0.5, 9999.0]  # 1 iteration inside `while time.monotonic() < deadline:`
+        ticks = [0.0, 0.5, 9999.0]
         with (
             mock.patch.object(ad, "_ensure_started", return_value=9222),
             mock.patch.object(ad, "load_state", return_value=True),
@@ -1839,8 +1852,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertFalse(res["authenticated"])
             m_wait.assert_called_once_with(1.5)
 
-    def test_s2_r2_mcp_http_and_stdio_no_auth_public_url_oversized_int_and_surrogates(self) -> None:
-        """Stage 2 H2-03, M2-07, L2-02, L2-06: `--no-auth`+`--public-url` block; stdio & HTTP survive 5000-digit int & `\\ud800`."""
+    def test_s2_r2_no_auth_blocks_external_public_url(self) -> None:
+        """Stage 2 H2-03: `--no-auth` rejects any non-loopback `--public-url`."""
         with self.assertRaises(RuntimeError):
             mcp_server.create_http_connector_server(
                 host="127.0.0.1",
@@ -1848,9 +1861,11 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 public_url="https://public-tunnel.example.com",
                 require_auth=False,
             )
+
+    def test_s2_r2_unknown_access_mode_and_null_mcp_arguments_rejected(self) -> None:
+        """Stage 2 L2-02 & L2-06: Unknown access mode raises `ValueError`; `arguments: null` returns `-32602`."""
         with self.assertRaises(ValueError):
             registry.is_tool_allowed_in_mode(registry.TOOL_MAP["etl_public"], "bogus")
-
         r_null_args = mcp_server.handle_jsonrpc_message(
             {
                 "jsonrpc": "2.0",
@@ -1862,11 +1877,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
         assert r_null_args is not None
         self.assertEqual(r_null_args["error"]["code"], -32602)
 
+    def test_s2_r2_mcp_stdio_survives_oversized_int_and_lone_surrogate(self) -> None:
+        """Stage 2 M2-07: Stdio MCP server survives >4300-digit integer DoS and lone UTF-16 surrogate `\\ud800`."""
         huge_int_body = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' + (b"9" * 5000) + b"}}"
         surrogate_body = b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}'
         normal_body = b'{"jsonrpc":"2.0","id":2,"method":"ping"}'
 
-        # 1. Stdio MCP subprocess resilience
         proc = subprocess.Popen(
             [sys.executable, "-B", str(REPO_ROOT / "scripts" / "snu"), "mcp", "--access-mode", "public"],
             stdin=subprocess.PIPE,
@@ -1883,7 +1899,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertEqual(mcp_lines[0]["error"]["code"], -32700)
         self.assertEqual(mcp_lines[2]["result"], {})
 
-        # 2. HTTP `/mcp` server resilience
+    def test_s2_r2_mcp_http_survives_oversized_int_and_lone_surrogate(self) -> None:
+        """Stage 2 M2-07: HTTP `/mcp` server survives >4300-digit integer DoS and lone UTF-16 surrogate `\\ud800`."""
+        huge_int_body = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' + (b"9" * 5000) + b"}}"
+        surrogate_body = b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}'
+        normal_body = b'{"jsonrpc":"2.0","id":2,"method":"ping"}'
+
         sec = mcp_server.get_or_create_connector_secrets()
         base, _ = self._start_test_server(require_auth=True, access_mode="public")
         hdrs = {"Authorization": f"Bearer {sec['bearer_token']}", "Content-Type": "application/json"}
@@ -1901,6 +1922,130 @@ class SecurityAndProtocolTests(unittest.TestCase):
         req_ok = urllib.request.Request(f"{base}/mcp", data=normal_body, headers=hdrs, method="POST")
         with urllib.request.urlopen(req_ok, timeout=5) as r_ok:
             self.assertEqual(json.loads(r_ok.read().decode("utf-8"))["id"], 2)
+
+    def test_s2_r5_m5_01_mixed_encoded_fragment_padding_and_ampersand_redaction(self) -> None:
+        """Stage 2 Round 5 M5-01: Redact encoded `=` combined with `%23` fragments, `==` padding, or `%26` params."""
+        cases = (
+            "https://example.org/a?safe=a&verifier%3DTEST_SECRET%23section",
+            "https://example.org/a?safe=a&verifier%3DTEST_SECRET==",
+            "https://example.org/a?verifier%3DTEST_SECRET%26safe=a",
+            "https://example.org/a?safe=a&%76erifier%253DTEST_SECRET%2523section",
+            "https://nsso.snu.ac.kr/sso?next=https%3A%2F%2Fmyetl.snu.ac.kr%2Ffiles%2F3%3Fsafe%3Da%26verifier%253DTEST_SECRET%2523sec",
+        )
+        for u in cases:
+            self.assertNotIn("TEST_SECRET", security.sanitize_url_for_remote(u), msg=u)
+            self.assertNotIn("TEST_SECRET", security.sanitize_urls_in_text(f"Link: {u}"), msg=u)
+        safe_prose = "강의 안내: state=1, code=001, key=abc, https://example.org/a?page=1&b64=YWJj==#sec"
+        self.assertEqual(security.sanitize_urls_in_text(safe_prose), safe_prose)
+
+    def test_s2_r5_m5_02_etl_commit_aborts_before_cookie_replace_if_auth_unlink_fails(self) -> None:
+        """Stage 2 Round 5 M5-02: If unlinking prior `auth.json` fails, `browser_state.json` is NEVER replaced."""
+        auth_a = {"jwt": "account_A.jwt.token", "saved_at": 1}
+        cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": "myetl.snu.ac.kr"}]}
+        paths.write_private_json(paths.auth_file(), auth_a)
+        paths.write_private_json(paths.browser_state_file(), cookies_a)
+
+        b_etl = mock.MagicMock()
+        b_etl.save_state.side_effect = lambda p: (
+            paths.write_private_json(p, {"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": "myetl.snu.ac.kr"}]})
+            or True
+        )
+        real_unlink = Path.unlink
+
+        def _deny_auth_unlink(self_path: Path, *args, **kwargs):
+            if self_path == paths.auth_file():
+                raise PermissionError("cannot unlink auth.json")
+            return real_unlink(self_path, *args, **kwargs)
+
+        with (
+            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 22, "name": "학생B"}),
+            mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_auth_unlink),
+        ):
+            with self.assertRaises(PermissionError):
+                auth._verify_and_persist_browser_etl_session(b_etl)
+
+        self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
+        self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
+
+    def test_s2_r5_m5_02_etl_commit_restores_auth_if_cookie_replace_fails(self) -> None:
+        """Stage 2 Round 5 M5-02: If `os.replace` fails after unlinking `auth.json`, prior `auth.json` is restored."""
+        auth_a = {"jwt": "account_A.jwt.token", "saved_at": 1}
+        cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": "myetl.snu.ac.kr"}]}
+        paths.write_private_json(paths.auth_file(), auth_a)
+        paths.write_private_json(paths.browser_state_file(), cookies_a)
+
+        tmp_cand = Path(self._tmp.name) / "cand_b.json"
+        paths.write_private_json(
+            tmp_cand, {"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": "myetl.snu.ac.kr"}]}
+        )
+        real_replace = os.replace
+
+        def _fail_state_replace(src, dst):
+            if Path(dst) == paths.browser_state_file():
+                raise OSError("replace failed")
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=_fail_state_replace):
+            with self.assertRaises(OSError):
+                paths.commit_etl_browser_state(tmp_cand, invalidate_primo_jwt=True)
+
+        self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
+        self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
+
+    def test_s2_r5_l5_01_empty_or_invalid_temp_browser_state_rejected(self) -> None:
+        """Stage 2 Round 5 L5-01: Empty or non-JSON temp state files are rejected without writing new `auth.json`."""
+        auth_a = {"jwt": "account_A.jwt.token", "saved_at": 1}
+        cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": ".snu.ac.kr"}]}
+        paths.write_private_json(paths.auth_file(), auth_a)
+        paths.write_private_json(paths.browser_state_file(), cookies_a)
+
+        b_empty = mock.MagicMock()
+        b_empty.save_state.return_value = True  # leaves 0-byte mkstemp file untouched!
+        self.assertFalse(paths.commit_primo_session_pair(b_empty, "account_B.jwt.token"))
+        self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
+        self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
+
+    def test_s2_r5_l5_02_http_log_and_error_responses_mask_encoded_tool_paths_and_headers(self) -> None:
+        """Stage 2 Round 5 L5-02: HTTP access logs and 400/404 responses never echo encoded secrets or Bearer tokens."""
+        import io
+
+        san_log = mcp_server._sanitize_log_path('POST /api/tools/x%3Fverifier%3DLOG_SECRET HTTP/1.1')
+        self.assertNotIn("LOG_SECRET", san_log)
+        self.assertIn("/api/tools/<unknown>", san_log)
+
+        sec = mcp_server.get_or_create_connector_secrets()
+        base, _ = self._start_test_server(require_auth=True, access_mode="public")
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr_buf):
+            req_bad_tool = urllib.request.Request(
+                f"{base}/api/tools/x%3Fverifier%3DLOG_SECRET",
+                data=b"{}",
+                headers={"Authorization": f"Bearer {sec['bearer_token']}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_404:
+                urllib.request.urlopen(req_bad_tool, timeout=5)
+            self.assertEqual(ctx_404.exception.code, 404)
+            body_404 = ctx_404.exception.read().decode("utf-8", "replace")
+
+            req_bad_ver = urllib.request.Request(
+                f"{base}/mcp",
+                data=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                headers={
+                    "Authorization": f"Bearer {sec['bearer_token']}",
+                    "Content-Type": "application/json",
+                    "MCP-Protocol-Version": "Bearer VER_SECRET",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                urllib.request.urlopen(req_bad_ver, timeout=5)
+            self.assertEqual(ctx_400.exception.code, 400)
+            body_400 = ctx_400.exception.read().decode("utf-8", "replace")
+
+        self.assertNotIn("LOG_SECRET", body_404)
+        self.assertNotIn("LOG_SECRET", stderr_buf.getvalue())
+        self.assertNotIn("VER_SECRET", body_400)
 
 
 if __name__ == "__main__":

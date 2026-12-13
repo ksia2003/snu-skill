@@ -335,6 +335,46 @@ def read_private_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def is_valid_browser_state_file(fp: Path) -> bool:
+    """Return True only if `fp` is a non-empty regular JSON file containing a `cookies` list."""
+    try:
+        if not fp.exists() or _is_link_or_junction(fp) or fp.stat().st_size <= 0:
+            return False
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and isinstance(data.get("cookies"), list)
+    except Exception:
+        return False
+
+
+def commit_etl_browser_state(tmp_state: Path, *, invalidate_primo_jwt: bool = True) -> bool:
+    """Atomically commit validated eTL browser cookies while invalidating stale Primo JWT first (rollback on failure)."""
+    if not is_valid_browser_state_file(tmp_state):
+        return False
+    state_fp = browser_state_file()
+    auth_fp = auth_file()
+    prev_auth_data: dict[str, Any] | None = None
+    unlinked_auth = False
+
+    if invalidate_primo_jwt and auth_fp.exists():
+        if not _is_link_or_junction(auth_fp):
+            prev_auth_data = read_private_json(auth_fp)
+        # Unlink stale `auth.json` BEFORE replacing `browser_state.json`:
+        # if unlink fails (e.g. PermissionError), `browser_state.json` remains on the old account.
+        auth_fp.unlink()
+        unlinked_auth = True
+
+    try:
+        os.replace(tmp_state, state_fp)
+    except Exception:
+        if unlinked_auth and prev_auth_data is not None:
+            try:
+                write_private_json(auth_fp, prev_auth_data)
+            except Exception:
+                state_fp.unlink(missing_ok=True)
+        raise
+    return True
+
+
 def commit_primo_session_pair(
     browser: Any,
     jwt_token: str,
@@ -352,15 +392,14 @@ def commit_primo_session_pair(
     tmp_state = Path(tmp_name)
     try:
         saved = bool(browser.save_state(tmp_state))
+        valid_tmp = saved and is_valid_browser_state_file(tmp_state)
         if close_tab_fn is not None:
             close_tab_fn()
-        if not saved:
+        if not valid_tmp:
             return False
 
-        replaced_state = False
-        if tmp_state.exists() and tmp_state.stat().st_size > 0:
-            os.replace(tmp_state, state_fp)
-            replaced_state = True
+        os.replace(tmp_state, state_fp)
+        replaced_state = True
 
         try:
             write_private_json(auth_fp, {"jwt": jwt_token, "saved_at": int(time.time())})

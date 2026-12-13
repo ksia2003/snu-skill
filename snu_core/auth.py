@@ -523,16 +523,15 @@ def _verify_and_persist_browser_etl_session(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        if not browser.save_state(tmp_path):
+        if not browser.save_state(tmp_path) or not paths.is_valid_browser_state_file(tmp_path):
             return None
         profile = verify_etl_cookie_opener(
             build_cookie_opener_from_state(tmp_path, require_https=True)
         )
         if profile is None:
             return None
-        os.replace(tmp_path, paths.browser_state_file())
-        if invalidate_primo_jwt:
-            paths.auth_file().unlink(missing_ok=True)
+        if not paths.commit_etl_browser_state(tmp_path, invalidate_primo_jwt=invalidate_primo_jwt):
+            return None
         return {"userName": profile.get("name"), "userId": profile.get("id")}
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -647,7 +646,7 @@ def auth_save() -> dict[str, Any]:
                 os.close(fd)
                 tmp_path = Path(tmp_name)
                 try:
-                    has_cand = browser.save_state(tmp_path)
+                    has_cand = browser.save_state(tmp_path) and paths.is_valid_browser_state_file(tmp_path)
                     browser.close_role_tab_and_maybe_browser()
                     if not has_cand:
                         raise AuthRequiredError(
