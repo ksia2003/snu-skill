@@ -1065,11 +1065,23 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
 
 _QUOTE_CHAR_RE = re.compile(r"[\"']")
 _PCT_HEX_END_RE = re.compile(r"%[0-9A-Fa-f]{2}$")
+_SIMPLE_ASCII_KEY_EQ_RE = re.compile(r"([A-Za-z0-9_.\-]+)[ \t]*=[ \t]*$")
+_QUOTE_CLOSE_DELIMS = frozenset({",", ";", ":", ".", "!", "?", ")", "]", "}", ">", "<", "/", '"', "'"})
+_QUOTE_OPEN_PREFIX_DELIMS = frozenset({"(", "[", "{", "<", ":", ",", ";"})
+_TIGHT_OPEN_AFTER_EQ_DELIMS = frozenset({">", ")", "]", "}"})
+_QUOTE_PAIR_COUNT_BONUS = 8
 
 
 def _match_key_before_quote(s: str) -> re.Match[str] | None:
     if not s or ("=" not in s and "%" not in s):
         return None
+    if "%" not in s:
+        s_r = s.rstrip()
+        if not s_r or not s_r.endswith("="):
+            return None
+        m = _SIMPLE_ASCII_KEY_EQ_RE.search(s)
+        if m is not None:
+            return m
     s_trim = s.rstrip()
     if not s_trim or (not s_trim.endswith("=") and "%" not in s_trim):
         return None
@@ -1092,241 +1104,243 @@ def _trim_leading_encoded_ws_prefix(raw_key: str, key_start: int) -> tuple[str, 
     return raw_key, key_start
 
 
-def _is_unopened_unit_or_contraction_quote(text: str, pos: int, limit: int) -> bool:
-    """True when `text[pos]` (encountered outside quotes) is a contraction `'t` or numeric unit mark `24\"` / `5'11\"`."""
-    if pos <= 0:
+def _is_word_internal_contraction(line: str, pos: int, n: int) -> bool:
+    """True when `line[pos]` is an English word-internal apostrophe (`don't`, `user's`, `o'clock`)."""
+    if pos <= 0 or pos + 1 >= n or line[pos] != "'":
         return False
-    ch = text[pos]
-    prev_ch = text[pos - 1]
-    if _PCT_HEX_END_RE.search(text[max(0, pos - 3) : pos]):
+    prev_ch = line[pos - 1]
+    next_ch = line[pos + 1]
+    if not (prev_ch.isascii() and prev_ch.isalpha() and next_ch.isascii() and next_ch.isalpha()):
         return False
-    if ch == '"':
-        # For `"`: ONLY ASCII digits followed by end-of-line, whitespace, or closing/clause punctuation (`24" monitor`)
-        if prev_ch.isascii() and prev_ch.isdigit():
-            if pos + 1 >= limit:
-                return True
-            next_ch = text[pos + 1]
-            return next_ch.isspace() or next_ch in (",", ";", ")", "]", "}", ".", "!", "?", ">", "<")
+    if pos >= 3 and line[pos - 3] == "%" and _PCT_HEX_END_RE.search(line[pos - 3 : pos]):
         return False
-    if ch == "'":
-        if prev_ch.isascii() and prev_ch.isdigit():
-            if pos + 1 >= limit:
-                return True
-            next_ch = text[pos + 1]
-            return (
-                next_ch.isspace()
-                or next_ch in (",", ";", ")", "]", "}", ".", "!", "?", ">", "<")
-                or (next_ch.isascii() and next_ch.isdigit())
-            )
-        if (prev_ch.isascii() and prev_ch.isalpha()) or prev_ch in ("_", ")", "]"):
-            if pos + 1 >= limit:
-                return True
-            next_ch = text[pos + 1]
-            if next_ch.isspace() or next_ch in (",", ";", ")", "]", "}", ".", "!", "?", ">", "<"):
-                return True
-            if prev_ch.isascii() and prev_ch.isalpha() and next_ch.isascii() and next_ch.isalpha():
-                k = pos + 2
-                while k < limit and text[k].isascii() and text[k].isalpha():
-                    k += 1
-                if k >= limit or text[k].isspace() or text[k] in (",", ";", "!", "?", ")", "]", "}", ">", "<", '"'):
-                    return True
-                if text[k] in (".", ":") and (k + 1 >= limit or text[k + 1].isspace() or text[k + 1] == '"'):
-                    return True
-        return False
+    k = pos + 2
+    while k < n and line[k].isascii() and line[k].isalpha():
+        k += 1
+    if k >= n or line[k].isspace() or line[k] in (",", ";", "!", "?", ")", "]", "}", ">", "<", '"'):
+        return True
+    if line[k] in (".", ":") and (k + 1 >= n or line[k + 1].isspace() or line[k + 1] == '"'):
+        return True
     return False
 
 
-def _unclosed_quote_on_segment(
-    text: str,
-    start: int,
-    line_end: int,
-    ch: str,
-    memo: dict[tuple[int, str], int],
-) -> int:
-    """Return 1 if pairing `ch` left-to-right from `start..line_end` leaves an unclosed quote, else 0 (memoized O(n))."""
-    key = (start, ch)
-    if key in memo:
-        return memo[key]
-    visited: list[tuple[int, str]] = []
-    p = start
-    result = 0
-    while p < line_end:
-        cur_key = (p, ch)
-        if cur_key in memo:
-            result = memo[cur_key]
-            break
-        visited.append(cur_key)
-        q = text.find(ch, p, line_end)
-        if q < 0:
-            result = 0
-            break
-        if _is_unopened_unit_or_contraction_quote(text, q, line_end):
-            p = q + 1
+def _redact_quoted_line(line: str) -> tuple[str, bool]:
+    """O(m) maximum-weight quote-span DP on a single line, immune to stray quotes and Base64 `=` values."""
+    has_dq = '"' in line
+    has_sq = "'" in line
+    if (not has_dq and not has_sq) or ("=" not in line and "%" not in line):
+        return line, False
+
+    n = len(line)
+    q_pos: list[int] = []
+    q_ch: list[str] = []
+    if has_dq and not has_sq:
+        p = line.find('"')
+        while p >= 0:
+            q_pos.append(p)
+            q_ch.append('"')
+            p = line.find('"', p + 1)
+    else:
+        for m in _QUOTE_CHAR_RE.finditer(line):
+            pos = m.start()
+            if line[pos] == '"' or not _is_word_internal_contraction(line, pos, n):
+                q_pos.append(pos)
+                q_ch.append(line[pos])
+
+    m_cnt = len(q_pos)
+    if m_cnt < 2:
+        return line, False
+
+    has_eq = [False] * m_cnt
+    is_secret = [False] * m_cnt
+    key_starts = [0] * m_cnt
+    canon_keys = [""] * m_cnt
+    any_secret_cand = False
+
+    for idx, pos in enumerate(q_pos):
+        bound_s = 0 if idx == 0 else q_pos[idx - 1] + 1
+        win_s = max(bound_s, pos - 128)
+        tail = line[win_s:pos]
+        km = _match_key_before_quote(tail)
+        if km is not None:
+            has_eq[idx] = True
+            if "%" in tail:
+                raw_k, k_start = _trim_leading_encoded_ws_prefix(km.group(1), win_s + km.start(1))
+                norm_k = _unquote_bounded(raw_k, 6).strip().lower()
+            else:
+                raw_k = km.group(1)
+                k_start = win_s + km.start(1)
+                norm_k = raw_k.lower()
+            before_k_ch = line[k_start - 1] if k_start > 0 else ""
+            html_amp = "amp;" if norm_k.startswith("amp;") else ""
+            lookup_k = norm_k[4:] if html_amp else norm_k
+            if (
+                lookup_k in _HIGH_CONFIDENCE_SECRET_PARAM_SET
+                or (lookup_k in _PROSE_AMBIGUOUS_PARAM_KEYS and before_k_ch in ("?", "&", "#", ";"))
+            ):
+                is_secret[idx] = True
+                any_secret_cand = True
+                key_starts[idx] = k_start
+                canon_keys[idx] = f"{html_amp}{lookup_k}"
+
+    if not any_secret_cand:
+        return line, False
+
+    if m_cnt == 2 and q_ch[0] == q_ch[1] and is_secret[0]:
+        return f"{line[:key_starts[0]]}{canon_keys[0]}=<redacted>{line[q_pos[1] + 1 :]}", True
+
+    nxt_same = [-1] * m_cnt
+    last_dq = -1
+    last_sq = -1
+    for idx in range(m_cnt - 1, -1, -1):
+        if q_ch[idx] == '"':
+            nxt_same[idx] = last_dq
+            last_dq = idx
+        else:
+            nxt_same[idx] = last_sq
+            last_sq = idx
+
+    aff_arr = [0] * m_cnt
+    for idx in range(m_cnt):
+        j = nxt_same[idx]
+        if j < 0:
             continue
-        q_close = text.find(ch, q + 1, line_end)
-        if q_close < 0:
-            result = 1
-            break
-        p = q_close + 1
-    for vk in visited:
-        memo[vk] = result
-    memo[key] = result
-    return result
+        op = q_pos[idx]
+        cp = q_pos[j]
+        op_prev = line[op - 1] if op > 0 else ""
+        op_next = line[op + 1] if op + 1 < n else ""
+        cp_prev = line[cp - 1] if cp > 0 else ""
+        cp_next = line[cp + 1] if cp + 1 < n else ""
+
+        if has_eq[idx]:
+            if cp == op + 1:
+                o_sc = 6
+            elif not op_next.isspace():
+                o_sc = 4 if op_next in _TIGHT_OPEN_AFTER_EQ_DELIMS else 6
+            else:
+                o_sc = 4
+        else:
+            if op_prev == "" or op_prev.isspace() or op_prev in _QUOTE_OPEN_PREFIX_DELIMS:
+                if cp == op + 1:
+                    o_sc = 3
+                elif not op_next.isspace():
+                    o_sc = 5
+                else:
+                    o_sc = 1 if cp_prev.isspace() else 0
+            elif q_ch[idx] == "'" and op_prev.isascii() and op_prev.isdigit() and op_next.isascii() and op_next.isdigit():
+                o_sc = -6
+            else:
+                if op_next != "" and not op_next.isspace() and op_next not in _QUOTE_CLOSE_DELIMS:
+                    o_sc = 3
+                else:
+                    o_sc = -6
+
+        if cp == op + 1:
+            c_sc = 4 if (cp_next == "" or cp_next.isspace() or cp_next in _QUOTE_CLOSE_DELIMS) else 1
+        else:
+            if cp_next == "" or cp_next.isspace() or cp_next in _QUOTE_CLOSE_DELIMS:
+                c_sc = 4 if not cp_prev.isspace() else 1
+            else:
+                c_sc = -6 if cp_prev.isspace() else -1
+            if op_next.isspace() and has_eq[j] and (cp_next == "" or cp_next.isspace()):
+                c_sc -= 6 if has_eq[idx] else 2
+
+        raw_aff = o_sc + c_sc
+        aff_arr[idx] = (_QUOTE_PAIR_COUNT_BONUS + raw_aff) if raw_aff > 0 else 0
+
+    memo_range: dict[tuple[int, int], tuple[int, list[Any]]] = {}
+
+    def solve_range(lo: int, hi: int) -> tuple[int, list[Any]]:
+        key = (lo, hi)
+        if key in memo_range:
+            return memo_range[key]
+        dp_sc = [0] * (hi - lo + 1)
+        dp_ch: list[tuple[int, int, list[Any]] | None] = [None] * (hi - lo)
+        for idx in range(hi - 1, lo - 1, -1):
+            rel = idx - lo
+            best_sc = dp_sc[rel + 1]
+            best_pick = None
+            j = nxt_same[idx]
+            if 0 <= j < hi:
+                aff = aff_arr[idx]
+                if aff > 0:
+                    inner_sc = 0
+                    inner_pairs: list[Any] = []
+                    if j > idx + 1:
+                        inner_sc, inner_pairs = solve_range(idx + 1, j)
+                    cand_sc = aff + inner_sc + dp_sc[j + 1 - lo]
+                    if cand_sc > best_sc:
+                        best_sc = cand_sc
+                        best_pick = (idx, j, inner_pairs)
+            dp_sc[rel] = best_sc
+            dp_ch[rel] = best_pick
+
+        chosen: list[Any] = []
+        cur = lo
+        while cur < hi:
+            pick = dp_ch[cur - lo]
+            if pick is None:
+                cur += 1
+            else:
+                chosen.append(pick)
+                cur = pick[1] + 1
+        res = (dp_sc[0], chosen)
+        memo_range[key] = res
+        return res
+
+    _, top_pairs = solve_range(0, m_cnt)
+
+    def emit_pairs(span_start: int, span_end: int, pairs: list[Any]) -> tuple[str, bool]:
+        if not pairs:
+            return line[span_start:span_end], False
+        out_chunks: list[str] = []
+        emit_cur = span_start
+        chg = False
+        for i_idx, j_idx, inner_p in pairs:
+            op = q_pos[i_idx]
+            cp = q_pos[j_idx]
+            if is_secret[i_idx] and key_starts[i_idx] >= emit_cur:
+                out_chunks.append(line[emit_cur : key_starts[i_idx]])
+                out_chunks.append(f"{canon_keys[i_idx]}=<redacted>")
+                emit_cur = cp + 1
+                chg = True
+            elif inner_p:
+                in_str, in_c = emit_pairs(op + 1, cp, inner_p)
+                if in_c:
+                    out_chunks.append(line[emit_cur : op + 1])
+                    out_chunks.append(in_str)
+                    out_chunks.append(line[cp])
+                    emit_cur = cp + 1
+                    chg = True
+        if not chg:
+            return line[span_start:span_end], False
+        out_chunks.append(line[emit_cur:span_end])
+        return "".join(out_chunks), True
+
+    return emit_pairs(0, n, top_pairs)
 
 
 def _redact_quoted_secret_values(text: str, *, depth: int = 0) -> tuple[str, bool]:
-    """Left-to-right O(n) quote-span scanner distinguishing opening vs closing quotes, units, and contractions."""
+    """O(n) single-line and multi-line quote-span redactor using per-line optimal quote pairing."""
     if depth > _MAX_SANITIZE_DEPTH:
         return text, False
     if ('"' not in text and "'" not in text) or ("=" not in text and "%" not in text):
         return text, False
+    if "\n" not in text and "\r" not in text:
+        return _redact_quoted_line(text)
 
-    n = len(text)
-    i = 0
-    last_emit = 0
-    chunks: list[str] = []
-    changed = False
-    cur_line_end = -1
-    unclosed_memo: dict[tuple[int, str], int] = {}
-
-    while i < n:
-        qm_open = _QUOTE_CHAR_RE.search(text, i)
-        if qm_open is None:
-            break
-        i = qm_open.start()
-        if i > cur_line_end:
-            nl_n = text.find("\n", i)
-            nl_r = text.find("\r", i)
-            le = n
-            if nl_n >= 0 and nl_n < le:
-                le = nl_n
-            if nl_r >= 0 and nl_r < le:
-                le = nl_r
-            cur_line_end = le
-            unclosed_memo.clear()
-
-        ch = text[i]
-        if _is_unopened_unit_or_contraction_quote(text, i, cur_line_end):
-            i += 1
-            continue
-
-        close_j = text.find(ch, i + 1, cur_line_end)
-        if close_j < 0:
-            i += 1
-            continue
-        interior = text[i + 1 : close_j]
-
-        q3 = text.find(ch, close_j + 1, cur_line_end)
-        val_span = text[close_j + 1 : q3] if q3 >= 0 else ""
-        q3_opened_by_eq = bool(val_span) and (_match_key_before_quote(val_span[-160:]) is not None)
-
-        win_start = max(last_emit, i - 160)
-        tail = text[win_start:i]
-        km = _match_key_before_quote(tail)
-        if km is not None:
-            raw_key, key_start = _trim_leading_encoded_ws_prefix(km.group(1), win_start + km.start(1))
-            before_key_ch = text[key_start - 1] if key_start > 0 else ""
-            norm_k = _unquote_bounded(raw_key, 6).strip().lower()
-            html_amp = "amp;" if norm_k.startswith("amp;") else ""
-            lookup_k = norm_k[4:] if html_amp else norm_k
-            should_redact = (
-                lookup_k in _HIGH_CONFIDENCE_SECRET_PARAM_SET
-                or (lookup_k in _PROSE_AMBIGUOUS_PARAM_KEYS and before_key_ch in ("?", "&", "#", ";"))
-            )
-            if should_redact:
-                # Guard against parity-shifted closing quote of `"password="` / `" x password="` followed by `key="SECRET"`
-                if (
-                    q3 >= 0
-                    and interior
-                    and interior[0].isspace()
-                    and _match_key_before_quote(interior[-160:]) is not None
-                    and (
-                        q3 == close_j + 1
-                        or (
-                            not text[close_j + 1].isspace()
-                            and text[close_j + 1] not in (",", ";", ":", ".", ")", "]", "}", ">", "!", "?")
-                            and not q3_opened_by_eq
-                        )
-                    )
-                ):
-                    i += 1
-                    continue
-                chunks.append(text[last_emit:key_start])
-                chunks.append(f"{html_amp}{lookup_k}=<redacted>")
-                changed = True
-                i = close_j + 1
-                last_emit = i
-                continue
-
-        if q3 >= 0:
-            if ("=" in interior or "%" in interior) and _WHITESPACE_RE.search(interior):
-                im = _match_key_before_quote(interior[-160:])
-                if im is not None:
-                    # S1: `q2..q3` is directly a `key="value"` pair (e.g. `stray " https://.../?password="TEST"`)
-                    if q3 == close_j + 1 or (
-                        not text[close_j + 1].isspace()
-                        and text[close_j + 1] not in (",", ";", ":", ".", ")", "]", "}", ">", "!", "?")
-                        and not q3_opened_by_eq
-                    ):
-                        i += 1
-                        continue
-                    # S2: `q2..q3` is a `secret_key=" value"` pair starting with leading whitespace inside the quote
-                    im_base = max(0, len(interior) - 160)
-                    im_raw_k, im_k_pos = _trim_leading_encoded_ws_prefix(im.group(1), im_base + im.start(1))
-                    im_before_ch = interior[im_k_pos - 1] if im_k_pos > 0 else ""
-                    im_norm = _unquote_bounded(im_raw_k, 6).strip().lower()
-                    im_lookup = im_norm[4:] if im_norm.startswith("amp;") else im_norm
-                    im_is_secret = (
-                        im_lookup in _HIGH_CONFIDENCE_SECRET_PARAM_SET
-                        or (im_lookup in _PROSE_AMBIGUOUS_PARAM_KEYS and im_before_ch in ("?", "&", "#", ";"))
-                    )
-                    if (
-                        im_is_secret
-                        and q3 > close_j + 1
-                        and not text[q3 - 1].isspace()
-                        and text[q3 - 1] not in ("=", "(", "[", "{", ":", ";", ",", "<")
-                        and (
-                            q3 + 1 >= cur_line_end
-                            or text[q3 + 1].isspace()
-                            or text[q3 + 1] in (",", ";", ":", ".", ")", "]", "}", ">", "!", "?")
-                        )
-                        and _unclosed_quote_on_segment(text, i, cur_line_end, ch, unclosed_memo) == 1
-                        and _unclosed_quote_on_segment(text, i + 1, cur_line_end, ch, unclosed_memo) == 0
-                    ):
-                        i += 1
-                        continue
-
-            # S3: Spaced stray quote (`" ...`) before an opening quote glued to content (` "안내문"`, ` "password="`, ` 주소"https://..."`)
-            if (
-                km is None
-                and close_j > i + 1
-                and text[i + 1].isspace()
-                and q3 > close_j + 1
-                and not text[close_j + 1].isspace()
-                and text[close_j + 1] not in (",", ";", ":", ".", ")", "]", "}", ">", "!", "?", "<")
-                and (text[close_j - 1].isspace() or not q3_opened_by_eq)
-            ):
-                i += 1
-                continue
-
-        other_q = "'" if ch == '"' else '"'
-        if other_q in interior and ("=" in interior or "%" in interior):
-            san_in, in_chg = _redact_quoted_secret_values(interior, depth=depth + 1)
-            if in_chg:
-                chunks.append(text[last_emit : i + 1])
-                chunks.append(san_in)
-                chunks.append(ch)
-                changed = True
-                i = close_j + 1
-                last_emit = i
-                continue
-
-        i = close_j + 1
-
-    if not changed:
-        return text, False
-    chunks.append(text[last_emit:])
-    return "".join(chunks), True
+    out_lines: list[str] = []
+    any_chg = False
+    for raw_ln in text.splitlines(keepends=True):
+        body = raw_ln.rstrip("\r\n")
+        ending = raw_ln[len(body) :]
+        s_body, c_body = _redact_quoted_line(body)
+        if c_body:
+            any_chg = True
+            out_lines.append(s_body + ending)
+        else:
+            out_lines.append(raw_ln)
+    return ("".join(out_lines), True) if any_chg else (text, False)
 
 
 def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:

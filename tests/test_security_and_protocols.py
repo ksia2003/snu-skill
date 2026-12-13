@@ -2632,6 +2632,82 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("TEST_SECRET", adv_out)
         self.assertLess(elapsed_ms, 400.0)
 
+    def test_s2_r17_m17_01_unspaced_stray_quote_before_url_quoted_secret_redacted(self) -> None:
+        """Stage 2 Round 17 M17-01: unspaced stray quote glued to URL (`stray \"https://.../?password=\"TEST SECRET\"`) redacts."""
+        for html_in, expected in (
+            (
+                '<p>stray "https://example.org/?password="TEST_SECRET SECOND_SECRET"</p>',
+                'stray "https://example.org/?password=<redacted>',
+            ),
+            (
+                "<p>stray 'https://example.org/?password='TEST_SECRET SECOND_SECRET'</p>",
+                "stray 'https://example.org/?password=<redacted>",
+            ),
+            (
+                '<p>stray"https://example.org/?password="TEST_SECRET SECOND_SECRET"</p>',
+                'stray"https://example.org/?password=<redacted>',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r17_m17_02_base64_equals_padded_secrets_and_multi_stray_quotes_redacted(self) -> None:
+        """Stage 2 Round 17 M17-02: Base64 `=`/`==` padded tokens and multi-stray quotes with leading-space secrets redact."""
+        for html_in, expected in (
+            (
+                '<p>stray " https://example.org/?access_token="YWJjZGU="</p>',
+                'stray " https://example.org/?access_token=<redacted>',
+            ),
+            (
+                '<p>stray " password="abc123="</p>',
+                'stray " password=<redacted>',
+            ),
+            (
+                '<p>stray " password="YWJj=="</p>',
+                'stray " password=<redacted>',
+            ),
+            (
+                '<p>stray " password=" TEST_SECRET SECOND_SECRET" stray2 "</p>',
+                'stray " password=<redacted> stray2 "',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r17_m17_03_secret_ending_with_equals_before_adjacent_text_and_second_quote_redacted(self) -> None:
+        """Stage 2 Round 17 M17-03: `password=\" TEST SECRET=\"다음 \"안내\"` redacts secret completely and preserves `\"안내\"`."""
+        for html_in, expected in (
+            (
+                '<p>password=" TEST_SECRET="다음 "안내"</p>',
+                'password=<redacted> "안내"',
+            ),
+            (
+                '<p>stray " password=" TEST_SECRET="다음 "안내"</p>',
+                'stray " password=<redacted> "안내"',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r17_l17_01_multiline_lf_and_crlf_quote_redaction_runs_in_linear_time(self) -> None:
+        """Stage 2 Round 17 L17-01: multi-line `\n` and `\r\n` quote redaction scales linearly without O(n^2) `\\r` scans."""
+        for sep in ("\n", "\r\n"):
+            doc_20k = sep.join(['password="TEST_SECRET"'] * 20000)
+            t0 = time.perf_counter()
+            out_20k = security.sanitize_urls_in_text(doc_20k)
+            ms_20k = (time.perf_counter() - t0) * 1000.0
+            self.assertNotIn("TEST_SECRET", out_20k)
+            self.assertLess(ms_20k, 600.0)
+
 
 if __name__ == "__main__":
     unittest.main()
