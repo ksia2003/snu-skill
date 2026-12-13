@@ -506,8 +506,12 @@ def _sanitize_kv_chain(chain: str, *, depth: int = 0) -> tuple[str, bool]:
         return chain, False
     if "%" in chain and "=" not in chain:
         dec_chain = _unquote_bounded(chain, 5)
-        if "=" in dec_chain or "?" in dec_chain or "#" in dec_chain:
+        if "?" in dec_chain or "#" in dec_chain or dec_chain.lower().startswith(("http://", "https://")):
             san_c, chg_c = _sanitize_url_token(dec_chain, depth=depth + 1)
+            if chg_c:
+                return san_c, True
+        elif "=" in dec_chain:
+            san_c, chg_c = _sanitize_kv_chain(dec_chain, depth=depth + 1)
             if chg_c:
                 return san_c, True
     changed = False
@@ -516,12 +520,16 @@ def _sanitize_kv_chain(chain: str, *, depth: int = 0) -> tuple[str, bool]:
         eq_source = part
         if "=" not in eq_source and "%" in eq_source:
             cand_dec = _unquote_bounded(eq_source, 5)
-            if "=" in cand_dec or "?" in cand_dec or "#" in cand_dec:
+            if "?" in cand_dec or "#" in cand_dec or cand_dec.lower().startswith(("http://", "https://")):
                 san_sub, sub_chg = _sanitize_url_token(cand_dec, depth=depth + 1)
-                if sub_chg:
-                    changed = True
-                    out_parts.append(urllib.parse.quote(san_sub, safe="?&#=/"))
-                    continue
+            elif "=" in cand_dec:
+                san_sub, sub_chg = _sanitize_kv_chain(cand_dec, depth=depth + 1)
+            else:
+                san_sub, sub_chg = cand_dec, False
+            if sub_chg:
+                changed = True
+                out_parts.append(urllib.parse.quote(san_sub, safe="?&#=/<>"))
+                continue
         if "=" in eq_source:
             raw_k, raw_v = eq_source.split("=", 1)
             dec_k = _unquote_bounded(raw_k, 5).strip().lower()
@@ -563,7 +571,38 @@ def _sanitize_url_token(token: str, *, depth: int = 0) -> tuple[str, bool]:
     if not core:
         return token, False
 
-    sp = urllib.parse.urlsplit(core)
+    try:
+        sp = urllib.parse.urlsplit(core)
+    except ValueError:
+        base_q, sep_f, frag_m = core.partition("#")
+        base_m, sep_q, query_m = base_q.partition("?")
+        m_chg = False
+        if "%" in base_m:
+            dec_bm = _unquote_bounded(base_m, 5)
+            if any(c in dec_bm for c in ("?", "#", "&", "=")):
+                rebuilt_m = (
+                    dec_bm
+                    + (f"?{query_m}" if sep_q else "")
+                    + (f"#{frag_m}" if sep_f else "")
+                )
+                san_rm, rm_chg = _sanitize_url_token(rebuilt_m, depth=depth + 1)
+                if rm_chg:
+                    return san_rm + trail, True
+        if query_m:
+            query_m, qm_chg = _sanitize_kv_chain(query_m, depth=depth)
+            m_chg = m_chg or qm_chg
+        if frag_m:
+            frag_m, fm_chg = _sanitize_fragment(frag_m, depth=depth)
+            m_chg = m_chg or fm_chg
+        if not m_chg:
+            return token, False
+        return (
+            base_m
+            + (f"?{query_m}" if sep_q else "")
+            + (f"#{frag_m}" if sep_f else "")
+            + trail,
+            True,
+        )
     changed = False
     path = sp.path
     query = sp.query

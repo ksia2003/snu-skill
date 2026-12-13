@@ -364,7 +364,10 @@ def handle_jsonrpc_message(
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32602, "message": f"Unknown or disabled tool: {tname}"},
+                    "error": {
+                        "code": -32602,
+                        "message": f"Unknown or disabled tool: {security.sanitize_error_text(tname)}",
+                    },
                 }
             try:
                 raw_args = {} if "arguments" not in params else params["arguments"]
@@ -442,7 +445,10 @@ def handle_jsonrpc_message(
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
+            "error": {
+                "code": -32601,
+                "message": f"Method not found: {security.sanitize_error_text(method)}",
+            },
         }
     except Exception as exc:
         return {
@@ -908,7 +914,7 @@ def create_http_connector_server(
                             "id": None,
                             "error": {
                                 "code": -32600,
-                                "message": f"Unsupported MCP-Protocol-Version header: {ver_hdr}",
+                                "message": f"Unsupported MCP-Protocol-Version header: {security.sanitize_error_text(ver_hdr)}",
                             },
                         },
                         allowed_origin=origin,
@@ -993,7 +999,11 @@ def create_http_connector_server(
                 tname = route[len("/api/tools/") :].strip("/")
                 spec = TOOL_MAP.get(tname)
                 if spec is None or not is_tool_allowed_in_mode(spec, mode):
-                    self._send_json(404, {"ok": False, "error": f"Unknown or disabled tool: {tname}"}, allowed_origin=origin)
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": f"Unknown or disabled tool: {security.sanitize_error_text(tname)}"},
+                        allowed_origin=origin,
+                    )
                     return
                 try:
                     validated_args = security.validate_tool_arguments(spec.schema, body)

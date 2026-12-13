@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _PROC_THREAD_LOCK = threading.RLock()
@@ -333,3 +333,48 @@ def read_private_json(path: Path) -> dict[str, Any] | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def commit_primo_session_pair(
+    browser: Any,
+    jwt_token: str,
+    *,
+    close_tab_fn: Callable[[], None] | None = None,
+) -> bool:
+    """Atomically commit `browser_state.json` AND `auth.json`, rolling back on failure so accounts never diverge."""
+    data_dir = get_data_dir()
+    state_fp = browser_state_file()
+    auth_fp = auth_file()
+    prev_state_bytes = state_fp.read_bytes() if (state_fp.exists() and not _is_link_or_junction(state_fp)) else None
+
+    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".primo_pair.", suffix=".json")
+    os.close(fd)
+    tmp_state = Path(tmp_name)
+    try:
+        saved = bool(browser.save_state(tmp_state))
+        if close_tab_fn is not None:
+            close_tab_fn()
+        if not saved:
+            return False
+
+        replaced_state = False
+        if tmp_state.exists() and tmp_state.stat().st_size > 0:
+            os.replace(tmp_state, state_fp)
+            replaced_state = True
+
+        try:
+            write_private_json(auth_fp, {"jwt": jwt_token, "saved_at": int(time.time())})
+        except Exception:
+            if replaced_state:
+                try:
+                    if prev_state_bytes is not None:
+                        write_private_json(state_fp, json.loads(prev_state_bytes.decode("utf-8")))
+                    else:
+                        state_fp.unlink(missing_ok=True)
+                except Exception:
+                    state_fp.unlink(missing_ok=True)
+                    auth_fp.unlink(missing_ok=True)
+            raise
+        return True
+    finally:
+        tmp_state.unlink(missing_ok=True)

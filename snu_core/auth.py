@@ -215,11 +215,8 @@ def refresh_user_jwt(*, state_file: Path | None = None) -> str:
 
                 token = _extract_jwt_from_adapter(browser)
                 if token and verify_candidate_user_jwt(token) is not None:
-                    if not browser.save_state(paths.browser_state_file()):
+                    if not paths.commit_primo_session_pair(browser, token):
                         raise AuthRequiredError("갱신된 브라우저 쿠키 상태를 저장하지 못했어.")
-                    paths.write_private_json(
-                        paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
-                    )
                     return token
                 wait_fn(1.2)
 
@@ -517,7 +514,9 @@ def verify_etl_cookie_opener(opener: urllib.request.OpenerDirector) -> dict[str,
     return None
 
 
-def _verify_and_persist_browser_etl_session(browser: Any) -> dict[str, Any] | None:
+def _verify_and_persist_browser_etl_session(
+    browser: Any, *, invalidate_primo_jwt: bool = True
+) -> dict[str, Any] | None:
     """Save browser cookies to a private temp file, verify live on `myetl.snu.ac.kr`, then commit atomically."""
     data_dir = paths.get_data_dir()
     fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".etl_state.", suffix=".json")
@@ -532,6 +531,8 @@ def _verify_and_persist_browser_etl_session(browser: Any) -> dict[str, Any] | No
         if profile is None:
             return None
         os.replace(tmp_path, paths.browser_state_file())
+        if invalidate_primo_jwt:
+            paths.auth_file().unlink(missing_ok=True)
         return {"userName": profile.get("name"), "userId": profile.get("id")}
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -611,23 +612,13 @@ def auth_save() -> dict[str, Any]:
             token = _extract_jwt_from_adapter(browser)
             verified = verify_candidate_user_jwt(token) if token else None
             if verified is not None and token is not None:
-                data_dir = paths.get_data_dir()
-                fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".primo_state.", suffix=".json")
-                os.close(fd)
-                tmp_path = Path(tmp_name)
-                try:
-                    saved_state = bool(browser.save_state(tmp_path))
-                    browser.close_role_tab_and_maybe_browser()
-                    if not saved_state:
-                        raise AuthRequiredError(
-                            "열려 있는 브라우저에서 로그인 쿠키를 저장하지 못했어. 로그인을 완료한 뒤 다시 시도해 줘."
-                        )
-                    os.replace(tmp_path, paths.browser_state_file())
-                    paths.write_private_json(
-                        paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
+                saved_state = paths.commit_primo_session_pair(
+                    browser, token, close_tab_fn=browser.close_role_tab_and_maybe_browser
+                )
+                if not saved_state:
+                    raise AuthRequiredError(
+                        "열려 있는 브라우저에서 로그인 쿠키를 저장하지 못했어. 로그인을 완료한 뒤 다시 시도해 줘."
                     )
-                finally:
-                    tmp_path.unlink(missing_ok=True)
             else:
                 etl_verified = _verify_and_persist_browser_etl_session(browser)
                 if etl_verified is not None:

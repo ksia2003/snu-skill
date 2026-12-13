@@ -991,19 +991,15 @@ class LocalCDPBrowserAdapter:
                         if verify_token_fn is not None:
                             verified_payload = verify_token_fn(val)
                         if verified_payload:
-                            if not self.save_state(paths.browser_state_file()):
-                                continue
-                            paths.write_private_json(
-                                paths.auth_file(), {"jwt": val, "saved_at": int(time.time())}
-                            )
-                            self.close_role_tab_and_maybe_browser()
-                            return {
-                                "ok": True,
-                                "mode": "local_window",
-                                "authenticated": True,
-                                "user_name": verified_payload.get("userName"),
-                                "message": f"로그인 완료 및 서버 검증·세션 저장됨: {verified_payload.get('userName')}",
-                            }
+                            if paths.commit_primo_session_pair(self, val):
+                                self.close_role_tab_and_maybe_browser()
+                                return {
+                                    "ok": True,
+                                    "mode": "local_window",
+                                    "authenticated": True,
+                                    "user_name": verified_payload.get("userName"),
+                                    "message": f"로그인 완료 및 서버 검증·세션 저장됨: {verified_payload.get('userName')}",
+                                }
                 elif (
                     verify_browser_fn is not None
                     and parsed_cur.scheme == "https"
