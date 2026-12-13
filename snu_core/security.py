@@ -488,8 +488,8 @@ _SENSITIVE_PARAM_SET = {
     "googleaccessid",
     "sas",
 }
-_NON_WS_TOKEN_RE = re.compile(r"[^\s\"']+")
-_ENCODED_DELIM_RE = re.compile(r"%(?:25)*(?:3[fFbBdD]|26|23|2[fF])", re.I)
+_TOKEN_SCAN_RE = re.compile(r"(?:<redacted>|<local-path>|[^\s\"'<>])+", re.I)
+_MULTI_URL_JOIN_RE = re.compile(r"([,;])(?=https?://)", re.I)
 _MAX_SANITIZE_DEPTH = 8
 
 
@@ -891,31 +891,57 @@ def _sanitize_url_token(token: str, *, depth: int = 0) -> tuple[str, bool]:
     return urllib.parse.urlunsplit((sp.scheme, sp.netloc, path, query, frag)) + trail, True
 
 
+def _has_matrix_param_structure(unq_s: str) -> bool:
+    """True when `unq_s` contains `;key=val` (`;` followed by `=` within the same `/` segment)."""
+    for seg in unq_s.split("/"):
+        semi_pos = seg.find(";")
+        if semi_pos >= 0 and "=" in seg[semi_pos + 1 :]:
+            return True
+    return False
+
+
 def _token_looks_like_url_or_param_container(core: str) -> bool:
     if not any(c in core for c in ("?", "&", "#", ";", "=", "%")):
         return False
     low = core.lower()
-    if low.startswith(("http://", "https://", "?", "&", "#")):
+    if low.startswith(("http://", "https://", "/", "?", "&", "#")):
         return True
-    if "/" in core or ";" in core or "?" in core or "&" in core or "#" in core:
+    if "?" in core or "&" in core or "#" in core:
         return True
-    if "%" in core and _ENCODED_DELIM_RE.search(core):
+    unq = _unquote_bounded(core, 6) if "%" in core else core
+    if unq.startswith(("/", "?", "&", "#")) or "?" in unq or "&" in unq or "#" in unq:
+        return True
+    if ";" in unq and _has_matrix_param_structure(unq):
         return True
     return False
 
 
 def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tuple[str, bool]:
-    lead = ""
+    low_tok = tok.lower()
+    if "http" in low_tok and (
+        ",http://" in low_tok
+        or ",https://" in low_tok
+        or ";http://" in low_tok
+        or ";https://" in low_tok
+    ):
+        sub_parts = _MULTI_URL_JOIN_RE.split(tok)
+        if len(sub_parts) > 1:
+            sub_out: list[str] = []
+            sub_chg = False
+            for idx, sp_tok in enumerate(sub_parts):
+                if idx % 2 == 1:
+                    sub_out.append(sp_tok)
+                    continue
+                s_piece, c_piece = _sanitize_single_word_token(sp_tok, depth=depth, standalone=False)
+                if c_piece:
+                    sub_chg = True
+                sub_out.append(s_piece)
+            return ("".join(sub_out), True) if sub_chg else (tok, False)
+
     trail = ""
     core = tok
-    while core.startswith("<") and not core.lower().startswith(("<redacted>", "<local-path>")):
-        lead += "<"
-        core = core[1:]
     while core and core[-1] in ("'", '"', ")", "]", ","):
         trail = core[-1] + trail
-        core = core[:-1]
-    while core.endswith(">") and not core.lower().endswith(("<redacted>", "<local-path>")):
-        trail = ">" + trail
         core = core[:-1]
     if not core:
         return tok, False
@@ -926,15 +952,15 @@ def _sanitize_single_word_token(tok: str, *, depth: int, standalone: bool) -> tu
         else:
             san, chg = _sanitize_decoded_segment(core, depth=depth + 1)
         if chg:
-            return f"{lead}{san}{trail}", True
+            return f"{san}{trail}", True
         return tok, False
 
     if standalone or depth >= 1:
         unq = _unquote_bounded(core, 6)
-        if "=" in unq or ";" in unq:
+        if "=" in unq or (";" in unq and _has_matrix_param_structure(unq)):
             san, chg = _sanitize_decoded_segment(core, depth=depth + 1)
             if chg:
-                return f"{lead}{san}{trail}", True
+                return f"{san}{trail}", True
     return tok, False
 
 
@@ -943,17 +969,18 @@ def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
         return text, False
     if not any(c in text for c in ("?", "&", "#", ";", "=", "%")):
         return text, False
-    is_single_token = " " not in text and "\n" not in text and "\t" not in text
+    text_len = len(text)
     any_changed = False
 
     def _repl(m: re.Match[str]) -> str:
         nonlocal any_changed
-        san, chg = _sanitize_single_word_token(m.group(0), depth=depth, standalone=is_single_token)
+        is_whole = m.start() == 0 and m.end() == text_len
+        san, chg = _sanitize_single_word_token(m.group(0), depth=depth, standalone=is_whole)
         if chg:
             any_changed = True
         return san
 
-    out = _NON_WS_TOKEN_RE.sub(_repl, text)
+    out = _TOKEN_SCAN_RE.sub(_repl, text)
     return out, any_changed
 
 

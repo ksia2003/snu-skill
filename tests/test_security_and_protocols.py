@@ -2229,6 +2229,50 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(twice, once, msg=f"{raw} -> {once} -> {twice}")
             self.assertNotIn("<redacted><redacted>", twice)
 
+    def test_s2_r9_m9_01_adjacent_angle_bracket_and_comma_joined_links_redacted(self) -> None:
+        """Stage 2 Round 9 M9-01: Multiple links joined without spaces via `<...>,<...>` or `,https://` redact all secrets."""
+        cases = (
+            "안내 <https://example.org/a?preview>,<https://example.org/files/3?verifier=TEST_SECRET> 확인",
+            "안내 <https://example.org/a?preview>,<https://example.org/files/3;jsessionid=TEST_SECRET/home> 확인",
+            "<https://example.org/a?verifier=TEST_SECRET><https://example.org/b?access_token=SECOND_SECRET>",
+            "안내 https://example.org/a?preview,https://example.org/files/3?verifier=TEST_SECRET 확인",
+            "안내 https://example.org/a?verifier=TEST_SECRET;https://example.org/files/3;jsessionid=SECOND_SECRET/home 확인",
+        )
+        for raw in cases:
+            once = security.sanitize_urls_in_text(raw)
+            twice = security.sanitize_urls_in_text(once)
+            self.assertNotIn("TEST_SECRET", once, msg=f"{raw} -> {once}")
+            self.assertNotIn("SECOND_SECRET", once, msg=f"{raw} -> {once}")
+            self.assertEqual(twice, once, msg=f"Idempotence failed: {once} -> {twice}")
+
+        html_in = "<p>안내 &lt;https://example.org/a?preview&gt;,&lt;https://example.org/files/3?verifier=TEST_SECRET&gt; 확인</p>"
+        rem = mcp_server.sanitize_remote_result(
+            {"message_text": etl.strip_html(html_in)},
+            base_url="https://example.org",
+        )
+        self.assertNotIn("TEST_SECRET", rem["message_text"])
+
+    def test_s2_r9_l9_01_repeated_angle_brackets_complete_in_linear_time(self) -> None:
+        """Stage 2 Round 9 L9-01: `\"<\" * 16000 + \"?verifier=TEST\"` sanitizes in O(n) linear time (<20ms)."""
+        heavy_lt = ("<" * 16000) + "?verifier=TEST_SECRET"
+        t0 = time.perf_counter()
+        out = security.sanitize_urls_in_text(heavy_lt)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertNotIn("TEST_SECRET", out)
+        self.assertEqual(security.sanitize_urls_in_text(out), out)
+        self.assertLess(elapsed_ms, 20.0)
+
+    def test_s2_r9_l9_02_prose_trailing_semicolons_and_fractions_preserved(self) -> None:
+        """Stage 2 Round 9 L9-02: Prose `state=1;`, `code=001;`, `key=abc;`, and `state=1/2` are never over-redacted."""
+        for prose in (
+            "안내 state=1 확인",
+            "안내 state=1; 확인",
+            "안내 code=001; 확인",
+            "안내 key=abc; 확인",
+            "안내 state=1/2 확인",
+        ):
+            self.assertEqual(security.sanitize_urls_in_text(prose), prose, msg=prose)
+
 
 if __name__ == "__main__":
     unittest.main()
