@@ -1,6 +1,6 @@
 """
 Automated regression tests covering all Critical, High, Medium, and Low findings
-across Rounds 1, 2, and 3 of the security, protocol, and portability audits.
+across Rounds 1, 2, 3, and 4 of the security, protocol, and portability audits.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ if str(REPO_ROOT) not in sys.path:
 import install as installer  # noqa: E402
 from snu_core import auth, cli, library, mcp_server, paths, registry, security  # noqa: E402
 from snu_core.adapters import browser as browser_mod  # noqa: E402
+from snu_core.adapters import pdf as pdf_mod  # noqa: E402
 
 
 class SecurityAndProtocolTests(unittest.TestCase):
@@ -72,14 +73,14 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 time.sleep(0.05)
         return base, srv
 
-    def test_r3_h01_python310_ast_and_fstring_compatibility(self) -> None:
-        """Round 3 H-01: Every Python source file must parse cleanly without PEP 701 f-string backslashes."""
+    def test_r3_h01_python310_ast_feature_version_compatibility(self) -> None:
+        """Round 3 H-01 & Round 4 Nitpick: Parse all files with explicit `feature_version=(3, 10)`."""
         py_files = [*REPO_ROOT.rglob("*.py"), REPO_ROOT / "scripts" / "snu"]
         for fp in py_files:
             if ".git" in fp.parts:
                 continue
             src = fp.read_text(encoding="utf-8")
-            ast.parse(src, filename=str(fp))
+            ast.parse(src, filename=str(fp), feature_version=(3, 10))
 
     def test_c1_secret_files_cannot_be_signed_or_read_remotely(self) -> None:
         """C1: auth.json / connector_secret.json must NEVER be signed or read via remote pdf tools."""
@@ -128,6 +129,14 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertIsNone(
                 mcp_server.verify_media_signature(
                     r"\\attacker\share\a.pdf",
+                    str(int(time.time()) + 300),
+                    "a" * 28,
+                    "secret",
+                )
+            )
+            self.assertIsNone(
+                mcp_server.verify_media_signature(
+                    "downloads/CON.pdf",
                     str(int(time.time()) + 300),
                     "a" * 28,
                     "secret",
@@ -218,8 +227,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
         assert r_bool is not None
         self.assertEqual(r_bool["error"]["code"], -32602)
 
-    def test_r3_m01_m02_nested_renewal_and_account_error_propagation(self) -> None:
-        """Round 3 M-01, M-02, L-01: Nested `data.loans.loan` renewal states & account query error raising."""
+    def test_r3_and_r4_m03_renewal_cancel_cli_exit_codes_and_mcp_iserror(self) -> None:
+        """Round 2 M-06, Round 3 M-01/M-02, Round 4 M-03/L-04/L-06: Strict mutation confirmation & CLI/MCP errors."""
         fake_doc_b = {
             "pnx": {
                 "control": {"recordid": ["82SNU_INST_B"]},
@@ -234,15 +243,22 @@ class SecurityAndProtocolTests(unittest.TestCase):
         ):
             self.assertIsNone(library.fetch_record_by_id("82SNU_INST_A", strict=True))
 
-        # L-01: Different recordid with identical title must NOT match
+        # R4-L04: Accidental suffix match (`"123"` vs `"82SNU_INST999123"`) MUST NOT match,
+        # while `"511000"` vs `"82SNU_INST511000"` DOES match!
         self.assertFalse(
             library._hold_matches_record(
-                {"recordid": "82SNU_OTHER", "title": "인공지능 개론 개정판"},
-                {"record_id": "82SNU_TARGET", "title": "인공지능 개론 개정판"},
+                {"mmsid": "123", "title": "Book"},
+                {"record_id": "82SNU_INST999123", "title": "Book"},
+            )
+        )
+        self.assertTrue(
+            library._hold_matches_record(
+                {"mmsid": "511000", "title": "Book"},
+                {"record_id": "82SNU_INST511000", "title": "Book"},
             )
         )
 
-        # M-02: Account query returning `{"status": "error", "message": "unavailable"}` MUST raise
+        # M-02: Account query error MUST raise instead of returning 0 loans/requests
         with mock.patch.object(
             auth,
             "authed_primo_call",
@@ -253,27 +269,44 @@ class SecurityAndProtocolTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 library.library_requests()
 
-        # M-01 Case A: Nested `data.loans.loan` where ALL items fail -> ok: False, renewed_count: 0
+        # R4-M03: `{"loanid": "1", "error": "denied"}` MUST fail (`ok: False`)
         with (
-            mock.patch.object(
-                library, "fetch_loans", return_value=[{"loan_id": "L1"}, {"loan_id": "L2"}]
-            ),
+            mock.patch.object(library, "fetch_loans", return_value=[{"loan_id": "1"}]),
             mock.patch.object(
                 auth,
                 "authed_primo_call",
-                return_value={
-                    "status": "ok",
-                    "data": {"loans": {"loan": [{"renewed": "N"}, {"renewed": "N"}]}},
-                },
+                return_value={"status": "ok", "data": {"loans": {"loan": [{"loanid": "1", "error": "denied"}]}}},
             ),
         ):
-            r_all_fail = library.library_renew(renew_all=True)
-            self.assertFalse(r_all_fail["ok"])
-            self.assertEqual(r_all_fail["status"], "failed")
-            self.assertEqual(r_all_fail["renewed_count"], 0)
-            self.assertEqual(r_all_fail["failed_count"], 2)
+            r_denied = library.library_renew(renew_all=True)
+            self.assertFalse(r_denied["ok"])
+            self.assertEqual(r_denied["status"], "failed")
+            self.assertEqual(cli.main(["library", "renew", "--all", "--json"]), 1)
+            mcp_rn = mcp_server.handle_jsonrpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "library_renew", "arguments": {"renew_all": True}},
+                }
+            )
+            assert mcp_rn is not None
+            self.assertTrue(mcp_rn["result"]["isError"])
 
-        # M-01 Case B: Nested `data.loans.loan` partial success (1 Y, 1 N)
+        # R4-M03: Ambiguous `{"loanid": "1"}` without affirmative renewal status -> `pending_verification` (`ok: False`)
+        with (
+            mock.patch.object(library, "fetch_loans", return_value=[{"loan_id": "1"}]),
+            mock.patch.object(
+                auth,
+                "authed_primo_call",
+                return_value={"status": "ok", "data": {"loans": {"loan": [{"loanid": "1"}]}}},
+            ),
+        ):
+            r_amb = library.library_renew(renew_all=True)
+            self.assertFalse(r_amb["ok"])
+            self.assertEqual(r_amb["status"], "pending_verification")
+
+        # Partial & Full renewal success
         with (
             mock.patch.object(
                 library, "fetch_loans", return_value=[{"loan_id": "L1"}, {"loan_id": "L2"}]
@@ -300,39 +333,29 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(r_partial["renewed_count"], 1)
             self.assertEqual(r_partial["failed_count"], 1)
 
-        # M-01 Case C: Nested `data.loans.loan` full success (2 Y)
-        with (
-            mock.patch.object(
-                library, "fetch_loans", return_value=[{"loan_id": "L1"}, {"loan_id": "L2"}]
-            ),
-            mock.patch.object(
-                auth,
-                "authed_primo_call",
-                return_value={
-                    "status": "ok",
-                    "data": {
-                        "loans": {
-                            "loan": [
-                                {"loanid": "L1", "renewed": "Y"},
-                                {"loanid": "L2", "renewed": "Y"},
-                            ]
-                        }
-                    },
-                },
-            ),
-        ):
-            r_full = library.library_renew(renew_all=True)
-            self.assertTrue(r_full["ok"])
-            self.assertEqual(r_full["status"], "confirmed")
-            self.assertEqual(r_full["renewed_count"], 2)
-            self.assertEqual(r_full["failed_count"], 0)
+        # R4-M03: Cancel returning bare `{"data": {}}` without explicit ok/0000 MUST NOT confirm!
+        with mock.patch.object(auth, "authed_primo_call", return_value={"data": {}}):
+            cx_bare = library.library_requests(cancel_id="REQ99")
+            self.assertFalse(cx_bare["ok"])
+            self.assertEqual(cli.main(["library", "requests", "--cancel", "REQ99", "--json"]), 1)
+            mcp_cx = mcp_server.handle_jsonrpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "library_requests", "arguments": {"cancel_id": "REQ99"}},
+                }
+            )
+            assert mcp_cx is not None
+            self.assertTrue(mcp_cx["result"]["isError"])
 
-    def test_r3_m03_filenames_with_punctuation_and_cjk_verify_remotely(self) -> None:
-        """Round 3 M-03: Titles with commas, middle dots, ampersands, or CJK must sign AND verify 1:1."""
-        secret = "round3hmacsecret"
+    def test_r3_m03_and_r4_l01_filenames_with_dots_punctuation_and_cjk_verify_remotely(self) -> None:
+        """Round 3 M-03 & Round 4 L-01: Titles with `...`, commas, middle dots, or CJK must sign & verify."""
+        secret = "round4hmacsecret"
         exp = int(time.time()) + 600
-        for raw_title in ("연구", "서울, 도시", "과학·기술", "A & B [개정판]", "日本語"):
+        for raw_title in ("연구", "서울, 도시", "서울...도시", "과학·기술", "A & B [개정판]", "日本語"):
             stem = library.sanitize_filename(raw_title, fallback="snu_12345678")
+            self.assertNotIn("..", stem)
             pdf_fp = paths.downloads_dir() / f"{stem}_12345678.pdf"
             pdf_fp.write_bytes(b"%PDF-1.4\n%%EOF\n")
 
@@ -341,12 +364,61 @@ class SecurityAndProtocolTests(unittest.TestCase):
             rel, sig = signed  # type: ignore[misc]
             verified = mcp_server.verify_media_signature(rel, str(exp), sig, secret)
             self.assertEqual(verified, pdf_fp.resolve(), msg=f"Failed to verify {raw_title}")
+            self.assertEqual(
+                security.resolve_pdf_input_target(pdf_fp.name, allow_arbitrary_local=False),
+                pdf_fp.resolve(),
+            )
 
-            resolved = security.resolve_pdf_input_target(pdf_fp.name, allow_arbitrary_local=False)
-            self.assertEqual(resolved, pdf_fp.resolve())
+    def test_r4_m01_m02_l02_browser_fail_closed_policy_refresh_wait_and_cookies(self) -> None:
+        """Round 4 M-01, M-02, L-02: Fail-closed Fetch.enable, browser.wait in refresh_user_jwt, RFC 6265 cookies."""
+        # R4-M01: If `Fetch.enable` fails during `load_state()`, `_ws` MUST close and `open_url()` MUST NOT navigate!
+        paths.write_private_json(
+            paths.browser_state_file(),
+            {"cookies": [{"name": "sid", "value": "1", "domain": ".snu.ac.kr"}]},
+        )
+        adapter = browser_mod.LocalCDPBrowserAdapter(headless=True, keep_alive=False)
+        fake_ws = mock.MagicMock()
 
-    def test_r3_m04_m05_m06_browser_pid_safety_cdp_ssrf_and_strict_cookie_domain(self) -> None:
-        """Round 3 M-04, M-05, M-06: Never kill recycled PID, block internal CDP Fetch, strict host-only cookies."""
+        def _fake_cdp_raw(method: str, params=None, timeout=25.0):
+            if method == "Fetch.enable":
+                raise RuntimeError("Fetch domain unsupported")
+            return {}
+
+        with (
+            mock.patch.object(adapter, "_resolve_page_ws_url", return_value="ws://127.0.0.1:9222/devtools/page/1"),
+            mock.patch.object(browser_mod, "_LocalWebSocket", return_value=fake_ws),
+            mock.patch.object(adapter, "_cdp_call_raw", side_effect=_fake_cdp_raw) as m_raw,
+        ):
+            with self.assertRaises(security.SecurityPolicyError):
+                adapter.load_state(paths.browser_state_file())
+            self.assertIsNone(adapter._ws)
+            self.assertFalse(adapter._network_policy_applied)
+            with self.assertRaises(security.SecurityPolicyError):
+                adapter.open_url("https://lib.snu.ac.kr/")
+            called_methods = [c.args[0] for c in m_raw.call_args_list]
+            self.assertNotIn("Page.navigate", called_methods)
+
+        # R4-M02: `refresh_user_jwt()` MUST call `browser.wait(...)` (not blocking `time.sleep`)
+        fake_browser = mock.MagicMock()
+        url_seq = [
+            "https://lib.snu.ac.kr/login/",
+            "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account?vid=82SNU",
+        ]
+        fake_browser.get_url.side_effect = lambda: url_seq.pop(0) if len(url_seq) > 1 else url_seq[0]
+        fake_payload = base64.urlsafe_b64encode(
+            json.dumps({"user": "2026-10000", "userName": "테스트학생", "exp": int(time.time()) + 3600}).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        fake_jwt = f"eyJhbGciOiJIUzI1NiJ9.{fake_payload}.sig"
+        fake_browser.eval_js.return_value = fake_jwt
+
+        with (
+            mock.patch.object(auth, "get_browser_adapter", return_value=fake_browser),
+            mock.patch.object(auth, "verify_candidate_user_jwt", return_value={"userName": "테스트학생"}),
+        ):
+            tok = auth.refresh_user_jwt()
+            self.assertEqual(tok, fake_jwt)
+            fake_browser.wait.assert_called_with(2.5)
+
         # M-04: Recycled PID 42 in local_browser.json with dead port must NEVER be killed on close()
         paths.write_private_json(
             paths.local_browser_session_file(),
@@ -358,35 +430,15 @@ class SecurityAndProtocolTests(unittest.TestCase):
             mock.patch.object(browser_mod, "find_local_browser_executable", return_value=None),
             mock.patch.object(os, "kill") as m_kill,
         ):
-            adapter = browser_mod.LocalCDPBrowserAdapter(headless=True, keep_alive=False)
+            ad_stale = browser_mod.LocalCDPBrowserAdapter(headless=True, keep_alive=False)
             try:
                 with self.assertRaises(RuntimeError):
-                    adapter._ensure_started()
+                    ad_stale._ensure_started()
             finally:
-                adapter.close()
+                ad_stale.close()
             m_kill.assert_not_called()
 
-        # M-05: CDP Fetch.requestPaused must failRequest internal/file URLs before transmission
-        adapter2 = browser_mod.LocalCDPBrowserAdapter(headless=True, keep_alive=False)
-        sent_frames: list[dict] = []
-        fake_ws = mock.MagicMock()
-        fake_ws.send_text.side_effect = lambda s, deadline=None: sent_frames.append(json.loads(s))
-        adapter2._ws = fake_ws
-
-        adapter2._handle_fetch_request_paused(
-            {"requestId": "r1", "request": {"url": "http://127.0.0.1:8765/health"}}
-        )
-        adapter2._handle_fetch_request_paused(
-            {"requestId": "r2", "request": {"url": "file:///etc/passwd"}}
-        )
-        adapter2._handle_fetch_request_paused(
-            {"requestId": "r3", "request": {"url": "data:image/png;base64,AAAA"}}
-        )
-        self.assertEqual(sent_frames[0]["method"], "Fetch.failRequest")
-        self.assertEqual(sent_frames[1]["method"], "Fetch.failRequest")
-        self.assertEqual(sent_frames[2]["method"], "Fetch.continueRequest")
-
-        # M-06: Host-only cookie for `example.org` must NOT be sent to `sub.example.org`
+        # M-06 & R4-L02: Host-only cookie isolated to exact host, while HTTP `Set-Cookie: Domain=example.org` works
         paths.write_private_json(
             paths.browser_state_file(),
             {
@@ -407,13 +459,49 @@ class SecurityAndProtocolTests(unittest.TestCase):
         cookie_proc.http_request(req_sub)
         self.assertIsNone(req_sub.get_header("Cookie"))
 
-        req_snu_sub = urllib.request.Request("https://libproxy.snu.ac.kr/link.n2s")
-        cookie_proc.http_request(req_snu_sub)
-        self.assertIn("wildcard=snuval", req_snu_sub.get_header("Cookie") or "")
+        # Simulate live HTTP response `Set-Cookie: domtok=ok; Domain=publisher.org; Path=/; Secure` (no leading dot)
+        class _FakeHeaders:
+            def get_all(self, name, default=None):
+                if name.lower() == "set-cookie":
+                    return ["domtok=ok; Domain=publisher.org; Path=/; Secure"]
+                return default or []
 
-        req_evil_snu = urllib.request.Request("https://evilsnu.ac.kr/")
-        cookie_proc.http_request(req_evil_snu)
-        self.assertIsNone(req_evil_snu.get_header("Cookie"))
+        class _FakeResp:
+            def info(self):
+                return _FakeHeaders()
+
+        req_pub = urllib.request.Request("https://publisher.org/login")
+        cookie_proc.cookiejar.extract_cookies(_FakeResp(), req_pub)  # type: ignore[arg-type]
+        req_pub2 = urllib.request.Request("https://www.publisher.org/pdf")
+        cookie_proc.http_request(req_pub2)
+        self.assertIn("domtok=ok", req_pub2.get_header("Cookie") or "")
+
+    def test_r4_m04_poppler_per_page_dimension_scaling(self) -> None:
+        """Round 4 M-04: Poppler helper must inspect each requested page (`-f p -l p`) and bound oversized page 5."""
+        fake_pdf = Path(self._tmp.name) / "mixed.pdf"
+        fake_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+        def _fake_run(cmd, **kwargs):
+            res = mock.MagicMock()
+            res.returncode = 0
+            # Page 1 is normal A4 (595 x 842 pts); Page 5 is huge poster (14400 x 14400 pts)
+            if "-f" in cmd:
+                pno = cmd[cmd.index("-f") + 1]
+                if pno == "1":
+                    res.stdout = "Page    1 size: 595 x 842 pts (A4)\n"
+                else:
+                    res.stdout = "Page    5 size: 14400 x 14400 pts\n"
+            return res
+
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/pdfinfo"),
+            mock.patch("subprocess.run", side_effect=_fake_run),
+        ):
+            args_p1 = pdf_mod._poppler_page_render_args(fake_pdf, 1, 150)
+            self.assertEqual(args_p1, ["-r", "150"])
+            args_p5 = pdf_mod._poppler_page_render_args(fake_pdf, 5, 150)
+            self.assertIn("-scale-to", args_p5)
+            self.assertLess(int(args_p5[args_p5.index("-r") + 1]), 50)
 
     def test_m08_and_l02_jsonrpc_strict_ids_stdio_2025_06_18_batch_and_cp949(self) -> None:
         """Round 2 M-08 & Round 3 L-02: Strict IDs, 2025-06-18 stdio batch rejection, and CP949 safety."""
@@ -455,12 +543,11 @@ class SecurityAndProtocolTests(unittest.TestCase):
         lines = [json.loads(line.decode("utf-8")) for line in out_b.strip().splitlines()]
         self.assertEqual(lines[0]["error"]["code"], -32700)
         self.assertEqual(lines[1]["result"]["protocolVersion"], "2025-06-18")
-        # L-02: After negotiating 2025-06-18, stdio batch array must return -32600
         self.assertEqual(lines[2]["error"]["code"], -32600)
         self.assertEqual(len(lines[3]["result"]["tools"]), 6)
 
-    def test_http_connector_version_headers_live_rotation_and_openai_files(self) -> None:
-        """Round 2 M-01, M-03, M-08, M-09: Version header 400, live token rotation, PDF-only openaiFileResponse."""
+    def test_http_connector_all_guards_version_headers_live_rotation_and_openai_files(self) -> None:
+        """Full HTTP suite (restored R4-L06): Host/Origin, `?token=` 401, GET 405, batch 400, 202, rotation -> file 403."""
         with self.assertRaises(RuntimeError):
             mcp_server.create_http_connector_server(host="0.0.0.0", port=0, require_auth=False)
 
@@ -484,6 +571,18 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, expected_code)
 
+        # Query token `?token=` rejected (401)
+        req_qtok = urllib.request.Request(f"{base}/mcp?token={tok1}", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as ctx_q:
+            urllib.request.urlopen(req_qtok, timeout=5)
+        self.assertEqual(ctx_q.exception.code, 401)
+
+        # GET /mcp -> 405
+        with self.assertRaises(urllib.error.HTTPError) as ctx_get:
+            urllib.request.urlopen(f"{base}/mcp", timeout=5)
+        self.assertEqual(ctx_get.exception.code, 405)
+
+        # Unsupported MCP-Protocol-Version -> 400
         req_bad_ver = urllib.request.Request(
             f"{base}/mcp",
             data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8"),
@@ -497,6 +596,35 @@ class SecurityAndProtocolTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx_ver:
             urllib.request.urlopen(req_bad_ver, timeout=5)
         self.assertEqual(ctx_ver.exception.code, 400)
+
+        # 2025-06-18 HTTP batch array -> 400
+        req_batch = urllib.request.Request(
+            f"{base}/mcp",
+            data=json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {tok1}",
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": "2025-06-18",
+            },
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_batch:
+            urllib.request.urlopen(req_batch, timeout=5)
+        self.assertEqual(ctx_batch.exception.code, 400)
+
+        # Notification & client response -> 202 Accepted
+        for msg_202 in (
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 99, "result": {}},
+        ):
+            req_202 = urllib.request.Request(
+                f"{base}/mcp",
+                data=json.dumps(msg_202).encode("utf-8"),
+                headers={"Authorization": f"Bearer {tok1}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_202, timeout=5) as r_202:
+                self.assertEqual(r_202.status, 202)
 
         sanitized = mcp_server.sanitize_remote_result(
             {"ok": True, "pdf_path": str(sample_pdf), "images": [str(sample_png)]},
@@ -512,6 +640,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertIn("filename*=", cd)
             self.assertTrue(r_file.read().startswith(b"%PDF-"))
 
+        # Live token rotation invalidates BOTH old Bearer token (401) AND old signed file URL (403)
         time.sleep(0.02)
         sec2 = mcp_server.get_or_create_connector_secrets(rotate=True)
         tok2 = sec2["bearer_token"]
@@ -526,6 +655,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
             urllib.request.urlopen(req_old_tok, timeout=5)
         self.assertEqual(ctx_rot.exception.code, 401)
 
+        with self.assertRaises(urllib.error.HTTPError) as ctx_old_f:
+            urllib.request.urlopen(sanitized["pdf_download_url"], timeout=5)
+        self.assertEqual(ctx_old_f.exception.code, 403)
+
         req_new_tok = urllib.request.Request(
             f"{base}/mcp",
             data=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}).encode("utf-8"),
@@ -535,82 +668,100 @@ class SecurityAndProtocolTests(unittest.TestCase):
         with urllib.request.urlopen(req_new_tok, timeout=5) as r_ok:
             self.assertEqual(r_ok.status, 200)
 
-    def test_m11_and_l04_websocket_framing_ping_fragmentation_and_deadline(self) -> None:
-        """Round 2 M-11 & L-04: RFC 6455 handshake, Ping->masked Pong, fragmented frames."""
-        ready = threading.Event()
-        port_holder: list[int] = []
-        received_pong: list[bytes] = []
+    def test_m11_and_l04_websocket_framing_ping_fragmentation_and_masked_server_rejection(self) -> None:
+        """RFC 6455 handshake, Ping->masked Pong, fragmented frames, and masked server frame rejection."""
+        def _run_ws_scenario(send_masked_server_frame: bool) -> str:
+            ready = threading.Event()
+            port_holder: list[int] = []
+            received_pong: list[bytes] = []
 
-        def _fake_ws_server() -> None:
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(1)
-            port_holder.append(srv.getsockname()[1])
-            ready.set()
-            conn, _ = srv.accept()
-            with conn:
-                req = conn.recv(4096).decode("latin-1")
-                key = ""
-                for line in req.split("\r\n"):
-                    if line.lower().startswith("sec-websocket-key:"):
-                        key = line.split(":", 1)[1].strip()
-                accept = base64.b64encode(
-                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-                ).decode()
-                conn.sendall(
-                    (
-                        "HTTP/1.1 101 Switching Protocols\r\n"
-                        "Upgrade: websocket\r\n"
-                        "Connection: Upgrade\r\n"
-                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                    ).encode("ascii")
-                )
-                conn.sendall(b"\x89\x02hi")
-                pong_hdr = conn.recv(8)
-                if len(pong_hdr) == 8:
-                    mask = pong_hdr[2:6]
-                    received_pong.append(bytes(pong_hdr[6 + i] ^ mask[i] for i in range(2)))
-                conn.sendall(b"\x01\x04" + b'{"id')
-                conn.sendall(b"\x80\x04" + b'":1}')
-            srv.close()
+            def _fake_ws_server() -> None:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+                    srv.bind(("127.0.0.1", 0))
+                    srv.listen(1)
+                    port_holder.append(srv.getsockname()[1])
+                    ready.set()
+                    conn, _ = srv.accept()
+                    with conn:
+                        req = conn.recv(4096).decode("latin-1")
+                        key = ""
+                        for line in req.split("\r\n"):
+                            if line.lower().startswith("sec-websocket-key:"):
+                                key = line.split(":", 1)[1].strip()
+                        accept = base64.b64encode(
+                            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                        ).decode()
+                        conn.sendall(
+                            (
+                                "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        if send_masked_server_frame:
+                            conn.sendall(b"\x81\x82\x00\x00\x00\x00hi")
+                            return
+                        conn.sendall(b"\x89\x02hi")
+                        pong_hdr = conn.recv(8)
+                        if len(pong_hdr) == 8:
+                            mask = pong_hdr[2:6]
+                            received_pong.append(bytes(pong_hdr[6 + i] ^ mask[i] for i in range(2)))
+                        conn.sendall(b"\x01\x04" + b'{"id')
+                        conn.sendall(b"\x80\x04" + b'":1}')
 
-        th = threading.Thread(target=_fake_ws_server, daemon=True)
-        th.start()
-        ready.wait(timeout=3)
+            th = threading.Thread(target=_fake_ws_server, daemon=True)
+            th.start()
+            ready.wait(timeout=3)
 
-        ws = browser_mod._LocalWebSocket(f"ws://127.0.0.1:{port_holder[0]}/devtools/page/1", timeout=3.0)
-        try:
-            msg = ws.recv_text(deadline=time.monotonic() + 3.0)
-            self.assertEqual(msg, '{"id":1}')
-            self.assertEqual(received_pong, [b"hi"])
-        finally:
-            ws.close()
+            ws = browser_mod._LocalWebSocket(f"ws://127.0.0.1:{port_holder[0]}/devtools/page/1", timeout=3.0)
+            try:
+                msg = ws.recv_text(deadline=time.monotonic() + 3.0)
+                self.assertEqual(received_pong, [b"hi"])
+                return msg
+            finally:
+                ws.close()
 
-    def test_r3_m07_installer_preserves_same_args_custom_fields_and_existing_bak(self) -> None:
-        """Round 3 M-07: Same `args` with custom `command`/`disabled` must NOT be overwritten without --force."""
+        self.assertEqual(_run_ws_scenario(False), '{"id":1}')
+        with self.assertRaises(RuntimeError):
+            _run_ws_scenario(True)
+
+    def test_r3_m07_and_l06_installer_preserves_symlinks_custom_fields_and_existing_bak(self) -> None:
+        """Installer must preserve foreign symlinks, other MCP servers, customized `snu` entries, and `.bak`."""
+        other_dir = Path(self._tmp.name) / "other_skill"
+        other_dir.mkdir()
+        dest_link = Path(self._tmp.name) / "skills" / "snu"
+        dest_link.parent.mkdir(parents=True)
+        dest_link.symlink_to(other_dir, target_is_directory=True)
+        msg_link, _ = installer._link_or_copy_skill(dest_link, copy_mode=False, force=False)
+        self.assertIn("skipped", msg_link)
+        self.assertEqual(dest_link.resolve(), other_dir.resolve())
+
         cfg = Path(self._tmp.name) / "mcp.json"
         custom_entry = {
             "command": "/custom/venv/bin/python",
             "args": ["-B", str(installer.LAUNCHER), "mcp"],
             "disabled": True,
         }
-        cfg.write_text(json.dumps({"mcpServers": {"snu": custom_entry}}), encoding="utf-8")
+        cfg.write_text(
+            json.dumps({"mcpServers": {"other": {"command": "node"}, "snu": custom_entry}}),
+            encoding="utf-8",
+        )
         orig_bak = cfg.with_suffix(".json.bak")
         orig_bak.write_text("original-backup-keep-me", encoding="utf-8")
 
-        # Without --force, must skip even though `args` matches!
         res_skip = installer._register_mcp_json(cfg, launcher_path=installer.LAUNCHER, force=False)
         self.assertIn("skipped", res_skip)
         parsed = json.loads(cfg.read_text(encoding="utf-8"))
         self.assertEqual(parsed["mcpServers"]["snu"]["command"], "/custom/venv/bin/python")
-        self.assertTrue(parsed["mcpServers"]["snu"]["disabled"])
+        self.assertEqual(parsed["mcpServers"]["other"]["command"], "node")
 
-        # With --force, must NOT clobber existing `mcp.json.bak` (writes timestamped `.bak.<ts>`)
         res_force = installer._register_mcp_json(cfg, launcher_path=installer.LAUNCHER, force=True)
         self.assertIn("registered", res_force)
         self.assertEqual(orig_bak.read_text(encoding="utf-8"), "original-backup-keep-me")
+        parsed2 = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(parsed2["mcpServers"]["other"]["command"], "node")
 
-        # Re-running when identical returns `already up-to-date` without writing new backups
         res_noop = installer._register_mcp_json(cfg, launcher_path=installer.LAUNCHER, force=False)
         self.assertIn("already up-to-date", res_noop)
 

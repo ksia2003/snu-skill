@@ -2,10 +2,11 @@
 """
 Cross-platform installer for `snu-skill` (macOS / Windows / Linux).
 
-Hardened in Round 3:
+Hardened through Round 4:
 - Compares the ENTIRE `mcpServers.snu` object before writing: leaves identical entries untouched,
   and refuses to overwrite ANY customized field (`command`, `env`, `disabled`, etc.) without `--force`.
-- Preserves existing `.bak` backups by writing timestamped `.bak.<ts>` files when `.bak` exists.
+- Uses nanosecond-precision unique backup names (`.bak.<time_ns>`) so rapid repeated `--force` runs
+  never collide or overwrite existing `.bak` backups.
 - Detects Windows directory junctions on Python 3.10+ via `st_file_attributes & 0x400`.
 """
 
@@ -61,6 +62,17 @@ def _is_link(p: Path) -> bool:
     return False
 
 
+def _unique_backup_path(target: Path, *, prefer_plain_bak: bool = False) -> Path:
+    if prefer_plain_bak:
+        plain = target.with_suffix(target.suffix + ".bak")
+        if not plain.exists() and not _is_link(plain):
+            return plain
+    while True:
+        cand = target.with_name(f"{target.name}.bak.{time.time_ns()}")
+        if not cand.exists() and not _is_link(cand):
+            return cand
+
+
 def _stage_clean_copy(staging_dir: Path) -> None:
     staging_dir.mkdir(parents=True, exist_ok=True)
     ignore_fn = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store", "*.bak*")
@@ -102,7 +114,7 @@ def _link_or_copy_skill(
     if not copy_mode:
         backup_link: Path | None = None
         if exists_or_link:
-            backup_link = dest.with_name(f"{dest.name}.bak.{int(time.time())}")
+            backup_link = _unique_backup_path(dest)
             dest.rename(backup_link)
         try:
             dest.symlink_to(REPO_ROOT, target_is_directory=True)
@@ -118,7 +130,7 @@ def _link_or_copy_skill(
         stage_target = tmp_stage / "snu"
         _stage_clean_copy(stage_target)
         if exists_or_link:
-            backup_dir = dest.with_name(f"{dest.name}.bak.{int(time.time())}")
+            backup_dir = _unique_backup_path(dest)
             dest.rename(backup_dir)
         stage_target.rename(dest)
         return f"copied -> {dest}", dest / "scripts" / "snu"
@@ -167,9 +179,7 @@ def _register_mcp_json(config_path: Path, *, launcher_path: Path, force: bool = 
             )
 
     if had_existing:
-        bak_path = config_path.with_suffix(config_path.suffix + ".bak")
-        if bak_path.exists():
-            bak_path = config_path.with_suffix(f"{config_path.suffix}.bak.{int(time.time())}")
+        bak_path = _unique_backup_path(config_path, prefer_plain_bak=True)
         shutil.copy2(config_path, bak_path)
 
     servers["snu"] = desired_entry

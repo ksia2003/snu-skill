@@ -1,11 +1,13 @@
 """
 OS-standard secure storage paths strictly outside the Git repository.
 
-Hardened in Round 3:
-- Detects Windows directory junctions / reparse points on Python 3.10+ (`st_file_attributes & 0x400`)
-  as well as Python 3.12+ `Path.is_junction()`.
-- Uses bounded non-blocking retry loop (`msvcrt.LK_NBLCK` up to 60s) on Windows so cross-process
-  file locks do not fail after `LK_LOCK`'s 10-second cap.
+Hardened through Round 4:
+- Rejects `SNU_DATA_DIR` / `XDG_DATA_HOME` paths inside the skill repository.
+- Detects symlinks and Windows directory junctions / reparse points on Python 3.10+ (`st_file_attributes & 0x400`).
+- Provides separate `chrome-profile` and `chrome-login-profile` directories so opening a visible
+  login window never forces termination of a running headless `web-view` reader browser.
+- Re-entrant cross-thread and cross-process file lock (`msvcrt.LK_NBLCK` bounded retry on Windows,
+  `fcntl.flock` on POSIX).
 """
 
 from __future__ import annotations
@@ -128,6 +130,10 @@ def local_browser_session_file() -> Path:
     return get_data_dir() / "local_browser.json"
 
 
+def local_login_browser_session_file() -> Path:
+    return get_data_dir() / "local_login_browser.json"
+
+
 def browser_lock_file() -> Path:
     return get_data_dir() / "browser.lock"
 
@@ -148,8 +154,8 @@ def views_dir() -> Path:
     return get_data_dir() / "views"
 
 
-def chrome_profile_dir() -> Path:
-    d = get_data_dir() / "chrome-profile"
+def _ensure_private_profile_dir(name: str) -> Path:
+    d = get_data_dir() / name
     if d.exists() and _is_link_or_junction(d):
         raise PermissionError("크롬 프로필 폴더에는 심볼릭 링크를 사용할 수 없어.")
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -159,6 +165,14 @@ def chrome_profile_dir() -> Path:
         except OSError:
             pass
     return d
+
+
+def chrome_profile_dir() -> Path:
+    return _ensure_private_profile_dir("chrome-profile")
+
+
+def chrome_login_profile_dir() -> Path:
+    return _ensure_private_profile_dir("chrome-login-profile")
 
 
 @contextlib.contextmanager

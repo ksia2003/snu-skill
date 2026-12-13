@@ -1,18 +1,17 @@
 """
 Pluggable Browser Adapter (zero required third-party dependencies).
 
-Hardened in Round 3:
-- Ownership-verified process management (`_is_our_browser_process`): inspects OS process
-  command line (`/proc/<pid>/cmdline`, `ps`, `Get-CimInstance`) to confirm `--user-data-dir`
-  and `--remote-debugging-port` belong to `snu-skill` BEFORE killing any saved PID, and
-  `close()` never terminates external PIDs when `self._proc is None` (fixes recycled-PID risk).
-- Pre-request browser SSRF interception via CDP `Fetch.enable` (`Fetch.requestPaused`) +
-  `Network.setBlockedURLs`: every browser HTTP(S) navigation, redirect hop, iframe, XHR,
-  `fetch()`, and subresource is validated through `security.validate_external_url` BEFORE
-  Chrome transmits the request; policy setup failures raise instead of being ignored.
-- `ServerBrowserAdapter` pre-flights redirect chains through DNS-pinned `security.build_safe_opener()`
-  before opening URLs in `server-browser`.
-- Preserves active `reader` tabs when interactive login finishes (`close_role_tab_and_maybe_browser`).
+Hardened through Round 4:
+- Fail-closed CDP network security policy (`_apply_network_security_policy`): checked before
+  every CDP command; if `Network.setBlockedURLs` or `Fetch.enable` fails, the WebSocket is
+  immediately closed and `security.SecurityPolicyError` is raised (never swallowed by `load_state`).
+- Active CDP sessions intercept HTTP(S)/file requests via `Fetch.requestPaused` (`security.validate_external_url`)
+  before Chrome transmits them; detached `keep_alive` interactive windows disable `Fetch` pause
+  only while Python is disconnected so manual user login remains responsive.
+- Dedicated `chrome-login-profile` for interactive `login` role windows so opening a visible
+  login window never terminates a running headless `web-view` reader session.
+- Ownership-verified process management (`_is_our_browser_process`) prevents recycled OS PIDs
+  from ever being signaled.
 """
 
 from __future__ import annotations
@@ -74,7 +73,7 @@ def _validate_nav_url(url: str) -> str:
 
 
 def _preflight_validate_redirect_chain(url: str) -> None:
-    """Validate URL and any HTTP 30x redirect targets via DNS-pinned `build_safe_opener`."""
+    """Pre-check URL and HTTP 30x redirects via DNS-pinned `build_safe_opener`."""
     if url == "about:blank":
         return
     security.validate_external_url(url)
@@ -92,11 +91,9 @@ def _preflight_validate_redirect_chain(url: str) -> None:
     except security.SecurityPolicyError:
         raise
     except urllib.error.HTTPError as he:
-        # HTTP 401/403/404/405 from public origin is fine; SSRF redirect would raise SecurityPolicyError
         if he.url:
             security.validate_external_url(he.url)
     except Exception:
-        # Network timeout/TLS quirks on academic hosts are handled by browser; DNS was already checked
         pass
 
 
@@ -129,12 +126,11 @@ def _pid_is_alive(pid: int) -> bool:
 
 
 def _is_our_browser_process(pid: int, prof: Path) -> bool:
-    """Verify `pid` is actually a browser instance launched with our `chrome-profile` directory."""
+    """Verify `pid` is actually a browser instance launched with our `prof` directory."""
     if pid <= 0 or not _pid_is_alive(pid):
         return False
     prof_marker = str(prof)
 
-    # 1. Linux `/proc/<pid>/cmdline`
     proc_cmd = Path(f"/proc/{pid}/cmdline")
     if proc_cmd.exists():
         try:
@@ -143,7 +139,6 @@ def _is_our_browser_process(pid: int, prof: Path) -> bool:
         except OSError:
             return False
 
-    # 2. macOS / BSD `ps`
     if os.name != "nt":
         try:
             res = subprocess.run(
@@ -160,7 +155,6 @@ def _is_our_browser_process(pid: int, prof: Path) -> bool:
         except Exception:
             return False
 
-    # 3. Windows CIM process CommandLine check
     try:
         ps_cmd = f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}').CommandLine"
         res = subprocess.run(
@@ -419,7 +413,7 @@ def find_local_browser_executable() -> str | None:
 
 
 class LocalCDPBrowserAdapter:
-    """Cross-platform local browser controller with per-role tab isolation and CDP SSRF guard."""
+    """Cross-platform local browser controller with per-role isolation and fail-closed CDP SSRF guard."""
 
     name = "local-cdp"
 
@@ -445,6 +439,16 @@ class LocalCDPBrowserAdapter:
         self._blocked_ssrf_urls: list[str] = []
         self._msg_id = 0
 
+    def _profile_dir(self) -> Path:
+        if self.tab_role == "login":
+            return paths.chrome_login_profile_dir()
+        return paths.chrome_profile_dir()
+
+    def _session_file(self) -> Path:
+        if self.tab_role == "login":
+            return paths.local_login_browser_session_file()
+        return paths.local_browser_session_file()
+
     @staticmethod
     def _pick_free_port() -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -461,7 +465,6 @@ class LocalCDPBrowserAdapter:
 
     @staticmethod
     def _kill_verified_browser_pid(pid: int, prof: Path) -> None:
-        """Terminate `pid` ONLY after verifying OS process ownership matches our Chrome profile."""
         if not _is_our_browser_process(pid, prof):
             return
         try:
@@ -486,7 +489,6 @@ class LocalCDPBrowserAdapter:
     def _close_ws(self) -> None:
         if self._ws is not None:
             if self._network_policy_applied:
-                # Detach Fetch interception cleanly before disconnecting so keep_alive windows remain responsive
                 try:
                     self._msg_id += 1
                     self._ws.send_text(
@@ -500,7 +502,7 @@ class LocalCDPBrowserAdapter:
         self._network_policy_applied = False
 
     def _read_session_record(self) -> dict[str, Any]:
-        return paths.read_private_json(paths.local_browser_session_file()) or {}
+        return paths.read_private_json(self._session_file()) or {}
 
     def _save_session_record(self) -> None:
         if not self._port:
@@ -519,7 +521,7 @@ class LocalCDPBrowserAdapter:
             rec["reader_target_id"] = self._target_id
         elif self.tab_role == "login" and self._target_id is not None:
             rec["login_target_id"] = self._target_id
-        paths.write_private_json(paths.local_browser_session_file(), rec)
+        paths.write_private_json(self._session_file(), rec)
 
     def _try_reattach_saved(self, want_headless: bool) -> bool:
         saved = self._read_session_record()
@@ -528,11 +530,11 @@ class LocalCDPBrowserAdapter:
         port = int(saved.get("port") or 0)
         pid = int(saved.get("pid") or 0)
         saved_headless = bool(saved.get("headless", True))
-        prof = paths.chrome_profile_dir()
+        prof = self._profile_dir()
         if port and self._cdp_alive(port):
             if (not want_headless) and saved_headless:
                 self._kill_verified_browser_pid(pid, prof)
-                paths.local_browser_session_file().unlink(missing_ok=True)
+                self._session_file().unlink(missing_ok=True)
                 time.sleep(0.4)
                 return False
             self._port = port
@@ -543,9 +545,8 @@ class LocalCDPBrowserAdapter:
             elif self.tab_role == "login":
                 self._target_id = saved.get("login_target_id") or None
             return True
-        # Dead CDP port: if `pid` is NOT our browser process (e.g. recycled OS PID), discard stale file!
         if not _is_our_browser_process(pid, prof):
-            paths.local_browser_session_file().unlink(missing_ok=True)
+            self._session_file().unlink(missing_ok=True)
         return False
 
     def _ensure_started(self, headless: bool | None = None) -> int:
@@ -572,14 +573,14 @@ class LocalCDPBrowserAdapter:
                     "Chrome을 설치하거나 `SNU_CHROME_PATH` 환경변수에 브라우저 경로를 지정해 줘."
                 )
 
-            prof = paths.chrome_profile_dir()
+            prof = self._profile_dir()
             saved = self._read_session_record()
             saved_pid = int(saved.get("pid") or 0)
             if _is_our_browser_process(saved_pid, prof) or _profile_has_live_singleton_owner(prof):
                 raise RuntimeError(
                     "동일한 크롬 프로필을 사용 중인 브라우저 프로세스가 이미 실행 중이야. 잠시 후 다시 시도해 줘."
                 )
-            paths.local_browser_session_file().unlink(missing_ok=True)
+            self._session_file().unlink(missing_ok=True)
             for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
                 lp = prof / lock_name
                 if lp.is_symlink() or lp.exists():
@@ -700,7 +701,6 @@ class LocalCDPBrowserAdapter:
         return created["webSocketDebuggerUrl"]
 
     def _handle_fetch_request_paused(self, params: dict[str, Any]) -> None:
-        """Intercept every browser request BEFORE Chrome transmits it over the network."""
         if self._ws is None:
             return
         req_id = params.get("requestId")
@@ -737,8 +737,10 @@ class LocalCDPBrowserAdapter:
             pass
 
     def _apply_network_security_policy(self) -> None:
-        if self._network_policy_applied or self._ws is None:
+        if self._network_policy_applied:
             return
+        if self._ws is None:
+            raise security.SecurityPolicyError("브라우저 제어 채널이 열려 있지 않아.")
         self._cdp_call_raw("Network.enable", {}, timeout=8.0)
         self._cdp_call_raw(
             "Network.setBlockedURLs", {"urls": _CDP_BLOCKED_URL_PATTERNS}, timeout=8.0
@@ -804,8 +806,18 @@ class LocalCDPBrowserAdapter:
                 try:
                     if self._ws is None:
                         self._ws = _LocalWebSocket(self._resolve_page_ws_url(), timeout=timeout)
-                        self._apply_network_security_policy()
+                    if not self._network_policy_applied:
+                        try:
+                            self._apply_network_security_policy()
+                        except Exception as pol_err:
+                            self._close_ws()
+                            raise security.SecurityPolicyError(
+                                f"브라우저 네트워크 보안 정책 설치에 실패해 탐색을 중단했어: {pol_err}"
+                            ) from pol_err
                     return self._cdp_call_raw(method, params=params, timeout=timeout)
+                except security.SecurityPolicyError:
+                    self._close_ws()
+                    raise
                 except TimeoutError:
                     self._close_ws()
                     raise
@@ -844,6 +856,8 @@ class LocalCDPBrowserAdapter:
                 self._cdp_call("Network.enable")
                 self._cdp_call("Network.setCookies", {"cookies": clean_cookies})
             return True
+        except security.SecurityPolicyError:
+            raise
         except Exception:
             return False
 
@@ -853,6 +867,8 @@ class LocalCDPBrowserAdapter:
             res = self._cdp_call("Network.getAllCookies")
             paths.write_private_json(state_path, {"cookies": res.get("cookies") or []})
             return True
+        except security.SecurityPolicyError:
+            raise
         except Exception:
             return False
 
@@ -984,6 +1000,8 @@ class LocalCDPBrowserAdapter:
                                 "user_name": verified_payload.get("userName"),
                                 "message": f"로그인 완료 및 서버 검증·세션 저장됨: {verified_payload.get('userName')}",
                             }
+            except security.SecurityPolicyError:
+                raise
             except Exception:
                 pass
             self.wait(1.5)
@@ -1009,7 +1027,6 @@ class LocalCDPBrowserAdapter:
         self._proc = None
 
     def close_role_tab_and_maybe_browser(self) -> None:
-        """Close the pinned role tab (e.g. finished login tab) without killing active reader tabs."""
         port = self._port
         tid = self._target_id
         self._close_ws()
@@ -1021,7 +1038,7 @@ class LocalCDPBrowserAdapter:
         elif self.tab_role == "reader":
             saved["reader_target_id"] = ""
         if saved.get("reader_target_id") or saved.get("login_target_id"):
-            paths.write_private_json(paths.local_browser_session_file(), saved)
+            paths.write_private_json(self._session_file(), saved)
             self._target_id = None
         else:
             self.stop_persistent()
@@ -1030,8 +1047,8 @@ class LocalCDPBrowserAdapter:
         self._close_ws()
         saved = self._read_session_record()
         if saved.get("pid"):
-            self._kill_verified_browser_pid(int(saved["pid"]), paths.chrome_profile_dir())
-        paths.local_browser_session_file().unlink(missing_ok=True)
+            self._kill_verified_browser_pid(int(saved["pid"]), self._profile_dir())
+        self._session_file().unlink(missing_ok=True)
         self._terminate_own_proc()
         self._port = None
         self._target_id = None
@@ -1043,17 +1060,14 @@ class LocalCDPBrowserAdapter:
         if self._created_ephemeral_tab and port and tid:
             self._close_tab(port, tid)
             self._created_ephemeral_tab = False
-            if self._attached_existing_browser:
-                return
         if self.keep_alive:
             if self._port:
                 self._save_session_record()
             return
         if self._attached_existing_browser:
             return
-        # Never touch external/saved PIDs if this adapter instance did not spawn `self._proc`!
         if self._proc is not None:
-            paths.local_browser_session_file().unlink(missing_ok=True)
+            self._session_file().unlink(missing_ok=True)
             self._terminate_own_proc()
         self._port = None
         self._target_id = None

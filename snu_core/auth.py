@@ -1,14 +1,14 @@
 """
 Universal SNU Authentication Service (`snu_core.auth`).
 
-Hardened in Round 2:
+Hardened through Round 4:
 - Uses DNS-pinned `security.build_safe_opener()` to prevent DNS-rebinding TOCTOU and strip
   credentials across cross-origin redirects.
 - Enforces `https://` scheme and trusted SNU/Primo domains on all login URLs.
 - Validates candidate user JWTs against Primo's live `myaccount/counters` endpoint BEFORE
-  overwriting `auth.json` (preserving any previous valid session on verification failure).
-- Serializes multi-step browser auth workflows via `paths.browser_operation_lock()` and
-  uses isolated `ephemeral` / `login` tab roles.
+  overwriting `auth.json`.
+- Uses `browser.wait(...)` instead of `time.sleep(...)` in `refresh_user_jwt()` so CDP
+  `Fetch.requestPaused` events are actively pumped during automatic SSO redirects.
 """
 
 from __future__ import annotations
@@ -178,6 +178,7 @@ def _extract_jwt_from_adapter(browser: Any) -> str | None:
 def refresh_user_jwt() -> str:
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
+        wait_fn = getattr(browser, "wait", time.sleep)
         try:
             browser.load_state(paths.browser_state_file())
             browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
@@ -191,7 +192,7 @@ def refresh_user_jwt() -> str:
                         '(() => { const a = document.querySelector("a[href*=\\"spLogin.php\\"]"); if (a) { a.click(); return true; } return false; })()',
                         mutating=True,
                     )
-                    time.sleep(2.5)
+                    wait_fn(2.5)
                     continue
 
                 if "nsso.snu.ac.kr" in cur_url or ("lib.snu.ac.kr/login" in cur_url and clicked_sso):
@@ -207,7 +208,7 @@ def refresh_user_jwt() -> str:
                         paths.auth_file(), {"jwt": token, "saved_at": int(time.time())}
                     )
                     return token
-                time.sleep(1.2)
+                wait_fn(1.2)
 
             raise AuthRequiredError(
                 "서울대 로그인 세션을 자동 갱신하지 못했어. `snu auth login`으로 다시 로그인해 줘."
@@ -308,7 +309,6 @@ def auth_save() -> dict[str, Any]:
                 )
                 browser.close_role_tab_and_maybe_browser()
             else:
-                # Save cookies from login browser first, then verify via refresh_user_jwt
                 saved_state = browser.save_state(paths.browser_state_file())
                 browser.close_role_tab_and_maybe_browser()
                 token = refresh_user_jwt()

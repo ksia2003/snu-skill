@@ -1,9 +1,11 @@
 """
 Cross-platform PDF adapter (macOS / Windows / Linux).
 
-Hardened in Round 3:
-- Pre-render page dimension inspection (`pdfinfo`) and `-scale-to` pixel cap on `pdftoppm`
-  so oversized poster/architectural PDFs cannot exhaust memory before PNG size checks run.
+Hardened through Round 4:
+- Per-page `pdfinfo -f <p> -l <p>` dimension inspection in Poppler (`_poppler_page_render_args`):
+  checks the exact dimensions of EVERY requested page (not just page 1) before running `pdftoppm`,
+  scales down oversized blueprint/poster pages below `MAX_PAGE_PIXELS`, and enforces a conservative
+  `-scale-to 2400` ceiling whenever page dimensions cannot be inspected beforehand.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ from typing import Any
 
 _PDFIUM_LOCK = threading.RLock()
 MAX_PAGE_PIXELS = 25_000_000          # ~5000 x 5000 pixels per page ceiling
-MAX_POPPLER_DIMENSION_PX = 5000       # Pre-render raster dimension cap for pdftoppm
+MAX_POPPLER_DIMENSION_PX = 5000       # Max single-axis dimension for oversized pages
+FALLBACK_UNKNOWN_SIZE_BOX_PX = 2400   # Conservative ceiling (~5.76M px) if pdfinfo lacks page size
 MAX_FALLBACK_SCAN_BYTES = 16_777_216  # 16 MB cap on pure-Python fallback scan
 
 
@@ -74,32 +77,40 @@ def detect_pdf_capabilities() -> dict[str, bool]:
     }
 
 
-def _poppler_safe_dpi(pdf_path: Path, requested_dpi: int) -> int:
-    """Compute a safe DPI for `pdftoppm` from `pdfinfo` page dimensions before rasterizing."""
-    if not shutil.which("pdfinfo"):
-        return requested_dpi
-    try:
-        proc = subprocess.run(
-            ["pdfinfo", str(pdf_path)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=8,
-        )
-        if proc.returncode == 0:
-            m = re.search(r"Page size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts", proc.stdout)
-            if m:
-                w_pt = max(1.0, float(m.group(1)))
-                h_pt = max(1.0, float(m.group(2)))
-                est_px = (w_pt * requested_dpi / 72.0) * (h_pt * requested_dpi / 72.0)
-                if est_px > MAX_PAGE_PIXELS:
-                    scaled = int(math.sqrt(MAX_PAGE_PIXELS * 72.0 * 72.0 / (w_pt * h_pt)))
-                    return max(36, min(requested_dpi, scaled))
-    except Exception:
-        pass
-    return requested_dpi
+def _poppler_page_render_args(pdf_path: Path, page_no: int, requested_dpi: int) -> list[str]:
+    """Inspect the exact page's dimensions via `pdfinfo -f p -l p` and bound raster size pre-render."""
+    if shutil.which("pdfinfo"):
+        try:
+            proc = subprocess.run(
+                ["pdfinfo", "-f", str(page_no), "-l", str(page_no), str(pdf_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            if proc.returncode == 0:
+                sizes = re.findall(
+                    r"Page(?:\s+\d+)?\s+size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts",
+                    proc.stdout,
+                )
+                if sizes:
+                    w_pt = max(1.0, max(float(s[0]) for s in sizes))
+                    h_pt = max(1.0, max(float(s[1]) for s in sizes))
+                    w_px = w_pt * requested_dpi / 72.0
+                    h_px = h_pt * requested_dpi / 72.0
+                    est_px = w_px * h_px
+                    if est_px <= MAX_PAGE_PIXELS and max(w_px, h_px) <= MAX_POPPLER_DIMENSION_PX:
+                        return ["-r", str(requested_dpi)]
+                    scaled_by_area = math.sqrt(MAX_PAGE_PIXELS * 72.0 * 72.0 / (w_pt * h_pt))
+                    scaled_by_side = MAX_POPPLER_DIMENSION_PX * 72.0 / max(w_pt, h_pt)
+                    safe_dpi = max(18, min(requested_dpi, int(min(scaled_by_area, scaled_by_side))))
+                    return ["-r", str(safe_dpi), "-scale-to", str(MAX_POPPLER_DIMENSION_PX)]
+        except Exception:
+            pass
+    # Fallback when page dimensions could not be determined: hard-cap bounding box at 2400x2400 px
+    return ["-r", str(min(requested_dpi, 150)), "-scale-to", str(FALLBACK_UNKNOWN_SIZE_BOX_PX)]
 
 
 def get_pdf_info(pdf_path: Path) -> dict[str, Any]:
@@ -315,8 +326,8 @@ def render_pdf_pages(
                         pass
 
     if _has_poppler():
-        eff_dpi = _poppler_safe_dpi(pdf_path, clamped_dpi)
         for p in pages[:10]:
+            scale_args = _poppler_page_render_args(pdf_path, p, clamped_dpi)
             fd, tmp_prefix_raw = tempfile.mkstemp(dir=str(out_dir), prefix=f".ppm{p:04d}.")
             os.close(fd)
             Path(tmp_prefix_raw).unlink(missing_ok=True)
@@ -326,17 +337,15 @@ def render_pdf_pages(
                 cmd = [
                     "pdftoppm",
                     "-png",
-                    "-r",
-                    str(eff_dpi),
+                    *scale_args,
                     "-singlefile",
                     "-f",
                     str(p),
                     "-l",
                     str(p),
+                    str(pdf_path),
+                    tmp_prefix_raw,
                 ]
-                if eff_dpi < clamped_dpi:
-                    cmd.extend(["-scale-to", str(MAX_POPPLER_DIMENSION_PX)])
-                cmd.extend([str(pdf_path), tmp_prefix_raw])
                 proc = subprocess.run(
                     cmd,
                     stdin=subprocess.DEVNULL,
