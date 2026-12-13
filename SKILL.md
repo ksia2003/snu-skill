@@ -62,7 +62,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
      "$SNU" library pdf-toc "<PDF경로 또는 record_id>" [--keyword "실험 결과"]
      "$SNU" library pdf-view "<PDF경로 또는 record_id>" --pages 1-5
      ```
-   - 참고: PDF 페이지 이미지 변환·텍스트 추출은 `Poppler`(`pdftoppm`/`pdftotext`) 또는 선택 패키지 `pip install "snu-skill[pdf]"`(`pypdfium2` + `Pillow`)가 설치된 환경에서 동작하며, 응답의 `capabilities` 필드로 지원 여부가 표시된다.
+   - 참고: PDF 페이지 이미지 변환·텍스트 추출은 `Poppler`(`pdftoppm`/`pdftotext`) 또는 선택 패키지 `pip install ".[pdf]"`(`pip install "snu-skill[pdf]"`, `pypdfium2` + `Pillow`)가 설치된 환경에서 동작하며, 응답의 `capabilities` 필드로 지원 여부가 표시된다.
 2. **파일 다운로드가 없는 웹 전용 열람기 자료**
    - 한 장씩 캡처하지 말고 **한 번에 5~10페이지씩 연속 묶음 캡처**하거나 **본문 텍스트만 추출**한다(전용 `reader` 탭 세션이 다른 작업 탭과 분리되어 자동 유지됨):
      ```bash

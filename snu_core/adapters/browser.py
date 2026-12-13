@@ -488,7 +488,10 @@ class LocalCDPBrowserAdapter:
 
     def _close_ws(self) -> None:
         if self._ws is not None:
-            if self._network_policy_applied:
+            # Only send explicit Fetch.disable before detaching from a visible interactive login window;
+            # Chromium automatically cleans up per-session CDP state on socket close while headless
+            # `reader` tabs have no user input between Python calls and re-install policy on attach.
+            if self._network_policy_applied and (not self.headless):
                 try:
                     self._msg_id += 1
                     self._ws.send_text(

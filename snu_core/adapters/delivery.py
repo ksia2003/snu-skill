@@ -3,7 +3,7 @@ Optional notification / file-delivery adapters.
 
 Core tools always return pure structured data (paths, text, base64 images, URLs)
 so CLI agents, MCP clients, and Website AI Connectors work with zero Discord coupling.
-Discord delivery runs ONLY when explicitly requested via `--discord-channel`.
+Discord delivery runs ONLY when explicitly requested on local CLI.
 """
 
 from __future__ import annotations
@@ -24,6 +24,14 @@ from .. import security
 
 MAX_DISCORD_UPLOAD_BYTES = 9_500_000  # Leave headroom under 10 MB limit
 TRUSTED_DISCORD_HOSTS = {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
+_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
+
+
+def is_auto_webhook_enabled() -> bool:
+    """Return True ONLY when `SNU_DISCORD_AUTO_WEBHOOK` is explicitly `1`/`true`/`yes`/`on`."""
+    flag = os.environ.get("SNU_DISCORD_AUTO_WEBHOOK", "").strip().lower()
+    wh = os.environ.get("SNU_DISCORD_WEBHOOK_URL", "").strip()
+    return bool(wh and flag in _TRUTHY_ENV_VALUES)
 
 
 def _multipart_body(fields: dict[str, str], files: list[Path]) -> tuple[bytes, str]:
@@ -75,7 +83,7 @@ def send_to_discord_if_requested(
 
     opener = security.build_safe_opener()
     wh = (webhook_url or os.environ.get("SNU_DISCORD_WEBHOOK_URL", "")).strip()
-    if wh and (channel_id == "webhook" or webhook_url or (not channel_id and os.environ.get("SNU_DISCORD_AUTO_WEBHOOK"))):
+    if wh and (channel_id == "webhook" or webhook_url or (not channel_id and is_auto_webhook_enabled())):
         safe_wh = _validate_discord_webhook_url(wh)
         body, ctype = _multipart_body(
             {"payload_json": json.dumps({"content": message}, ensure_ascii=False)},

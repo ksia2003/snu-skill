@@ -3,7 +3,7 @@
 서울대학교 구성원이 **터미널형 AI(Claude Code, Codex, Gemini CLI, Antigravity 등)**, **데스크톱 AI(Claude Desktop, Cursor)**, 그리고 **웹사이트 AI(ChatGPT Custom GPT Actions, 원격 MCP 커넥터)** 어디서든 똑같이 설치·연결해 서울대 서비스를 조작하고 논문·전자책을 바로 받아 읽을 수 있게 만든 개인용 도구입니다.
 
 - **필수 외부 파이썬 패키지 0개**: Python 3.10 이상 표준 라이브러리와 본인 컴퓨터의 일반 브라우저(Chrome / Edge / Brave / Chromium)만으로 맥·윈도우·리눅스에서 바로 동작합니다.
-  *(PDF 고화질 이미지 변환·텍스트 추출은 Linux/macOS의 `Poppler`(`pdftoppm`/`pdftotext`)가 있으면 자동 사용하며, 없는 윈도우·맥 환경에서는 선택 패키지 `pip install "snu-skill[pdf]"` 한 줄로 활성화됩니다.)*
+  *(PDF 고화질 이미지 변환·텍스트 추출은 Linux/macOS의 `Poppler`(`pdftoppm`/`pdftotext`)가 있으면 자동 사용하며, 없는 윈도우·맥 환경에서는 저장소 폴더에서 `pip install ".[pdf]"` 또는 `pip install "snu-skill[pdf]"` 한 줄로 활성화됩니다.)*
 - **개인정보 완전 격리**: 로그인 쿠키·토큰·내려받은 문서는 이 저장소 폴더 안이 아니라 운영체제 표준 개인 데이터 폴더(`~/.local/share/snu`, `~/Library/Application Support/snu`, `%LOCALAPPDATA%\snu`)에 격리 저장되며, 원격 커넥터에서는 인증 파일 접근과 임의 로컬 경로 쓰기가 원천 차단됩니다.
 
 ## 1. 빠른 설치

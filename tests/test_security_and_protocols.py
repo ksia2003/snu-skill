@@ -30,6 +30,7 @@ if str(REPO_ROOT) not in sys.path:
 import install as installer  # noqa: E402
 from snu_core import auth, cli, library, mcp_server, paths, registry, security  # noqa: E402
 from snu_core.adapters import browser as browser_mod  # noqa: E402
+from snu_core.adapters import delivery as delivery_mod  # noqa: E402
 from snu_core.adapters import pdf as pdf_mod  # noqa: E402
 
 
@@ -183,8 +184,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
         outside_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
         try:
             sym_pdf = paths.downloads_dir() / "linked.pdf"
-            sym_pdf.symlink_to(outside_pdf)
-            self.assertFalse(paths.is_safe_media_file(sym_pdf))
+            try:
+                sym_pdf.symlink_to(outside_pdf)
+            except OSError:
+                sym_pdf = None  # type: ignore[assignment]
+            if sym_pdf is not None:
+                self.assertFalse(paths.is_safe_media_file(sym_pdf))
         finally:
             outside_pdf.unlink(missing_ok=True)
 
@@ -732,10 +737,15 @@ class SecurityAndProtocolTests(unittest.TestCase):
         other_dir.mkdir()
         dest_link = Path(self._tmp.name) / "skills" / "snu"
         dest_link.parent.mkdir(parents=True)
-        dest_link.symlink_to(other_dir, target_is_directory=True)
-        msg_link, _ = installer._link_or_copy_skill(dest_link, copy_mode=False, force=False)
-        self.assertIn("skipped", msg_link)
-        self.assertEqual(dest_link.resolve(), other_dir.resolve())
+        try:
+            dest_link.symlink_to(other_dir, target_is_directory=True)
+            can_symlink = True
+        except OSError:
+            can_symlink = False
+        if can_symlink:
+            msg_link, _ = installer._link_or_copy_skill(dest_link, copy_mode=False, force=False)
+            self.assertIn("skipped", msg_link)
+            self.assertEqual(dest_link.resolve(), other_dir.resolve())
 
         cfg = Path(self._tmp.name) / "mcp.json"
         custom_entry = {
@@ -785,6 +795,112 @@ class SecurityAndProtocolTests(unittest.TestCase):
             ),
             "운영 종료",
         )
+
+    def test_r5_m01_m02_m03_l03_renewal_cropbox_and_auto_webhook(self) -> None:
+        """Round 5 M-01, M-02, M-03, L-03: Renewal false/unsuccessful/L2 mismatch, Poppler -cropbox, auto-webhook 0/false."""
+        import shutil
+        import struct
+
+        # R5-M01: `renewed: False` + `"Renewal unsuccessful"` and `"갱신할 수 없습니다"` MUST fail!
+        for bad_item in (
+            {"loanid": "L1", "renewed": False, "message": "Renewal unsuccessful"},
+            {"loanid": "L1", "message": "갱신할 수 없습니다"},
+            {"loanid": "L1", "renewed": 0},
+        ):
+            with (
+                mock.patch.object(library, "fetch_loans", return_value=[{"loan_id": "L1"}]),
+                mock.patch.object(
+                    auth,
+                    "authed_primo_call",
+                    return_value={"status": "ok", "data": {"loans": {"loan": [bad_item]}}},
+                ),
+            ):
+                res = library.library_renew(renew_all=True)
+                self.assertFalse(res["ok"], msg=f"Should fail for {bad_item}")
+                self.assertEqual(res["status"], "failed")
+
+        # R5-M01: Single-loan renewal requesting L1 when server returns L2 -> pending_verification (`ok: False`)
+        with (
+            mock.patch.object(
+                library, "fetch_loans", return_value=[{"loan_id": "L1"}, {"loan_id": "L2"}]
+            ),
+            mock.patch.object(
+                auth,
+                "authed_primo_call",
+                return_value={
+                    "status": "ok",
+                    "data": {"loans": {"loan": [{"loanid": "L2", "renewed": "Y"}]}},
+                },
+            ),
+        ):
+            res_mismatch = library.library_renew(renew_all=False, target="L1")
+            self.assertFalse(res_mismatch["ok"])
+            self.assertEqual(res_mismatch["status"], "pending_verification")
+
+        # R5-M01: Cancel returning `{"status": "ok", "errorMessage": "denied"}` MUST fail
+        with mock.patch.object(
+            auth,
+            "authed_primo_call",
+            return_value={"status": "ok", "errorMessage": "denied"},
+        ):
+            cx_err = library.library_requests(cancel_id="REQ1")
+            self.assertFalse(cx_err["ok"])
+            self.assertEqual(cx_err["status"], "failed")
+
+        # R5-L03: `_assert_on_expected_record_page` must reject prefix docid mismatch (`82SNU_INST12345` vs `82SNU_INST123`)
+        b_mock = mock.MagicMock()
+        b_mock.get_url.return_value = (
+            "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/fulldisplay?docid=82SNU_INST12345&vid=82SNU"
+        )
+        with self.assertRaises(RuntimeError):
+            library._assert_on_expected_record_page(b_mock, "82SNU_INST123")
+
+        # R5-M03: `SNU_DISCORD_AUTO_WEBHOOK` set to `0` or `false` must remain OFF, and remote calls never auto-send
+        old_wh = os.environ.get("SNU_DISCORD_WEBHOOK_URL")
+        old_auto = os.environ.get("SNU_DISCORD_AUTO_WEBHOOK")
+        try:
+            os.environ["SNU_DISCORD_WEBHOOK_URL"] = "https://discord.com/api/webhooks/12345/token"
+            for falsy in ("", "0", "false", "FALSE", "no", "off"):
+                os.environ["SNU_DISCORD_AUTO_WEBHOOK"] = falsy
+                self.assertFalse(delivery_mod.is_auto_webhook_enabled())
+                self.assertFalse(library._should_deliver_discord("", allow_auto_webhook=True))
+            os.environ["SNU_DISCORD_AUTO_WEBHOOK"] = "1"
+            self.assertTrue(delivery_mod.is_auto_webhook_enabled())
+            self.assertTrue(library._should_deliver_discord("", allow_auto_webhook=True))
+            # Remote MCP/OpenAPI (`allow_auto_webhook=False`) must STILL not auto-deliver!
+            self.assertFalse(library._should_deliver_discord("", allow_auto_webhook=False))
+        finally:
+            if old_wh is None:
+                os.environ.pop("SNU_DISCORD_WEBHOOK_URL", None)
+            else:
+                os.environ["SNU_DISCORD_WEBHOOK_URL"] = old_wh
+            if old_auto is None:
+                os.environ.pop("SNU_DISCORD_AUTO_WEBHOOK", None)
+            else:
+                os.environ["SNU_DISCORD_AUTO_WEBHOOK"] = old_auto
+
+        # R5-M02: Real Poppler render of PDF with MediaBox 720x540 and CropBox 360x270 at 72 DPI -> 360x270 px
+        if shutil.which("pdftoppm") and shutil.which("pdfinfo"):
+            crop_pdf = Path(self._tmp.name) / "cropbox_test.pdf"
+            crop_pdf.write_bytes(
+                b"%PDF-1.4\n"
+                b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+                b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+                b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 720 540] /CropBox [0 0 360 270] >> endobj\n"
+                b"xref\n0 4\n"
+                b"0000000000 65535 f \n"
+                b"0000000009 00000 n \n"
+                b"0000000058 00000 n \n"
+                b"0000000115 00000 n \n"
+                b"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n212\n%%EOF\n"
+            )
+            out_dir = Path(self._tmp.name) / "crop_out"
+            with mock.patch.object(pdf_mod, "_try_pypdfium2", return_value=None):
+                imgs = pdf_mod.render_pdf_pages(crop_pdf, [1], out_dir, dpi=72)
+            self.assertEqual(len(imgs), 1)
+            png_bytes = imgs[0].read_bytes()
+            w_px, h_px = struct.unpack("!II", png_bytes[16:24])
+            self.assertEqual((w_px, h_px), (360, 270))
 
 
 if __name__ == "__main__":

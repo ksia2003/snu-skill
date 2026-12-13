@@ -337,6 +337,7 @@ def render_pdf_pages(
                 cmd = [
                     "pdftoppm",
                     "-png",
+                    "-cropbox",
                     *scale_args,
                     "-singlefile",
                     "-f",
@@ -378,7 +379,8 @@ def render_pdf_pages(
 
     raise RuntimeError(
         "PDF 페이지 이미지 변환 엔진이 설치되어 있지 않아. "
-        "`pip install \"snu-skill[pdf]\"` (pypdfium2 + Pillow) 또는 Poppler(`pdftoppm`)를 설치해 줘."
+        "`pip install \".[pdf]\"` (또는 `pip install \"snu-skill[pdf]\"`, pypdfium2 + Pillow) "
+        "또는 Poppler(`pdftoppm`)를 설치해 줘."
     )
 
 

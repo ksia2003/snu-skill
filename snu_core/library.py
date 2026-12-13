@@ -85,14 +85,8 @@ AVAIL_LABELS: dict[str, str] = {
 _SAFE_TEXT_OPENER = security.build_safe_opener()
 
 
-def _should_deliver_discord(discord_channel: str) -> bool:
-    return bool(
-        discord_channel
-        or (
-            os.environ.get("SNU_DISCORD_AUTO_WEBHOOK", "").strip()
-            and os.environ.get("SNU_DISCORD_WEBHOOK_URL", "").strip()
-        )
-    )
+def _should_deliver_discord(discord_channel: str, *, allow_auto_webhook: bool = False) -> bool:
+    return bool(discord_channel or (allow_auto_webhook and delivery.is_auto_webhook_enabled()))
 
 
 def _clean_single_pnx_item(item: Any) -> str:
@@ -694,10 +688,18 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _has_primo_error_fields(res: dict[str, Any]) -> bool:
+    for key in ("error", "errorMessage", "errormessage", "failReason", "failreason"):
+        val = res.get(key)
+        if val is True or (val not in (None, False, 0) and str(val).strip()):
+            return True
+    return False
+
+
 def _extract_primo_error_message(res: Any, default_msg: str) -> str:
     if not isinstance(res, dict):
         return default_msg
-    for key in ("error", "message", "reply-text", "errorMessage"):
+    for key in ("error", "errorMessage", "errormessage", "failReason", "failreason", "message", "reply-text"):
         val = res.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -706,7 +708,7 @@ def _extract_primo_error_message(res: Any, default_msg: str) -> str:
 
 def _is_primo_query_ok(res: Any) -> bool:
     """Validate read-only Primo `myaccount` query responses."""
-    if not isinstance(res, dict) or res.get("error"):
+    if not isinstance(res, dict) or _has_primo_error_fields(res):
         return False
     st = str(res.get("status") or "").strip().lower()
     rc = str(res.get("reply-code") or "").strip()
@@ -720,8 +722,8 @@ def _is_primo_query_ok(res: Any) -> bool:
 
 
 def _is_primo_mutation_ok(res: Any) -> bool:
-    """Require EXPLICIT positive confirmation (`status == 'ok'` or `reply-code == '0000'`) for mutations."""
-    if not isinstance(res, dict) or res.get("error"):
+    """Require EXPLICIT positive confirmation (`status == 'ok'` or `reply-code == '0000'`) and zero error fields."""
+    if not isinstance(res, dict) or _has_primo_error_fields(res):
         return False
     st = str(res.get("status") or "").strip().lower()
     rc = str(res.get("reply-code") or "").strip()
@@ -843,12 +845,21 @@ def _classify_primo_item_renewal(item: dict[str, Any]) -> str:
     """Return `'succeeded'`, `'failed'`, or `'unknown'` for an individual loan item."""
     if not isinstance(item, dict):
         return "failed"
-    for err_key in ("error", "errormessage", "errorMessage", "failreason", "failReason"):
-        if str(item.get(err_key) or "").strip():
-            return "failed"
+    if _has_primo_error_fields(item):
+        return "failed"
 
-    renewed_raw = str(item.get("renewed") or "").strip().upper()
-    if renewed_raw in ("N", "FALSE", "0"):
+    raw_renewed = item.get("renewed")
+    if raw_renewed is False or (isinstance(raw_renewed, (int, float)) and raw_renewed == 0):
+        return "failed"
+    if isinstance(raw_renewed, str) and raw_renewed.strip().upper() in (
+        "N",
+        "NO",
+        "FALSE",
+        "0",
+        "F",
+        "FAIL",
+        "FAILED",
+    ):
         return "failed"
 
     statuses_obj = item.get("renewstatuses")
@@ -865,30 +876,46 @@ def _classify_primo_item_renewal(item: dict[str, Any]) -> str:
             nested_reasons,
         ]
     ).lower()
-    if any(
-        tok in status_txt
-        for tok in (
-            "not renewed",
-            "cannot",
-            "denied",
-            "reject",
-            "fail",
-            "error",
+    if re.search(
+        r"\b(?:unsuccessful|not\s+renewed|cannot|can't|unable|denied|reject(?:ed)?|fail(?:ed|ure)?|error|invalid)\b",
+        status_txt,
+        re.I,
+    ) or any(
+        neg in status_txt
+        for neg in (
             "연장불가",
+            "연장 불가",
+            "연장실패",
             "연장 실패",
-            "초과",
+            "갱신불가",
+            "갱신 불가",
+            "갱신실패",
+            "갱신 실패",
+            "할 수 없",
+            "수 없습",
+            "없습니다",
+            "못했",
             "불가",
+            "실패",
+            "초과",
             "거부",
+            "만료",
+            "안됨",
+            "안 됨",
         )
     ):
         return "failed"
 
-    if renewed_raw in ("Y", "P", "TRUE", "1"):
+    if (
+        raw_renewed is True
+        or (isinstance(raw_renewed, int) and raw_renewed == 1)
+        or (isinstance(raw_renewed, str) and raw_renewed.strip().upper() in ("Y", "YES", "P", "TRUE", "1"))
+    ):
         return "succeeded"
 
-    if any(
+    if re.search(r"\b(?:renewed|succeeded|successful)\b", status_txt, re.I) or any(
         pos in status_txt
-        for pos in ("renewed", "갱신", "연장됨", "연장 완료", "연장성공", "success")
+        for pos in ("연장 완료", "연장완료", "연장됨", "연장성공", "연장 성공", "갱신 완료", "갱신완료", "갱신됨")
     ):
         return "succeeded"
 
@@ -905,6 +932,7 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
             "results": [],
         }
 
+    requested_loan_id = ""
     if renew_all:
         res = auth.authed_primo_call(
             "myaccount/renew_all_loans?lang=ko_KR",
@@ -916,13 +944,14 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
             raise security.InputValidationError(
                 "연장할 도서 번호(1, 2...), 대출 ID, 또는 전체 연장 옵션을 지정해 줘."
             )
-        target_id = target
+        target_id = target.strip()
         if target_id.isdigit() and 1 <= int(target_id) <= len(active_loans):
             target_id = active_loans[int(target_id) - 1]["loan_id"]
+        requested_loan_id = str(target_id).strip()
         res = auth.authed_primo_call(
             "myaccount/renew_loans?lang=ko_KR",
             method="POST",
-            body={"id": target_id},
+            body={"id": requested_loan_id},
         )
 
     api_ok = _is_primo_mutation_ok(res)
@@ -942,7 +971,27 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
             "results": renewed_items,
         }
 
-    outcomes = [_classify_primo_item_renewal(it) for it in renewed_items]
+    target_items = renewed_items
+    if not renew_all and requested_loan_id:
+        items_with_id = [it for it in renewed_items if str(it.get("loanid") or "").strip()]
+        if items_with_id:
+            target_items = [
+                it for it in items_with_id if str(it.get("loanid") or "").strip() == requested_loan_id
+            ]
+            if not target_items:
+                err = f"요청한 대출 ID({requested_loan_id})와 일치하는 연장 결과를 응답에서 찾지 못했어. `snu library loans`로 확인해 줘."
+                return {
+                    "ok": False,
+                    "status": "pending_verification",
+                    "renewed_count": 0,
+                    "failed_count": 0,
+                    "unconfirmed_count": 1,
+                    "error": err,
+                    "message": err,
+                    "results": renewed_items,
+                }
+
+    outcomes = [_classify_primo_item_renewal(it) for it in target_items]
     succeeded_count = sum(1 for o in outcomes if o == "succeeded")
     failed_count = sum(1 for o in outcomes if o == "failed")
     unknown_count = sum(1 for o in outcomes if o == "unknown")
@@ -1058,8 +1107,14 @@ def _assert_on_expected_record_page(browser: Any, expected_record_id: str) -> No
     host = (parsed.hostname or "").lower()
     if host not in ("snu-primo.hosted.exlibrisgroup.com", "lib.snu.ac.kr", "library.snu.ac.kr"):
         raise RuntimeError(f"예약 화면 도메인이 예상과 달라 작업을 중단했어: {host}")
-    unquoted = urllib.parse.unquote(cur_u).lower()
-    if expected_record_id.lower() not in unquoted:
+    expected_lower = expected_record_id.strip().lower()
+    qs = urllib.parse.parse_qs(parsed.query)
+    if qs.get("docid"):
+        if not any(v.strip().lower() == expected_lower for v in qs["docid"]):
+            raise RuntimeError("현재 브라우저 탭의 docid가 요청한 도서 ID와 정확히 일치하지 않아 제출을 중단했어.")
+        return
+    path_segments = [urllib.parse.unquote(seg).strip().lower() for seg in parsed.path.split("/") if seg]
+    if expected_lower not in path_segments:
         raise RuntimeError("현재 브라우저 탭의 도서 ID가 요청한 도서와 일치하지 않아 제출을 중단했어.")
 
 
@@ -1386,6 +1441,7 @@ def library_download(
     out_path: str = "",
     discord_channel: str = "",
     message: str = "",
+    allow_auto_webhook: bool = False,
 ) -> dict[str, Any]:
     resolved = library_resolve(target)
     title = resolved["title"]
@@ -1410,7 +1466,7 @@ def library_download(
                     **meta,
                     "title": title or meta.get("title") or dest.stem,
                 }
-                if _should_deliver_discord(discord_channel):
+                if _should_deliver_discord(discord_channel, allow_auto_webhook=allow_auto_webhook):
                     msg = message or f"📄 **{cached_info['title']}** ({cached_info.get('pages') or '?'}쪽, {cached_info['size_mb']} MB)"
                     cached_info["discord_delivery"] = delivery.send_to_discord_if_requested(
                         channel_id=discord_channel, message=msg, files=[dest]
@@ -1599,7 +1655,7 @@ def library_download(
             "웹 전용 열람기 자료라면 `library_web_view`(`snu library web-view`)를 사용해 봐!"
         )
 
-    if _should_deliver_discord(discord_channel):
+    if _should_deliver_discord(discord_channel, allow_auto_webhook=allow_auto_webhook):
         msg = message or f"📄 **{found_info['title']}** ({found_info.get('pages') or '?'}쪽, {found_info['size_mb']} MB)"
         found_info["discord_delivery"] = delivery.send_to_discord_if_requested(
             channel_id=discord_channel, message=msg, files=[dest]
@@ -1724,7 +1780,7 @@ def library_pdf_view(
         "text_truncated": len(extracted) > clamped_chars,
     }
 
-    if _should_deliver_discord(discord_channel) and image_paths:
+    if _should_deliver_discord(discord_channel, allow_auto_webhook=allow_arbitrary_local) and image_paths:
         page_label = f"{page_list[0]}~{page_list[-1]}쪽" if len(page_list) > 1 else f"{page_list[0]}쪽"
         msg = message or f"📖 **{title}** ({page_label} / 전체 {total_pages or '?'}쪽)"
         out["discord_delivery"] = delivery.send_to_discord_if_requested(
@@ -1874,7 +1930,7 @@ def library_web_view(
                 "images": [str(p) for p in shots],
                 "text_preview": txt_preview,
             }
-            if _should_deliver_discord(discord_channel) and shots:
+            if _should_deliver_discord(discord_channel, allow_auto_webhook=allow_arbitrary_local) and shots:
                 msg = message or f"🖥️ **{title}** (연속 {len(shots)}화면 묶음)"
                 out["discord_delivery"] = delivery.send_to_discord_if_requested(
                     channel_id=discord_channel, message=msg, files=shots

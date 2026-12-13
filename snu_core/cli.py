@@ -335,7 +335,16 @@ def build_parser() -> argparse.ArgumentParser:
             lambda d: print(
                 f"연장 실패: {d.get('error') or d.get('message')}"
                 if not d.get("ok", True)
-                else (d.get("message") or f"연장 완료: {d.get('renewed_count', len(d.get('results', [])))}건")
+                else (
+                    d.get("message")
+                    or (
+                        f"부분 연장 완료: 성공 {d.get('renewed_count', 0)}건 / "
+                        f"실패 {d.get('failed_count', 0)}건 / "
+                        f"확인 필요 {d.get('unconfirmed_count', 0)}건"
+                        if d.get("status") == "partial"
+                        else f"연장 완료: {d.get('renewed_count', len(d.get('results', [])))}건"
+                    )
+                )
             ),
         )
     )
@@ -392,7 +401,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dl.set_defaults(
         func=lambda a: _emit(
             library.library_download(
-                a.target, out_path=a.out, discord_channel=a.discord_channel, message=a.message
+                a.target,
+                out_path=a.out,
+                discord_channel=a.discord_channel,
+                message=a.message,
+                allow_auto_webhook=True,
             ),
             a.json,
             lambda d: print(
