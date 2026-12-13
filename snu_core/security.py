@@ -489,7 +489,7 @@ _SENSITIVE_PARAM_SET = {
     "sas",
 }
 _URL_TOKEN_IN_TEXT_RE = re.compile(
-    r"(?:https?://[^\s\"'<>]+|(?:[?&#]|%(?:25)*3[fF]|%(?:25)*26|%(?:25)*23)[^\s\"'<>]+)",
+    r"(?:https?://[^\s\"'<>]+|/(?=[^\s\"'<>]*(?:[?&#;=]|%(?:25)*(?:3[fFdDbB]|26|23)))[^\s\"'<>]+|(?:[?&#]|%(?:25)*3[fF]|%(?:25)*26|%(?:25)*23)[^\s\"'<>]+)",
     re.I,
 )
 _MAX_SANITIZE_DEPTH = 8
@@ -505,6 +505,15 @@ def _unquote_bounded(s: str, max_rounds: int = 6) -> str:
     return cur
 
 
+def _starts_with_clean_kv_key(s: str) -> bool:
+    first_part = s.split("&", 1)[0]
+    if "=" not in first_part:
+        return False
+    cand_k = _unquote_bounded(first_part.split("=", 1)[0], 6).strip().lower()
+    check_k = cand_k[4:] if cand_k.startswith("amp;") else cand_k
+    return bool(check_k) and not any(c in check_k for c in ("=", "&", ";", "?", "#", "/"))
+
+
 def _sanitize_decoded_segment(seg: str, *, depth: int) -> tuple[str, bool]:
     """Sanitize a decoded URL/query/fragment segment handling mixed KV pairs, `?` queries, and `#` fragments."""
     if not seg or depth > _MAX_SANITIZE_DEPTH:
@@ -515,8 +524,10 @@ def _sanitize_decoded_segment(seg: str, *, depth: int) -> tuple[str, bool]:
     san_pre = pre_hash
 
     if pre_hash:
-        if pre_hash.lower().startswith(("http://", "https://")):
+        if pre_hash.lower().startswith(("http://", "https://")) or pre_hash.startswith("/"):
             san_pre, pre_chg = _sanitize_url_token(pre_hash, depth=depth)
+        elif _starts_with_clean_kv_key(pre_hash):
+            san_pre, pre_chg = _sanitize_kv_chain_no_hash(pre_hash, depth=depth)
         elif "?" in pre_hash:
             p_head, _, p_query = pre_hash.partition("?")
             h_san, h_chg = _sanitize_path_or_kv_prefix(p_head, depth=depth)
@@ -525,9 +536,10 @@ def _sanitize_decoded_segment(seg: str, *, depth: int) -> tuple[str, bool]:
             pre_chg = h_chg or q_chg
         else:
             t_san, t_chg = _sanitize_text_with_flag(pre_hash, depth=depth)
-            kv_san, kv_chg = _sanitize_kv_chain_no_hash(t_san, depth=depth)
+            p_san, p_chg = _sanitize_path_or_kv_prefix(t_san, depth=depth)
+            kv_san, kv_chg = _sanitize_kv_chain_no_hash(p_san, depth=depth)
             san_pre = kv_san
-            pre_chg = t_chg or kv_chg
+            pre_chg = t_chg or p_chg or kv_chg
 
     if len(hash_parts) == 1:
         return (san_pre, True) if pre_chg else (seg, False)
@@ -548,36 +560,50 @@ def _sanitize_decoded_segment(seg: str, *, depth: int) -> tuple[str, bool]:
     return "#".join([san_pre, *san_frags]), True
 
 
+def _sanitize_matrix_segment(seg: str, *, depth: int) -> tuple[str, bool]:
+    m_parts = seg.split(";")
+    m_out: list[str] = [m_parts[0]]
+    m_chg = False
+    prev_was_redacted_secret = False
+    if "=" in m_parts[0] or "%" in m_parts[0]:
+        s0, c0 = _sanitize_kv_chain_no_hash(m_parts[0], depth=depth)
+        if c0:
+            m_out[0] = s0
+            m_chg = True
+            prev_was_redacted_secret = s0.endswith("=<redacted>")
+
+    for mp in m_parts[1:]:
+        unq_mp = _unquote_bounded(mp, 6)
+        if prev_was_redacted_secret and "=" not in unq_mp:
+            # Continuation of a semicolon-containing secret value (e.g. `;verifier=abc;SECRET`)
+            m_chg = True
+            continue
+        if "=" in mp or "%" in mp:
+            san_mp, mp_c = _sanitize_kv_chain_no_hash(mp, depth=depth)
+            if mp_c:
+                m_chg = True
+                m_out.append(san_mp)
+                prev_was_redacted_secret = san_mp.endswith("=<redacted>")
+                continue
+        prev_was_redacted_secret = False
+        m_out.append(mp)
+    return (";".join(m_out), True) if m_chg else (seg, False)
+
+
 def _sanitize_path_or_kv_prefix(prefix: str, *, depth: int) -> tuple[str, bool]:
     if not prefix or depth > _MAX_SANITIZE_DEPTH:
         return prefix, False
     changed = False
     cur = prefix
-    if "%" in cur:
-        step = urllib.parse.unquote(cur)
-        if step != cur:
-            san_step, s_chg = _sanitize_decoded_segment(step, depth=depth + 1)
-            if s_chg:
-                return urllib.parse.quote(san_step, safe="/:?&#;=/<>"), True
     if "=" in cur or ";" in cur:
         segs = cur.split("/")
         new_segs: list[str] = []
         for s in segs:
-            if ";" in s and "&" not in s:
-                m_parts = s.split(";")
-                m_out: list[str] = []
-                m_chg = False
-                for mp in m_parts:
-                    if "=" in mp or "%" in mp:
-                        san_mp, mp_c = _sanitize_kv_chain_no_hash(mp, depth=depth)
-                        if mp_c:
-                            m_chg = True
-                            m_out.append(san_mp)
-                            continue
-                    m_out.append(mp)
-                if m_chg:
+            if ";" in s:
+                san_ms, ms_c = _sanitize_matrix_segment(s, depth=depth)
+                if ms_c:
                     changed = True
-                    new_segs.append(";".join(m_out))
+                    new_segs.append(san_ms)
                     continue
             if "=" in s or "%" in s:
                 san_s, s_chg = _sanitize_kv_chain_no_hash(s, depth=depth)
@@ -587,8 +613,14 @@ def _sanitize_path_or_kv_prefix(prefix: str, *, depth: int) -> tuple[str, bool]:
                     continue
             new_segs.append(s)
         if changed:
-            return "/".join(new_segs), True
-    return cur, False
+            cur = "/".join(new_segs)
+    if "%" in cur:
+        step = urllib.parse.unquote(cur)
+        if step != cur:
+            san_step, s_chg = _sanitize_decoded_segment(step, depth=depth + 1)
+            if s_chg:
+                return urllib.parse.quote(san_step, safe="/:?&#;=/<>"), True
+    return cur, changed
 
 
 def _sanitize_kv_chain_no_hash(chain: str, *, depth: int = 0) -> tuple[str, bool]:
@@ -677,6 +709,8 @@ def _sanitize_kv_chain(chain: str, *, depth: int = 0) -> tuple[str, bool]:
 def _sanitize_single_fragment_piece(frag: str, *, depth: int = 0) -> tuple[str, bool]:
     if not frag or depth > _MAX_SANITIZE_DEPTH:
         return frag, False
+    if _starts_with_clean_kv_key(frag):
+        return _sanitize_kv_chain_no_hash(frag, depth=depth)
     if "?" in frag:
         prefix, fq = frag.split("?", 1)
         p_san, p_chg = _sanitize_path_or_kv_prefix(prefix, depth=depth)
@@ -688,7 +722,9 @@ def _sanitize_single_fragment_piece(frag: str, *, depth: int = 0) -> tuple[str, 
             san_sf, sf_chg = _sanitize_decoded_segment(step_f, depth=depth + 1)
             if sf_chg:
                 return urllib.parse.quote(san_sf, safe="?&#;=/<>"), True
-    return _sanitize_kv_chain_no_hash(frag, depth=depth)
+    p_san, p_chg = _sanitize_path_or_kv_prefix(frag, depth=depth)
+    kv_san, kv_chg = _sanitize_kv_chain_no_hash(p_san, depth=depth)
+    return kv_san, (p_chg or kv_chg)
 
 
 def _sanitize_fragment(frag: str, *, depth: int = 0) -> tuple[str, bool]:
@@ -788,14 +824,17 @@ def _sanitize_text_with_flag(text: str, *, depth: int = 0) -> tuple[str, bool]:
         return san
 
     out = _URL_TOKEN_IN_TEXT_RE.sub(_repl, text)
-    if depth >= 1 and ("=" in out or "%" in out):
-        kv_san, kv_chg = _sanitize_kv_chain(out, depth=depth)
-        if kv_chg:
+    if depth >= 1 and ("=" in out or "%" in out or ";" in out):
+        p_san, p_chg = _sanitize_path_or_kv_prefix(out, depth=depth)
+        kv_san, kv_chg = _sanitize_kv_chain(p_san, depth=depth)
+        if p_chg or kv_chg:
             return kv_san, True
-    elif not any_changed and " " not in text and "\n" not in text and "=" in _unquote_bounded(text, 6):
-        kv_san, kv_chg = _sanitize_kv_chain(text, depth=depth)
-        if kv_chg:
-            return kv_san, True
+    elif not any_changed and " " not in text and "\n" not in text:
+        unq_t = _unquote_bounded(text, 6)
+        if "=" in unq_t or ";" in unq_t:
+            seg_san, seg_chg = _sanitize_decoded_segment(text, depth=depth + 1)
+            if seg_chg:
+                return seg_san, True
     return out, any_changed
 
 

@@ -627,18 +627,23 @@ def _sanitize_log_target_token(target: str) -> str:
     return "/<unknown>"
 
 
+_KNOWN_HTTP_LOG_METHODS = {"GET", "POST", "OPTIONS", "HEAD", "PUT", "DELETE", "PATCH"}
+
+
 def _sanitize_log_path(raw_path: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_path)).strip()
-    m = re.match(r"^([A-Z]{2,12})\s+(\S+)(?:\s+(HTTP/\d(?:\.\d)?))?$", cleaned)
+    if cleaned == "-" or cleaned.isdigit():
+        return cleaned
+    m = re.match(r"^([A-Za-z]{1,16})\s+(\S+)(?:\s+(HTTP/\d+(?:\.\d+)?))?$", cleaned, re.I)
     if m:
-        method_tok, target_tok, proto_tok = m.group(1), m.group(2), m.group(3)
-        safe_target = _sanitize_log_target_token(target_tok)
-        return f"{method_tok} {safe_target} {proto_tok}" if proto_tok else f"{method_tok} {safe_target}"
-    if cleaned.startswith("/"):
-        parts = cleaned.split(None, 1)
-        safe_t = _sanitize_log_target_token(parts[0])
-        return safe_t
-    return security.sanitize_urls_in_text(cleaned)
+        up_method = m.group(1).upper()
+        safe_method = up_method if up_method in _KNOWN_HTTP_LOG_METHODS else "<METHOD>"
+        safe_target = _sanitize_log_target_token(m.group(2))
+        proto_tok = m.group(3)
+        return f"{safe_method} {safe_target} {proto_tok.upper()}" if proto_tok else f"{safe_method} {safe_target}"
+    if cleaned.startswith("/") and " " not in cleaned:
+        return _sanitize_log_target_token(cleaned)
+    return "<invalid-request>"
 
 
 _SAFE_ATTACHMENT_MIMES = {
@@ -767,6 +772,22 @@ def create_http_connector_server(
                 for a in args
             )
             sys.stderr.write(f"[snu-serve] {self.address_string()} - {fmt % safe_args}\n")
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            status_code = int(code)
+            self.log_request(status_code)
+            raw = json.dumps({"ok": False, "error": f"HTTP {status_code}"}, ensure_ascii=False).encode("utf-8")
+            self.send_response_only(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", "") != "HEAD":
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
 
         def _check_host_and_origin(self) -> tuple[bool, str]:
             raw_host = (self.headers.get("Host") or "").strip()

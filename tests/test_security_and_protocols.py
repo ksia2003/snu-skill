@@ -2129,6 +2129,48 @@ class SecurityAndProtocolTests(unittest.TestCase):
         pure_hashes = "#" * 5000
         self.assertEqual(security.sanitize_url_for_remote(pure_hashes), pure_hashes)
 
+    def test_s2_r7_m7_01_relative_matrix_params_and_encoded_question_mark_in_secret_redacted(self) -> None:
+        """Stage 2 Round 7 M7-01: Relative matrix parameters and `%3F` inside secret values are completely redacted."""
+        for u in (
+            "/app;verifier=TEST_SECRET/home",
+            "/app;jsessionid=TEST_SECRET/home",
+            "/app%3Bjsessionid%3DTEST_SECRET/home",
+            "app;jsessionid=TEST_SECRET/home",
+            "?safe=a&verifier%3Dabc%3BTEST_SECRET%3Fmore",
+            "https://example.org/a?safe=a&verifier%3Dabc%3BTEST_SECRET%3Fmore%23sec",
+            "Redirect target: /app;jsessionid=TEST_SECRET/home?safe=1",
+        ):
+            rem = mcp_server.sanitize_remote_result({"url": u}, base_url="https://example.org")
+            self.assertNotIn("TEST_SECRET", rem["url"], msg=f"{u} -> {rem['url']}")
+
+    def test_s2_r7_l7_01_nonstandard_http_request_lines_and_errors_never_leak_to_logs_or_body(self) -> None:
+        """Stage 2 Round 7 L7-01: Lowercase methods, multi-digit HTTP versions, and malformed lines never log secrets."""
+        import io
+        import socket as sock_mod
+
+        base, srv = self._start_test_server(require_auth=True, access_mode="public")
+        host, port = srv.server_address[0], srv.server_address[1]
+        stderr_buf = io.StringIO()
+        raw_payloads = (
+            b"get /api/tools/QUOTE_SECRET HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GET /api/tools/QUOTE_SECRET HTTP/1.10\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GARBAGE_QUOTE_SECRET\r\n\r\n",
+            b"GET /api/tools/QUOTE_SECRET EXTRA_QUOTE_SECRET HTTP/1.1\r\n\r\n",
+        )
+        with mock.patch.object(sys, "stderr", stderr_buf):
+            for raw_req in raw_payloads:
+                with sock_mod.create_connection((host, port), timeout=5) as s:
+                    s.sendall(raw_req)
+                    chunks = []
+                    while True:
+                        data = s.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                resp_txt = b"".join(chunks).decode("utf-8", "replace")
+                self.assertNotIn("QUOTE_SECRET", resp_txt, msg=repr(raw_req))
+        self.assertNotIn("QUOTE_SECRET", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
