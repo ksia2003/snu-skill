@@ -877,7 +877,7 @@ def _classify_primo_item_renewal(item: dict[str, Any]) -> str:
         ]
     ).lower()
     if re.search(
-        r"\b(?:unsuccessful|not\s+renewed|cannot|can't|unable|denied|reject(?:ed)?|fail(?:ed|ure)?|error|invalid)\b",
+        r"\b(?:unsuccessful|not\b|cannot|can't|couldn't|unable|denied|reject(?:ed)?|fail(?:ed|ure)?|error|invalid)\b",
         status_txt,
         re.I,
     ) or any(
@@ -891,10 +891,13 @@ def _classify_primo_item_renewal(item: dict[str, Any]) -> str:
             "갱신 불가",
             "갱신실패",
             "갱신 실패",
+            "되지 않",
+            "않았",
             "할 수 없",
             "수 없습",
             "없습니다",
             "못했",
+            "못함",
             "불가",
             "실패",
             "초과",
@@ -990,6 +993,18 @@ def library_renew(*, renew_all: bool = False, target: str = "") -> dict[str, Any
                     "message": err,
                     "results": renewed_items,
                 }
+        elif len(renewed_items) != 1:
+            err = "단건 연장 응답에서 대상 도서 ID를 식별할 수 없어. `snu library loans`로 확인해 줘."
+            return {
+                "ok": False,
+                "status": "pending_verification",
+                "renewed_count": 0,
+                "failed_count": 0,
+                "unconfirmed_count": len(renewed_items),
+                "error": err,
+                "message": err,
+                "results": renewed_items,
+            }
 
     outcomes = [_classify_primo_item_renewal(it) for it in target_items]
     succeeded_count = sum(1 for o in outcomes if o == "succeeded")

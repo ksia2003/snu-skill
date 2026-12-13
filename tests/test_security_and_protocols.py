@@ -1,6 +1,6 @@
 """
 Automated regression tests covering all Critical, High, Medium, and Low findings
-across Rounds 1, 2, 3, and 4 of the security, protocol, and portability audits.
+across Rounds 1 through 6 of the Opus & Astra security, protocol, and portability audits.
 """
 
 from __future__ import annotations
@@ -801,10 +801,13 @@ class SecurityAndProtocolTests(unittest.TestCase):
         import shutil
         import struct
 
-        # R5-M01: `renewed: False` + `"Renewal unsuccessful"` and `"갱신할 수 없습니다"` MUST fail!
+        # R5-M01 & R6-L01: Negative phrases (`unsuccessful`, `was not successful`, `could not be renewed`, `되지 않았`) MUST fail!
         for bad_item in (
             {"loanid": "L1", "renewed": False, "message": "Renewal unsuccessful"},
+            {"loanid": "L1", "message": "Renewal was not successful"},
+            {"loanid": "L1", "message": "The loan could not be renewed"},
             {"loanid": "L1", "message": "갱신할 수 없습니다"},
+            {"loanid": "L1", "message": "반납 기한 연장 완료가 되지 않았습니다."},
             {"loanid": "L1", "renewed": 0},
         ):
             with (
@@ -836,6 +839,24 @@ class SecurityAndProtocolTests(unittest.TestCase):
             res_mismatch = library.library_renew(renew_all=False, target="L1")
             self.assertFalse(res_mismatch["ok"])
             self.assertEqual(res_mismatch["status"], "pending_verification")
+
+        # R6-L02: Single-loan renewal receiving multiple ID-less items -> pending_verification (`ok: False`)
+        with (
+            mock.patch.object(
+                library, "fetch_loans", return_value=[{"loan_id": "L1"}, {"loan_id": "L2"}]
+            ),
+            mock.patch.object(
+                auth,
+                "authed_primo_call",
+                return_value={
+                    "status": "ok",
+                    "data": {"loans": {"loan": [{"renewed": "Y"}, {"renewed": "Y"}]}},
+                },
+            ),
+        ):
+            res_idless_multi = library.library_renew(renew_all=False, target="L1")
+            self.assertFalse(res_idless_multi["ok"])
+            self.assertEqual(res_idless_multi["status"], "pending_verification")
 
         # R5-M01: Cancel returning `{"status": "ok", "errorMessage": "denied"}` MUST fail
         with mock.patch.object(
