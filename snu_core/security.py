@@ -496,7 +496,7 @@ _HIGH_CONFIDENCE_SECRET_PARAM_SET = _SENSITIVE_PARAM_SET - _PROSE_AMBIGUOUS_PARA
 _ACTIVE_SENSITIVE_SET: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "_ACTIVE_SENSITIVE_SET", default=_SENSITIVE_PARAM_SET
 )
-_INLINE_WS_OR_ENC_PAT = r"(?:[^\S\r\n]|%(?:25)*(?:20|09|c2%(?:25)*a0))*"
+_INLINE_WS_OR_ENC_PAT = r"(?:[^\S\r\n]|&nbsp;|&#160;|&#[xX][aA]0;|%(?:25)*(?:20|09|c2%(?:25)*a0))*"
 _KEY_BEFORE_QUOTE_RE = re.compile(
     r"([A-Za-z0-9_%.\-]+)"
     + _INLINE_WS_OR_ENC_PAT
@@ -1069,13 +1069,14 @@ _SIMPLE_ASCII_KEY_EQ_RE = re.compile(r"([A-Za-z0-9_.\-]+)[ \t]*=[ \t]*$")
 _QUOTE_CLOSE_DELIMS = frozenset({",", ";", ":", ".", "!", "?", ")", "]", "}", ">", "<", "/", '"', "'"})
 _QUOTE_OPEN_PREFIX_DELIMS = frozenset({"(", "[", "{", "<", ":", ",", ";"})
 _TIGHT_OPEN_AFTER_EQ_DELIMS = frozenset({">", ")", "]", "}"})
-_QUOTE_PAIR_COUNT_BONUS = 8
+_QUOTE_PAIR_COUNT_BONUS = 6
+_UNMATCHED_SECRET_PENALTY = 20
 
 
 def _match_key_before_quote(s: str) -> re.Match[str] | None:
     if not s or ("=" not in s and "%" not in s):
         return None
-    if "%" not in s:
+    if "%" not in s and ";" not in s:
         s_r = s.rstrip()
         if not s_r or not s_r.endswith("="):
             return None
@@ -1083,7 +1084,7 @@ def _match_key_before_quote(s: str) -> re.Match[str] | None:
         if m is not None:
             return m
     s_trim = s.rstrip()
-    if not s_trim or (not s_trim.endswith("=") and "%" not in s_trim):
+    if not s_trim or (not s_trim.endswith(("=", ";")) and "%" not in s_trim):
         return None
     return _KEY_BEFORE_QUOTE_RE.search(s)
 
@@ -1148,7 +1149,7 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
                 q_ch.append(line[pos])
 
     m_cnt = len(q_pos)
-    if m_cnt < 2:
+    if m_cnt == 0:
         return line, False
 
     has_eq = [False] * m_cnt
@@ -1186,6 +1187,14 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
     if not any_secret_cand:
         return line, False
 
+    if m_cnt == 1:
+        op = q_pos[0]
+        if is_secret[0] and op + 1 < n and not line[op + 1].isspace() and line[op + 1] not in _QUOTE_CLOSE_DELIMS:
+            tag_lt = line.find("<", op + 1)
+            end_p = tag_lt if tag_lt >= 0 else n
+            return f"{line[:key_starts[0]]}{canon_keys[0]}=<redacted>{line[end_p:]}", True
+        return line, False
+
     if m_cnt == 2 and q_ch[0] == q_ch[1] and is_secret[0]:
         return f"{line[:key_starts[0]]}{canon_keys[0]}=<redacted>{line[q_pos[1] + 1 :]}", True
 
@@ -1212,21 +1221,28 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
         cp_prev = line[cp - 1] if cp > 0 else ""
         cp_next = line[cp + 1] if cp + 1 < n else ""
 
-        if has_eq[idx]:
+        if is_secret[idx]:
+            if cp == op + 1:
+                o_sc = 10
+            elif not op_next.isspace():
+                o_sc = 8 if op_next in _TIGHT_OPEN_AFTER_EQ_DELIMS else 10
+            else:
+                o_sc = 8
+        elif has_eq[idx]:
             if cp == op + 1:
                 o_sc = 6
             elif not op_next.isspace():
                 o_sc = 4 if op_next in _TIGHT_OPEN_AFTER_EQ_DELIMS else 6
             else:
-                o_sc = 4
+                o_sc = 1 if cp_prev.isspace() else 4
         else:
             if op_prev == "" or op_prev.isspace() or op_prev in _QUOTE_OPEN_PREFIX_DELIMS:
                 if cp == op + 1:
                     o_sc = 3
                 elif not op_next.isspace():
-                    o_sc = 5
+                    o_sc = 6
                 else:
-                    o_sc = 1 if cp_prev.isspace() else 0
+                    o_sc = 0
             elif q_ch[idx] == "'" and op_prev.isascii() and op_prev.isdigit() and op_next.isascii() and op_next.isdigit():
                 o_sc = -6
             else:
@@ -1235,17 +1251,29 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
                 else:
                     o_sc = -6
 
+        glued_secret_next = (
+            op_next.isspace()
+            and is_secret[j]
+            and cp_next != ""
+            and not cp_next.isspace()
+            and cp_next not in _QUOTE_CLOSE_DELIMS
+        )
         if cp == op + 1:
             c_sc = 4 if (cp_next == "" or cp_next.isspace() or cp_next in _QUOTE_CLOSE_DELIMS) else 1
         else:
             if cp_next == "" or cp_next.isspace() or cp_next in _QUOTE_CLOSE_DELIMS:
-                c_sc = 4 if not cp_prev.isspace() else 1
+                c_sc = 4 if not cp_prev.isspace() else (3 if (is_secret[idx] and not op_next.isspace()) else 1)
+                if op_next.isspace() and is_secret[j]:
+                    c_sc -= 10 if has_eq[idx] else 3
             else:
-                c_sc = -6 if cp_prev.isspace() else -1
-            if op_next.isspace() and has_eq[j] and (cp_next == "" or cp_next.isspace()):
-                c_sc -= 6 if has_eq[idx] else 2
+                if glued_secret_next:
+                    c_sc = -20
+                else:
+                    c_sc = (-2 if is_secret[idx] else -6) if cp_prev.isspace() else -1
 
         raw_aff = o_sc + c_sc
+        if is_secret[idx] and raw_aff <= 0 and not glued_secret_next:
+            raw_aff = 2
         aff_arr[idx] = (_QUOTE_PAIR_COUNT_BONUS + raw_aff) if raw_aff > 0 else 0
 
     memo_range: dict[tuple[int, int], tuple[int, list[Any]]] = {}
@@ -1258,9 +1286,10 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
         dp_ch: list[tuple[int, int, list[Any]] | None] = [None] * (hi - lo)
         for idx in range(hi - 1, lo - 1, -1):
             rel = idx - lo
-            best_sc = dp_sc[rel + 1]
-            best_pick = None
             j = nxt_same[idx]
+            unmatched_pen = _UNMATCHED_SECRET_PENALTY if (is_secret[idx] and 0 <= j < hi) else 0
+            best_sc = dp_sc[rel + 1] - unmatched_pen
+            best_pick = None
             if 0 <= j < hi:
                 aff = aff_arr[idx]
                 if aff > 0:
@@ -1290,28 +1319,66 @@ def _redact_quoted_line(line: str) -> tuple[str, bool]:
 
     _, top_pairs = solve_range(0, m_cnt)
 
+    matched_indices: set[int] = set()
+
+    def mark_matched(pairs: list[Any]) -> None:
+        for i_idx, j_idx, inner_p in pairs:
+            matched_indices.add(i_idx)
+            matched_indices.add(j_idx)
+            if inner_p:
+                mark_matched(inner_p)
+
+    mark_matched(top_pairs)
+
+    unclosed_tails: list[tuple[int, int, str]] = []
+    for idx in range(m_cnt):
+        if is_secret[idx] and idx not in matched_indices and nxt_same[idx] < 0:
+            op = q_pos[idx]
+            if op + 1 < n and not line[op + 1].isspace() and line[op + 1] not in _QUOTE_CLOSE_DELIMS:
+                tag_lt = line.find("<", op + 1)
+                end_p = tag_lt if tag_lt >= 0 else n
+                unclosed_tails.append((key_starts[idx], end_p, canon_keys[idx]))
+
     def emit_pairs(span_start: int, span_end: int, pairs: list[Any]) -> tuple[str, bool]:
-        if not pairs:
+        if not pairs and not unclosed_tails:
             return line[span_start:span_end], False
+        events: list[tuple[int, str, Any]] = [(q_pos[p[0]], "pair", p) for p in pairs]
+        if span_start == 0 and span_end == n:
+            for ks, ep, ck in unclosed_tails:
+                events.append((ks, "tail", (ks, ep, ck)))
+        events.sort(key=lambda x: x[0])
+
         out_chunks: list[str] = []
         emit_cur = span_start
         chg = False
-        for i_idx, j_idx, inner_p in pairs:
-            op = q_pos[i_idx]
-            cp = q_pos[j_idx]
-            if is_secret[i_idx] and key_starts[i_idx] >= emit_cur:
-                out_chunks.append(line[emit_cur : key_starts[i_idx]])
-                out_chunks.append(f"{canon_keys[i_idx]}=<redacted>")
-                emit_cur = cp + 1
-                chg = True
-            elif inner_p:
-                in_str, in_c = emit_pairs(op + 1, cp, inner_p)
-                if in_c:
-                    out_chunks.append(line[emit_cur : op + 1])
-                    out_chunks.append(in_str)
-                    out_chunks.append(line[cp])
+        for _, kind, payload in events:
+            if kind == "pair":
+                i_idx, j_idx, inner_p = payload
+                op = q_pos[i_idx]
+                cp = q_pos[j_idx]
+                if op < emit_cur:
+                    continue
+                if is_secret[i_idx] and key_starts[i_idx] >= emit_cur:
+                    out_chunks.append(line[emit_cur : key_starts[i_idx]])
+                    out_chunks.append(f"{canon_keys[i_idx]}=<redacted>")
                     emit_cur = cp + 1
                     chg = True
+                elif inner_p:
+                    in_str, in_c = emit_pairs(op + 1, cp, inner_p)
+                    if in_c:
+                        out_chunks.append(line[emit_cur : op + 1])
+                        out_chunks.append(in_str)
+                        out_chunks.append(line[cp])
+                        emit_cur = cp + 1
+                        chg = True
+            else:
+                ks, ep, ck = payload
+                if ks < emit_cur:
+                    continue
+                out_chunks.append(line[emit_cur:ks])
+                out_chunks.append(f"{ck}=<redacted>")
+                emit_cur = ep
+                chg = True
         if not chg:
             return line[span_start:span_end], False
         out_chunks.append(line[emit_cur:span_end])

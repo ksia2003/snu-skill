@@ -2708,6 +2708,80 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertNotIn("TEST_SECRET", out_20k)
             self.assertLess(ms_20k, 600.0)
 
+    def test_s2_r18_m18_01_unspaced_stray_quote_before_url_with_leading_space_secret_redacted(self) -> None:
+        """Stage 2 Round 18 M18-01: `stray \"https://.../?password=\" TEST SECRET\"` redacts leading-space secret completely."""
+        for html_in, expected in (
+            (
+                '<p>stray "https://example.org/?password=" TEST_SECRET SECOND_SECRET"</p>',
+                'stray "https://example.org/?password=<redacted>',
+            ),
+            (
+                "<p>stray 'https://example.org/?password=' TEST_SECRET SECOND_SECRET'</p>",
+                "stray 'https://example.org/?password=<redacted>",
+            ),
+            (
+                '<p>stray " password=" TEST_SECRET SECOND_SECRET "</p>',
+                'stray " password=<redacted>',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+        self.assertEqual(
+            security.sanitize_urls_in_text('<p>password=&nbsp;"TEST_SECRET SECOND_SECRET"</p>'),
+            "<p>password=<redacted></p>",
+        )
+
+    def test_s2_r18_m18_02_equals_ending_secret_followed_by_stray_quote_redacted(self) -> None:
+        """Stage 2 Round 18 M18-02: `password=\" TEST SECRET=\" 다음 \"` redacts secret and preserves trailing prose."""
+        for html_in, expected in (
+            (
+                '<p>password=" TEST_SECRET=" 다음 "</p>',
+                'password=<redacted> 다음 "',
+            ),
+            (
+                '<p>password=" TEST_TOKEN=" 다음 "</p>',
+                'password=<redacted> 다음 "',
+            ),
+            (
+                '<p>stray " password=" TEST_SECRET=" 다음 "</p>',
+                'stray " password=<redacted> 다음 "',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r18_m18_03_trailing_space_secret_before_glued_text_and_following_quotes_redacted(self) -> None:
+        """Stage 2 Round 18 M18-03: `password=\"TEST SECRET \"다음 \"안내\"` and unclosed secret tails redact completely."""
+        for html_in, expected in (
+            (
+                '<p>password="TEST_SECRET "다음 "안내"</p>',
+                'password=<redacted> "안내"',
+            ),
+            (
+                '<p>password=" TEST_SECRET "다음 "안내"</p>',
+                'password=<redacted> "안내"',
+            ),
+            (
+                '<p>password="TEST_SECRET "다음 password="SECOND_SECRET"</p>',
+                'password=<redacted> password=<redacted>',
+            ),
+            (
+                '<p>password="TEST_SECRET UNCLOSED_SECRET</p>',
+                'password=<redacted>',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
