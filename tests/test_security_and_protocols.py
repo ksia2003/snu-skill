@@ -2519,6 +2519,119 @@ class SecurityAndProtocolTests(unittest.TestCase):
             "foo%20access_token=<redacted>",
         )
 
+    def test_s2_r16_m16_01_letter_adjacent_opening_double_quote_before_empty_param_and_password(self) -> None:
+        """Stage 2 Round 16 M16-01: letter/digit-adjacent opening quotes (`주소\"https://...\"`, `주소'https://...'`) redact both."""
+        for html_in, expected in (
+            (
+                '<p>주소"https://example.org/?verifier=" password="TEST_SECRET SECOND_SECRET"</p>',
+                '주소"https://example.org/?verifier=<redacted>" password=<redacted>',
+            ),
+            (
+                '<p>버전2"https://example.org/?verifier=" password="TEST_SECRET SECOND_SECRET"</p>',
+                '버전2"https://example.org/?verifier=<redacted>" password=<redacted>',
+            ),
+            (
+                "<p>주소'https://example.org/?verifier=' password='TEST_SECRET SECOND_SECRET'</p>",
+                "주소'https://example.org/?verifier=<redacted>' password=<redacted>",
+            ),
+            (
+                "<p>url'https://example.org/?verifier=' password='TEST_SECRET SECOND_SECRET'</p>",
+                "url'https://example.org/?verifier=<redacted>' password=<redacted>",
+            ),
+            (
+                '<p>"https://example.org/?verifier="password="TEST_SECRET SECOND_SECRET"</p>',
+                '"https://example.org/?verifier=<redacted>"password=<redacted>',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r16_m16_02_closed_example_key_equals_quote_never_treated_as_stray_quote(self) -> None:
+        """Stage 2 Round 16 M16-02: `예시 \"password=\" 실제 password=\"TEST SECRET\"` never mistakes closed `\"password=\"` for stray."""
+        for html_in, expected in (
+            (
+                '<p>예시 "password=" 실제 password="TEST_SECRET SECOND_SECRET"</p>',
+                '예시 "password=<redacted>" 실제 password=<redacted>',
+            ),
+            (
+                "<p>예시 'password=' 실제 password='TEST_SECRET SECOND_SECRET'</p>",
+                "예시 'password=<redacted>' 실제 password=<redacted>",
+            ),
+            (
+                '<p>예시 " x password=" 실제 password="TEST_SECRET SECOND_SECRET"</p>',
+                '예시 " x password=<redacted>" 실제 password=<redacted>',
+            ),
+            (
+                '<p>예시 "password= " 실제 password="TEST_SECRET SECOND_SECRET"</p>',
+                '예시 "password=<redacted> " 실제 password=<redacted>',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+    def test_s2_r16_m16_03_stray_quote_before_url_quoted_secret_redacted_in_linear_time(self) -> None:
+        """Stage 2 Round 16 M16-03: stray unclosed quotes before URL/prose secrets redact completely in O(n) time."""
+        for html_in, expected in (
+            (
+                '<p>stray " https://example.org/?password="TEST_SECRET SECOND_SECRET"</p>',
+                'stray " https://example.org/?password=<redacted>',
+            ),
+            (
+                "<p>stray ' https://example.org/?password='TEST_SECRET SECOND_SECRET'</p>",
+                "stray ' https://example.org/?password=<redacted>",
+            ),
+            (
+                '<p>stray " https://example.org/?state="TEST_SECRET SECOND_SECRET"</p>',
+                'stray " https://example.org/?state=<redacted>',
+            ),
+            (
+                '<p>예시 "password=" stray " https://example.org/?password="TEST_SECRET SECOND_SECRET"</p>',
+                '예시 "password=<redacted>" stray " https://example.org/?password=<redacted>',
+            ),
+            (
+                '<p>stray " monitor password="TEST_SECRET SECOND_SECRET" stray2 "</p>',
+                'stray " monitor password=<redacted> stray2 "',
+            ),
+            (
+                '<p>stray " foo="bar" baz="password=" password="TEST_SECRET SECOND_SECRET" stray2 "</p>',
+                'stray " foo="bar" baz="password=<redacted>" password=<redacted> stray2 "',
+            ),
+            (
+                '<p>stray " 공지 "안내문" 예시 "password=" 실제 password="TEST_SECRET SECOND_SECRET"</p>',
+                'stray " 공지 "안내문" 예시 "password=<redacted>" 실제 password=<redacted>',
+            ),
+            (
+                '<p>stray " 예시 "password=" https://example.org/?access_token%20="TEST_SECRET SECOND_SECRET"</p>',
+                'stray " 예시 "password=<redacted>" https://example.org/?access_token=<redacted>',
+            ),
+            (
+                '<p>stray " 예시 " x password=" https://example.org/?state="TEST_SECRET SECOND_SECRET"</p>',
+                'stray " 예시 " x password=<redacted>" https://example.org/?state=<redacted>',
+            ),
+            (
+                '<p>stray " monitor 주소"https://example.org/?verifier=" password="TEST_SECRET SECOND_SECRET"</p>',
+                'stray " monitor 주소"https://example.org/?verifier=<redacted>" password=<redacted>',
+            ),
+        ):
+            rem = mcp_server.sanitize_remote_result(
+                {"message_text": etl.strip_html(html_in)},
+                base_url="https://example.org",
+            )
+            self.assertEqual(rem["message_text"], expected)
+
+        adv = ('" x password=" ' * 8000) + 'password="TEST_SECRET"'
+        t0 = time.perf_counter()
+        adv_out = security.sanitize_urls_in_text(adv)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertNotIn("TEST_SECRET", adv_out)
+        self.assertLess(elapsed_ms, 400.0)
+
 
 if __name__ == "__main__":
     unittest.main()
