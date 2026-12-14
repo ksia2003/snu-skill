@@ -558,7 +558,7 @@ def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]
     return total, courses
 
 
-_ET_AL_PROF_RE = re.compile(r"(?:^|\s)외\s*(\d+)\s*(?:명|인)\b")
+_ET_AL_PROF_RE = re.compile(r"(?:^|[\s(\[+,;/·|])외\s*(\d+)\s*(?:명|인)(?=$|[\s)\].,;/·|])")
 _SINGLE_LEAD_ROLE_RE = re.compile(r"\(\s*(?:대표교수|lead\s+instructor)\s*\)", re.I)
 
 
@@ -903,15 +903,16 @@ def _resolve_target_course_keys(
                 f"'{raw}' 검색 결과에 `{explicit_sec}` 분반이 없어(조회된 분반: {avail_secs})."
             )
         candidates = sec_filtered
-    elif prof_filter:
-        confirmed_cands = [r for r in candidates if str(r.get("professor") or "").strip()]
-        if confirmed_cands:
-            candidates = confirmed_cands
 
     exact_title = [r for r in candidates if r["title"].lower() == parsed_q.lower()]
     pool = exact_title if exact_title else candidates
 
     distinct_codes = {r["course_code"] for r in pool}
+    if prof_filter and not explicit_sec and len(distinct_codes) == 1:
+        confirmed_pool = [r for r in pool if str(r.get("professor") or "").strip()]
+        if confirmed_pool:
+            pool = confirmed_pool
+            distinct_codes = {r["course_code"] for r in pool}
     if len(pool) > 1 and (len(distinct_codes) > 1 or not explicit_sec):
         opts = ", ".join(
             f"{r['title']} {r['course_code']}({r['section']}, {r['professor'] or '교수미정'})"

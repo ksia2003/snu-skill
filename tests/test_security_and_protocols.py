@@ -4508,6 +4508,86 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(syl_002["course"]["section"], "002")
             self.assertEqual(syl_002["course"]["professor"], "이진")
 
+    def test_s3_r7_m01_exact_course_title_preserved_over_other_course_with_confirmed_professor(self) -> None:
+        """Stage 3 Round 7 R7-M-01: Exact title `인공지능` (blank search prof) is never replaced by `인공지능개론`."""
+        two_courses = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "인공지능",
+                    "professor": "",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "화(15:30~16:45)",
+                    "enrolled": 30,
+                    "quota": 50,
+                    "current_student_quota": 50,
+                    "remaining_seats": 20,
+                    "total_enrolled": 30,
+                    "cart_count": 40,
+                    "competition_ratio": 0.8,
+                    "is_full": False,
+                    "flags": [],
+                },
+                {
+                    "course_code": "4190.409",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "인공지능개론",
+                    "professor": "이진",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "목(15:30~16:45)",
+                    "enrolled": 25,
+                    "quota": 50,
+                    "current_student_quota": 50,
+                    "remaining_seats": 25,
+                    "total_enrolled": 25,
+                    "cart_count": 30,
+                    "competition_ratio": 0.6,
+                    "is_full": False,
+                    "flags": [],
+                },
+            ],
+        }
+
+        def _exact_ajax(path: str, form: dict):
+            cd = form.get("sbjtCd")
+            ttl = "인공지능" if cd == "4190.408" else "인공지능개론"
+            if "cc101ajax" in path:
+                return {"LISTTAB01": {"sbjtCd": cd, "ltNo": "001", "sbjtNm": ttl, "profNm": "이진"}}
+            return {"LISTTAB02": {}, "LISTTAB03": {"profNm": "이진"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=two_courses),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_exact_ajax),
+        ):
+            syl = sugang.sugang_syllabus("인공지능", professor="이진")
+            self.assertEqual(syl["course"]["course_code"], "4190.408")
+            self.assertEqual(syl["course"]["title"], "인공지능")
+
+            # Also verify non-exact multi-course search (`인공`) still disambiguates rather than dropping blank 4190.408
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_syllabus("인공", professor="이진")
+
+    def test_s3_r7_l01_parenthesized_et_al_headcounts_parsed_and_compared(self) -> None:
+        """Stage 3 Round 7 R7-L-01: Parenthesized/bracketed `김철수 (외 1명)` vs `김철수 (외 2명)` preserves headcounts."""
+        self.assertEqual(sugang._parse_professor_roster("김철수 (외 1명)")[1], 2)
+        self.assertEqual(sugang._parse_professor_roster("김철수 [외 2명]")[1], 3)
+        self.assertFalse(sugang._professors_same_person("김철수 (외 1명)", "김철수 (외 2명)"))
+        self.assertFalse(sugang._professors_same_person("김철수 (외 1명)", "김철수"))
+        self.assertTrue(sugang._professors_same_person("김철수 (외 1명)", "김철수 / 이진"))
+
 
 if __name__ == "__main__":
     unittest.main()
