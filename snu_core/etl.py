@@ -753,7 +753,15 @@ def _parse_assignment_entry(
     course_name: str,
     now_kst: dt.datetime,
     include_description: bool = True,
+    replay: bool = False,
 ) -> dict[str, Any]:
+    """Normalize one Canvas assignment.
+
+    With ``replay=True``, ``now_kst`` is a past "as of" moment. Canvas only reports the
+    current submission, so the state at that moment is rebuilt from ``submitted_at``:
+    a submission timestamped after ``now_kst`` counts as not yet submitted then, and
+    Canvas's current ``missing`` flag is ignored in favour of the due date check.
+    """
     aid = a.get("id")
     sub = a.get("submission") if isinstance(a.get("submission"), dict) else {}
     wf = str(sub.get("workflow_state") or "unsubmitted").lower()
@@ -763,6 +771,12 @@ def _parse_assignment_entry(
         or wf in ("submitted", "graded", "pending_review", "complete")
         or sub.get("excused") is True
     )
+    submitted_later = False
+    if replay and is_submitted:
+        sub_dt = parse_iso_datetime(submitted_at)
+        if sub_dt is not None and sub_dt > now_kst:
+            submitted_later = True
+            is_submitted = False
     sub_types = [str(x) for x in (a.get("submission_types") or []) if x]
     no_submission_needed = sub_types in (["none"], ["not_graded"]) or "on_paper" in sub_types
 
@@ -790,15 +804,17 @@ def _parse_assignment_entry(
         "points_possible": a.get("points_possible"),
         "submission_types": sub_types,
         "submitted": is_submitted,
-        "submission_state": "submitted" if is_submitted else wf,
-        "submitted_at": format_kst(submitted_at),
-        "missing": bool(sub.get("missing")) or is_overdue,
+        "submission_state": "submitted" if is_submitted else ("unsubmitted" if submitted_later else wf),
+        "submitted_at": "" if submitted_later else format_kst(submitted_at),
+        "missing": is_overdue if replay else (bool(sub.get("missing")) or is_overdue),
         "late": bool(sub.get("late")),
         "score": sub.get("score"),
         "grade": sub.get("grade"),
         "attachments": _extract_embedded_canvas_files(desc_html),
         "url": f"{MYETL_HOST}/courses/{course_id}/assignments/{aid}" if (course_id and aid) else MYETL_HOST,
     }
+    if replay:
+        entry["submitted_later_at"] = format_kst(submitted_at) if submitted_later else ""
     if include_description:
         entry["description_text"] = strip_html(desc_html, max_chars=2500)
     return entry
@@ -846,17 +862,60 @@ def etl_assignments(
     }
 
 
+_AS_OF_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?")
+_AS_OF_EARLIEST = dt.datetime(2000, 1, 1, tzinfo=KST)
+REPLAY_NOTE = (
+    "과거 날짜 기준 재현이야. eTL은 지금의 제출 기록만 주니까, 제출 여부는 마지막 제출 시각이 "
+    "그날보다 앞서는지로 되짚었어. 그 뒤에 다시 낸 과제는 그날 미제출로 보일 수 있고, "
+    "점수·지각 표시와 과제 목록 자체는 지금 기준이야."
+)
+
+
+def parse_as_of(raw: str, *, now: dt.datetime | None = None) -> dt.datetime | None:
+    """Parse an ``as_of`` value ("YYYY-MM-DD" or "YYYY-MM-DD HH:MM", KST). Empty → None."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    m = _AS_OF_RE.fullmatch(text)
+    if not m:
+        raise security.InputValidationError("as_of는 YYYY-MM-DD 또는 YYYY-MM-DD HH:MM 형식이어야 해.")
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hour = int(m.group(4) or 0)
+    minute = int(m.group(5) or 0)
+    try:
+        moment = dt.datetime(year, month, day, hour, minute, tzinfo=KST)
+    except ValueError as e:
+        raise security.InputValidationError(f"as_of 날짜가 올바르지 않아: {text}") from e
+    current = now or dt.datetime.now(KST)
+    if moment > current:
+        raise security.InputValidationError("as_of는 지금보다 과거여야 해(미래 날짜 재현은 지원하지 않아).")
+    if moment < _AS_OF_EARLIEST:
+        raise security.InputValidationError("as_of는 2000-01-01 이후여야 해.")
+    return moment
+
+
 def etl_upcoming(
     *,
     days: int = 14,
     include_submitted: bool = False,
     course: str = "",
     limit: int = 30,
+    as_of: str = "",
 ) -> dict[str, Any]:
-    """Unified upcoming assignment/quiz deadline dashboard across active SNU eTL courses."""
+    """Unified upcoming assignment/quiz deadline dashboard across active SNU eTL courses.
+
+    ``as_of`` ("YYYY-MM-DD" or "YYYY-MM-DD HH:MM", KST) replays the dashboard as if it
+    were that past moment, e.g. to check a past term's deadlines while on leave.
+    Canvas's ``bucket=upcoming``/``overdue`` filters are relative to the real now, so
+    replay mode fetches every assignment and filters by ``due_at`` itself; submission
+    state is rebuilt from the current ``submitted_at`` (see ``_parse_assignment_entry``).
+    """
     window_days = max(1, min(int(days), 90))
     clamped_limit = max(1, min(int(limit), 100))
-    now_kst = dt.datetime.now(KST)
+    real_now_kst = dt.datetime.now(KST)
+    as_of_kst = parse_as_of(as_of, now=real_now_kst)
+    replay = as_of_kst is not None
+    now_kst = as_of_kst if as_of_kst is not None else real_now_kst
     recent_overdue_floor = now_kst - dt.timedelta(days=3)
     horizon = now_kst + dt.timedelta(days=window_days)
 
@@ -882,7 +941,7 @@ def etl_upcoming(
     for c_info in target_courses:
         cid = c_info["course_id"]
         try:
-            if include_submitted:
+            if include_submitted or replay:
                 raw_asns, c_trunc = _myetl_paginated_list_with_meta(
                     f"api/v1/courses/{cid}/assignments?include[]=submission&order_by=due_at&per_page=50",
                     max_items=200,
@@ -921,6 +980,7 @@ def etl_upcoming(
                 course_name=c_info["name"],
                 now_kst=now_kst,
                 include_description=False,
+                replay=replay,
             )
             if item["submitted"] and not include_submitted:
                 continue
@@ -941,7 +1001,10 @@ def etl_upcoming(
     is_partial = bool(skipped_courses or is_truncated)
     return {
         "ok": True,
-        "checked_at_kst": now_kst.strftime("%Y-%m-%d %H:%M"),
+        "checked_at_kst": real_now_kst.strftime("%Y-%m-%d %H:%M"),
+        "as_of_kst": now_kst.strftime("%Y-%m-%d %H:%M"),
+        "replay": replay,
+        "replay_note": REPLAY_NOTE if replay else "",
         "window_days": window_days,
         "include_submitted": bool(include_submitted),
         "total_eligible_courses": total_eligible_courses,

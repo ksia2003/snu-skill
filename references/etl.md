@@ -24,7 +24,7 @@
 |---|---|---|---|
 | New eTL 공개 공지 / SNUON / e-Class 검색 | `snu etl public [--category notices\|snuon\|eclass\|all-open] [검색어]` | `etl_public` | `public` (비로그인) |
 | 내 수강 과목 목록 조회 | `snu etl courses [--state active\|completed\|all] [--query 검색어]` | `etl_courses` | `personal-read` |
-| 전체 과목 마감 임박 과제·퀴즈 통합 대시보드 | `snu etl upcoming [--days 14] [--include-submitted] [--course 과목]` | `etl_upcoming` | `personal-read` |
+| 전체 과목 마감 임박 과제·퀴즈 통합 대시보드 | `snu etl upcoming [--days 14] [--include-submitted] [--course 과목] [--as-of YYYY-MM-DD[ HH:MM]]` | `etl_upcoming` (`as_of`) | `personal-read` |
 | 과목별 과제·퀴즈 상세 및 제출 여부 조회 | `snu etl assignments "<과목명 또는 ID>" [--bucket upcoming\|unsubmitted\|all]` | `etl_assignments` | `personal-read` |
 | 수강 과목 공지사항 통합 조회 | `snu etl notices [--course "<과목명 또는 ID>"] [--days 120] [--limit 15]` | `etl_notices` | `personal-read` |
 | 과목 주차별 학습 모듈 및 강의자료 목록 | `snu etl materials "<과목명 또는 ID>" [--query "1주차"]` | `etl_materials` | `personal-read` |

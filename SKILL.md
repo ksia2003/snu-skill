@@ -82,6 +82,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 비로그인 eTL 공지 / SNUON / e-Class 검색 | `"$SNU" etl public [--category notices\|snuon\|eclass\|all-open] [검색어]` |
 | 내 수강 과목 목록 조회 | `"$SNU" etl courses [--state active\|completed\|all] [--query "<검색어>"]` |
 | 전체 수강 과목 과제·퀴즈 마감 임박 조회 | `"$SNU" etl upcoming [--days 14] [--include-submitted] [--course "<과목>"]` |
+| 지난 날짜 기준으로 마감 조회 재현 (휴학 중 지난 학기 점검 등) | `"$SNU" etl upcoming --as-of 2026-04-01 [--days 14]` (제출 여부는 지금의 마지막 제출 시각으로 되짚은 값이라 결과에 재현 안내가 붙음) |
 | 과목별 과제·퀴즈 상세 및 제출 상태 조회 | `"$SNU" etl assignments "<과목명 또는 과목ID>" [--bucket upcoming\|unsubmitted\|all]` |
 | 수강 과목 교수·조교 공지사항 통합 조회 | `"$SNU" etl notices [--course "<과목명 또는 과목ID>"] [--limit 15]` |
 | 주차별 학습 모듈 및 강의자료(`file_id`) 목록 | `"$SNU" etl materials "<과목명 또는 과목ID>" [--query "1주차"]` |

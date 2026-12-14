@@ -80,6 +80,15 @@ def _fmt_etl_courses(d: dict[str, Any]) -> None:
         )
 
 
+def _hours_left_label(hours_left: Any) -> str:
+    """마감까지 남은 시간(음수면 지난 시간)을 짧게 적는다."""
+    if hours_left is None:
+        return ""
+    if hours_left < 0:
+        return f" ({-hours_left}시간 지남)"
+    return f" ({hours_left}시간 남음)"
+
+
 def _skipped_course_lines(d: dict[str, Any]) -> list[str]:
     """마감 조회에서 빠진 과목을 이름과 이유로 보여 준다."""
     lines = []
@@ -690,10 +699,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_eup.add_argument("--include-submitted", action="store_true", help="제출 완료 항목 포함")
     sp_eup.add_argument("--course", default="", help="특정 과목명 또는 과목 ID")
     sp_eup.add_argument("--limit", type=int, default=30)
+    sp_eup.add_argument(
+        "--as-of",
+        default="",
+        metavar="YYYY-MM-DD[ HH:MM]",
+        help="과거 날짜 기준으로 재현 (예: 2026-04-01). 지난 학기 마감 알림을 점검할 때 사용",
+    )
     sp_eup.add_argument("--json", action="store_true")
 
     def _fmt_eup(d: dict[str, Any]) -> None:
-        print(f"[eTL 마감 임박 과제·퀴즈 ({d['window_days']}일 이내)] 기준 {d['checked_at_kst']} — 총 {d['count']}건")
+        if d.get("replay"):
+            print(
+                f"[eTL 마감 임박 과제·퀴즈 ({d['window_days']}일 이내)] "
+                f"기준 {d['as_of_kst']} (과거 날짜 기준 재현) — 총 {d['count']}건"
+            )
+            print(f"  [재현 안내] {d.get('replay_note', '')}")
+        else:
+            print(f"[eTL 마감 임박 과제·퀴즈 ({d['window_days']}일 이내)] 기준 {d['checked_at_kst']} — 총 {d['count']}건")
         if d.get("skipped_courses") or d.get("unchecked_courses") or d.get("truncated"):
             skipped_n = len(d.get("skipped_courses") or []) + len(d.get("unchecked_courses") or [])
             print(
@@ -710,8 +732,9 @@ def build_parser() -> argparse.ArgumentParser:
         for idx, it in enumerate(d["items"], 1):
             st_tag = "제출완료" if it["submitted"] else ("기한경과·미제출" if it["missing"] else "미제출")
             kind = "퀴즈" if it.get("is_quiz") else "과제"
-            hrs = f" ({it['hours_left']}시간 남음)" if it.get("hours_left") is not None else ""
-            print(f"{idx}. [{st_tag}/{kind}] {it['course_name']} — {it['title']} | 마감: {it['due_at']}{hrs}")
+            hrs = _hours_left_label(it.get("hours_left"))
+            later = f" (이후 {it['submitted_later_at']} 제출)" if it.get("submitted_later_at") else ""
+            print(f"{idx}. [{st_tag}/{kind}] {it['course_name']} — {it['title']} | 마감: {it['due_at']}{hrs}{later}")
 
     sp_eup.set_defaults(
         func=lambda a: _emit(
@@ -720,6 +743,7 @@ def build_parser() -> argparse.ArgumentParser:
                 include_submitted=a.include_submitted,
                 course=a.course,
                 limit=a.limit,
+                as_of=a.as_of,
             ),
             a.json,
             _fmt_eup,

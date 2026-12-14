@@ -505,6 +505,15 @@ TOOLS: list[ToolSpec] = [
                     "description": "특정 과목명 또는 과목 ID로 좁힐 때 지정 (비우면 전체 수강 과목)",
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                "as_of": {
+                    "type": "string",
+                    "maxLength": 16,
+                    "default": "",
+                    "description": (
+                        "과거 날짜 기준 재현 (KST, 'YYYY-MM-DD' 또는 'YYYY-MM-DD HH:MM'). 비우면 지금 기준. "
+                        "제출 여부는 지금의 마지막 제출 시각으로 되짚은 값이라 결과에 replay_note가 붙습니다."
+                    ),
+                },
             },
             "additionalProperties": False,
         },
@@ -513,6 +522,7 @@ TOOLS: list[ToolSpec] = [
             include_submitted=a.get("include_submitted", False),
             course=a.get("course", ""),
             limit=a.get("limit", 30),
+            as_of=a.get("as_of", ""),
         ),
         read_only=True,
         access_tier="personal-read",

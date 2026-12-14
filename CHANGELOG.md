@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Past-Date Deadline Replay (`snu etl upcoming --as-of` / `etl_upcoming` `as_of`)**: Replays the cross-course deadline dashboard as of a past KST moment (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM`), so a past term's deadlines can be checked while no term is active. Replay mode fetches every assignment and filters by `due_at` (Canvas `upcoming`/`overdue` buckets are relative to the real now), rebuilds whether each item was submitted from its current `submitted_at`, ignores Canvas's current `missing` flag, and labels the output as a replay with a note that scores, late flags and the assignment list itself are current. Items submitted only after that moment show when they were later submitted.
+
+### Changed
+- **Deadline Listing (`snu etl upcoming`)**: Overdue items now read "N시간 지남" instead of a negative "남음" count.
+
 ## [1.0.2] - 2026-12-14
 
 ### Fixed
