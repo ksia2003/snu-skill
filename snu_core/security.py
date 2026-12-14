@@ -1712,7 +1712,6 @@ _LOCAL_FILE_EXT_PAT = (
     r"toml|yaml|yml|bak|tmp|part|pdf|png|jpg|jpeg|docx|doc|hwp|hwpx|pptx|ppt|xlsx|xls|csv|"
     r"zip|tar|gz|py|sh|cmd|bat)"
 )
-_LOCAL_FILE_EXT_SET = frozenset(_LOCAL_FILE_EXT_PAT.strip("(?:)").split("|"))
 _OS_ROOT_DIRS = frozenset(
     {
         "users",
@@ -1743,24 +1742,40 @@ _OS_ROOT_DIRS = frozenset(
 )
 _POSIX_SEG_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*"
 _POSIX_SEG_RE = re.compile(_POSIX_SEG_PAT)
+_LOCAL_EXT_END_LOOKAHEAD = r"(?=$|(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))"
 _SEG_LOCAL_EXT_BOUNDARY_RE = re.compile(
-    r"\." + _LOCAL_FILE_EXT_PAT + r"(?=$|[^A-Za-z0-9_-])",
+    r"\." + _LOCAL_FILE_EXT_PAT + _LOCAL_EXT_END_LOOKAHEAD,
     re.I,
 )
 _SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
     r"(?:(?<![A-Za-z0-9._-])/|\\)(?:\.[A-Za-z0-9_-][A-Za-z0-9._-]*|"
-    r"(?!openapi\.json(?=$|[^A-Za-z0-9_-]))" + _POSIX_SEG_PAT + r"\."
+    + _POSIX_SEG_PAT
+    + r"\."
     + _LOCAL_FILE_EXT_PAT
-    + r")(?=$|[^A-Za-z0-9_-])",
+    + r")"
+    + _LOCAL_EXT_END_LOOKAHEAD,
     re.I,
 )
 
 
+def _replace_single_root_local_file(m: re.Match[str]) -> str:
+    raw = m.group(0)
+    s_full = m.string
+    after_idx = m.end()
+    if raw.lower() == "/openapi.json" and (
+        after_idx >= len(s_full)
+        or s_full[after_idx].isspace()
+        or s_full[after_idx] in ('"', "'", "`", "<", ">", "?", "#", ",", ";", ":", ")", "]")
+    ):
+        return raw
+    return "<local-path>"
+
+
 def _segment_has_local_file_ext(seg_str: str, *, allow_openapi_root: bool) -> bool:
+    if allow_openapi_root and seg_str.lower() == "openapi.json":
+        return False
     for m_ext in _SEG_LOCAL_EXT_BOUNDARY_RE.finditer(seg_str):
         prefix = seg_str[: m_ext.end()]
-        if allow_openapi_root and prefix.lower() == "openapi.json":
-            continue
         if len(prefix) > (m_ext.end() - m_ext.start()):
             return True
     return False
@@ -1921,7 +1936,7 @@ def _redact_local_paths_segment(seg: str) -> str:
         "<local-path>",
         seg,
     )
-    seg = _SINGLE_ROOT_LOCAL_FILE_RE.sub("<local-path>", seg)
+    seg = _SINGLE_ROOT_LOCAL_FILE_RE.sub(_replace_single_root_local_file, seg)
     return seg
 
 
