@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, certificates, dept_notices, etl, etl_acts, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, certificates, dept_notices, etl, etl_acts, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, scholarship, security, student_status, sugang, sugang_account, sugang_plan, tuition
 
 
 def _ensure_utf8_streams() -> None:
@@ -2002,6 +2002,178 @@ def build_parser() -> argparse.ArgumentParser:
         return _emit(lecture_eval.mysnu_survey_submit(a.survey, answers=answers, execute=a.execute), a.json, _fmt_act)
 
     sp_mss.set_defaults(func=_cmd_mss)
+
+    # --- student-status changes and scholarships ---
+    def _fmt_form_act(d: dict[str, Any]) -> None:
+        head = {"preview": "[미리 보기]", "blocked": "[못 보냄]", "needs_input": "[입력 필요]", "needs_confirmation": "[확인 필요]",
+                "sent": "[보냄]", "sent_unverified": "[보냄, 확인 안 됨]"}.get(d.get("status", ""), "")
+        print(f"{head} {d.get('label', '')}".strip())
+        for k, v in (d.get("summary") or {}).items():
+            if v in ("", None, [], {}):
+                continue
+            if isinstance(v, list):
+                v = ", ".join(str(x) for x in v)
+            elif isinstance(v, dict):
+                v = ", ".join(f"{a}={b}" for a, b in v.items() if b)
+            print(f"  {k}: {v}")
+        for b in d.get("blockers") or []:
+            print(f"  막힘: {b}")
+        for m in d.get("missing") or []:
+            print(f"  필요: {m}")
+        for w in d.get("warnings") or []:
+            print(f"  참고: {w}")
+        for c_ in d.get("needs_confirmation") or []:
+            print(f"  확인 [{c_['id']}]{' (선택)' if c_.get('optional') else ''}: {str(c_['text'])[:200]}")
+        if d.get("attachments"):
+            att = d["attachments"]
+            print(f"  첨부: {', '.join(att) if isinstance(att, list) else att}")
+        if d.get("message"):
+            print(d["message"])
+
+    def _split_csv(v: str) -> list[str]:
+        return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+    sp_msc = my_sub.add_parser("status", help="학적변동(휴학·복학·자퇴·전과·전공배정·학적부 정정) 신청 가능 목록과 내 신청 내역")
+    sp_msc.add_argument("--category", default="all", help="all, status, transfer, major, major_cancel, record_fix")
+    sp_msc.add_argument("--json", action="store_true")
+
+    def _fmt_msc(d: dict[str, Any]) -> None:
+        print("[지금 열린 신청]")
+        for w in d["open_windows"]:
+            per = f" {w['from']} ~ {w['to']}" if w["from"] else ""
+            how = f" → --form {w['form']}" if w.get("form") else " (이 도구로는 못 보냄)"
+            print(f"- {w['kind']}: {w['title']}{per}{how}")
+        if not d["open_windows"]:
+            print("  (없음)")
+        print("[내 신청 내역]")
+        for h in d["history"][:20]:
+            print(f"- {h['applied']} {h['kind']} {h['content']} | {h['status']}{' (취소)' if h['cancelled'] else ''}")
+        for e in d.get("errors") or []:
+            print(f"  ! {e}")
+
+    sp_msc.set_defaults(func=lambda a: _emit(student_status.mysnu_status_changes(category=a.category), a.json, _fmt_msc))
+
+    sp_mmp = my_sub.add_parser("majors-multi", help="다전공(복수전공·부전공) 선발 학과 목록과 전공배정 선발 인원")
+    sp_mmp.add_argument("query", nargs="?", default="", help="대학·학과·전공 이름 일부")
+    sp_mmp.add_argument("--kind", choices=["all", "major", "double", "minor"], default="all")
+    sp_mmp.add_argument("--limit", type=int, default=50)
+    sp_mmp.add_argument("--json", action="store_true")
+
+    def _fmt_mmp(d: dict[str, Any]) -> None:
+        print(f"[다전공 선발정보 {d['count']}개]")
+        for p_ in d["programs"]:
+            print(f"- {p_['college']} {p_['department']} {p_['major']} ({p_['type']})")
+        for q in d.get("major_assign_quota") or []:
+            print(f"  전공배정: {q['college']} {q['department']} {q['major']} 정원 {q['quota']}")
+
+    sp_mmp.set_defaults(func=lambda a: _emit(student_status.mysnu_major_programs(kind=a.kind, query=a.query, limit=a.limit), a.json, _fmt_mmp))
+
+    sp_msa = my_sub.add_parser("status-apply", help="휴학·복학·자퇴·학적부 정정·전과·전공배정 신청/취소 (기본 미리 보기)")
+    sp_msa.add_argument("form", choices=["leave", "return", "withdraw", "record_fix", "transfer", "major_assign"])
+    sp_msa.add_argument("--cancel", action="store_true", help="신청 취소")
+    for opt in ("leave-type", "reason", "reason-detail", "return-year", "return-term", "enlist-date", "discharge-date", "home-return-date",
+                "child-name", "child-birth", "study-country", "refund-bank", "refund-account", "refund-holder", "new-korean-name",
+                "new-english-name", "new-hanja-name", "new-nationality", "target", "day-night", "cancel-reason", "cancel-reason-type", "phone", "attach-no"):
+        sp_msa.add_argument(f"--{opt}", default="")
+    sp_msa.add_argument("--tuition-refund", choices=["", "refund", "carry_over"], default="")
+    sp_msa.add_argument("--passport-not-issued", action="store_true")
+    sp_msa.add_argument("--choices", default="", help="전공배정 지망 순서, 쉼표로 (예: 경제학부,정치외교학부)")
+    sp_msa.add_argument("--attach", action="append", default=[], help="증빙 파일 경로 (여러 번)")
+    sp_msa.add_argument("--confirm", action="append", default=[], help="학생이 확인한 항목 id (여러 번 또는 쉼표)")
+    sp_msa.add_argument("--execute", action="store_true")
+    sp_msa.add_argument("--json", action="store_true")
+
+    def _cmd_msa(a: argparse.Namespace) -> int:
+        conf = [x for c_ in a.confirm for x in _split_csv(c_)]
+        r = student_status.mysnu_status_apply(
+            a.form, action="cancel" if a.cancel else "apply", leave_type=a.leave_type, reason=a.reason, reason_detail=a.reason_detail,
+            return_year=a.return_year, return_term=a.return_term, enlist_date=a.enlist_date, discharge_date=a.discharge_date,
+            home_return_date=a.home_return_date, child_name=a.child_name, child_birth=a.child_birth, study_country=a.study_country,
+            tuition_refund=a.tuition_refund, refund_bank=a.refund_bank, refund_account=a.refund_account, refund_holder=a.refund_holder,
+            new_korean_name=a.new_korean_name, new_english_name=a.new_english_name, new_hanja_name=a.new_hanja_name,
+            new_nationality=a.new_nationality, passport_not_issued=a.passport_not_issued, target=a.target, day_night=a.day_night,
+            choices=_split_csv(a.choices), cancel_reason=a.cancel_reason, cancel_reason_type=a.cancel_reason_type, phone=a.phone,
+            attachments=a.attach, attach_no=a.attach_no, confirmations=conf, execute=a.execute, allow_arbitrary_local=True,
+        )
+        return _emit(r, a.json, _fmt_form_act)
+
+    sp_msa.set_defaults(func=_cmd_msa)
+
+    sp_msch = my_sub.add_parser("scholarships", help="교내·교외 장학 신청 가능 목록, 내 신청 내역, 선발 현황, 장학 일정")
+    sp_msch.add_argument("--year", default="")
+    sp_msch.add_argument("--json", action="store_true")
+
+    def _fmt_msch(d: dict[str, Any]) -> None:
+        print("[지금 열린 장학 신청]")
+        for w in d["open_windows"]:
+            per = f" {w['from']} ~ {w['to']}" if w["from"] else ""
+            how = f" → --kind {w['kind']}" if w.get("kind") else " (이 도구로는 못 보냄)"
+            print(f"- {w['name']}: {w['title']}{per}{how}")
+        if not d["open_windows"]:
+            print("  (없음)")
+        print("[내 장학 신청]")
+        for x in d["applications"][:15]:
+            print(f"- {x['applied']} {x['content'] or x['name']} | {x['status']}")
+        print(f"[{d['year']}년 선발된 장학]")
+        for x in d["selections"]:
+            amt = f" {x['amount']:,}원" if isinstance(x.get("amount"), int) else ""
+            print(f"- {x['year']} {x['term']} {x['scholarship']}{amt} (선발 {x['selected']})")
+        for m, t in (d.get("calendar") or {}).items():
+            print(f"  {m}: {t[:120]}")
+        print(d["national_scholarship"])
+        for e in d.get("errors") or []:
+            print(f"  ! {e}")
+
+    sp_msch.set_defaults(func=lambda a: _emit(scholarship.mysnu_scholarships(year=a.year), a.json, _fmt_msch))
+
+    sp_mssim = my_sub.add_parser("scholarship-simulate", help="장학 시뮬레이션: 등록 학기 수·평점·학점으로 받을 수 있는 장학")
+    sp_mssim.add_argument("--semesters", required=True, help="등록 학기 수")
+    sp_mssim.add_argument("--gpa", required=True)
+    sp_mssim.add_argument("--credits", required=True, help="신청 학점")
+    sp_mssim.add_argument("--term", default="")
+    sp_mssim.add_argument("--income-bracket", default="")
+    sp_mssim.add_argument("--json", action="store_true")
+
+    def _fmt_mssim(d: dict[str, Any]) -> None:
+        print(f"[{d['term']} 장학 시뮬레이션 {d['count']}개]")
+        for x in d["scholarships"]:
+            print(f"- [{x['scope']}] {x['scholarship']} | {x['basis']} | {x['criteria'][:100]}")
+        print(d["message"])
+
+    sp_mssim.set_defaults(
+        func=lambda a: _emit(
+            scholarship.mysnu_scholarship_simulate(term=a.term, registered_semesters=a.semesters, gpa=a.gpa, credits=a.credits, income_bracket=a.income_bracket),
+            a.json, _fmt_mssim,
+        )
+    )
+
+    sp_mscha = my_sub.add_parser("scholarship-apply", help="교내·교외 장학 신청/취소/작성중 삭제 (기본 미리 보기)")
+    sp_mscha.add_argument("kind", nargs="?", default="", choices=["", "main", "living", "emergency", "outside"])
+    sp_mscha.add_argument("--cancel", action="store_true")
+    sp_mscha.add_argument("--delete", action="store_true", help="작성중 신청서 삭제")
+    for opt in ("window", "housing", "tuition-source", "zip-code", "address", "address-detail", "monthly-income", "reason", "attach-no",
+                "guardian-relation", "guardian-name", "guardian-phone", "guardian-workplace", "guardian-position"):
+        sp_mscha.add_argument(f"--{opt}", default="")
+    sp_mscha.add_argument("--declaration", choices=["", "national_merit", "north_defector", "basic_livelihood"], default="")
+    sp_mscha.add_argument("--attach", action="append", default=[])
+    sp_mscha.add_argument("--confirm", action="append", default=[])
+    sp_mscha.add_argument("--execute", action="store_true")
+    sp_mscha.add_argument("--json", action="store_true")
+
+    def _cmd_mscha(a: argparse.Namespace) -> int:
+        if a.cancel and a.delete:
+            raise security.InputValidationError("--cancel과 --delete는 함께 쓸 수 없어.")
+        guardian = {k: getattr(a, f"guardian_{k}") for k in ("relation", "name", "phone", "workplace", "position") if getattr(a, f"guardian_{k}")}
+        r = scholarship.mysnu_scholarship_apply(
+            a.kind, action="cancel" if a.cancel else ("delete" if a.delete else "apply"), window=a.window, housing=a.housing,
+            tuition_source=a.tuition_source, zip_code=a.zip_code, address=a.address, address_detail=a.address_detail,
+            monthly_income=a.monthly_income, guardian=guardian, reason=a.reason, declaration=a.declaration,
+            attachments=a.attach, attach_no=a.attach_no, confirmations=[x for c_ in a.confirm for x in _split_csv(c_)],
+            execute=a.execute, allow_arbitrary_local=True,
+        )
+        return _emit(r, a.json, _fmt_form_act)
+
+    sp_mscha.set_defaults(func=_cmd_mscha)
 
     # 7. snu sugang
     p_sug = top.add_parser("sugang", help="서울대 수강편람 강좌 검색·강의계획서·실시간 여석·첨부 계획서 열람")

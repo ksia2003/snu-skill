@@ -1,0 +1,763 @@
+"""
+mySNU scholarships (`snu_core.scholarship`): 교내 장학 신청(장학생 신청서·생활비월정·생활지원·긴급구호), 교외 장학 신청,
+선발 현황, 장학 시뮬레이션.
+
+Reads (personal-read tier):
+- `mysnu_scholarships`: open school/outside scholarship windows, my applications, my selections (scholarship name,
+  amount, date only), the year's scholarship calendar, and notes (국가장학금 is applied at 한국장학재단, outside SNU;
+  a BK21 강의연구지원장학 복무협약 needs the student's own electronic signature on the screen).
+- `mysnu_scholarship_simulate`: the school's "which scholarships could I get" simulation for given term/GPA/credits.
+
+Act (full tier, preview unless `execute=True`):
+- `mysnu_scholarship_apply(kind, action="apply"|"cancel"|"delete", ...)`.
+- The scholarship hub's 개인정보 수집·이용·제공 동의 and any 기타사항 status declaration (국가유공자·북한이탈주민·
+  기초생활수급자) are never answered here: the preview lists them under `needs_confirmation`.
+- Bank account, address, guardian, income and family details are used only inside the request; results never show
+  them (at most "등록된 계좌로", "주소 입력함").
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from . import mysnu, security
+from . import shine_forms as sf
+from .student_status import _Plan, run_plan
+
+_s, _int, _date, _strip_html = mysnu._s, mysnu._int, mysnu._date, mysnu._strip_html
+
+U = sf.UNI
+PGM_APPLY = "S050202"
+PGM_OUTSIDE = "S050203"
+PGM_SELECTED = "S050201"
+PGM_SIMULATE = "S050101"
+FUNC = "uniScalAply"
+
+KINDS = {
+    "ScalSltAply": "main",
+    "LifScalAply": "living",
+    "SOSScalApply": "emergency",
+}
+KIND_LABELS = {
+    "main": "장학생 신청서(교내 장학)",
+    "living": "생활비 장학(생활비월정·생활지원)",
+    "emergency": "긴급구호장학",
+    "outside": "교외 장학",
+}
+_KIND_ALIASES = {
+    "main": "main", "school": "main", "교내": "main", "장학생": "main", "장학선정": "main",
+    "living": "living", "생활비": "living", "생활비월정": "living", "생활지원": "living", "선한인재": "living",
+    "emergency": "emergency", "sos": "emergency", "긴급": "emergency", "긴급구호": "emergency",
+    "outside": "outside", "external": "outside", "교외": "outside",
+}
+DRAFT, APPLIED, APPLIED2 = "U002000001", "U002000002", "U002000008"
+DECLARATIONS = {
+    "national_merit": ("nation", "국가독립유공자 대상자"),
+    "north_defector": ("north", "북한이탈주민 대상자"),
+    "basic_livelihood": ("basic", "기초생활수급자"),
+}
+_DECL_ALIASES = {"유공자": "national_merit", "국가유공자": "national_merit", "북한이탈주민": "north_defector", "탈북": "north_defector",
+                 "기초생활수급자": "basic_livelihood", "기초수급": "basic_livelihood", "none": "", "없음": "", "": ""}
+_SELECTION_FIELDS = ("schyy", "shtmFgNm", "scalBussFgNm", "scalNm", "scalTtAmt", "sltDt")
+NATIONAL_SCHOLARSHIP_NOTE = (
+    "국가장학금(Ⅰ·Ⅱ유형)은 학교가 아니라 한국장학재단 누리집(kosaf.go.kr)에서 학생이 직접 신청해. "
+    "재단 신청 기간·서류 제출은 재단 안내를 따라."
+)
+BK21_NOTE = (
+    "강의·연구지원장학(BK21 등) 복무협약은 'BK21 중복 수혜 방지 및 반환 동의'와 전자서명이 필요해서, "
+    "학생이 마이스누 선발현황 화면에서 직접 해야 해."
+)
+UNVERIFIED_NOTE = (
+    "장학 신청서는 SHINE 화면의 요청을 그대로 재현했지만 실제로 보내 본 적은 아직 없어. "
+    "보낸 뒤 결과 확인이 실패하면 마이스누 장학신청 화면에서 꼭 다시 확인해 줘."
+)
+
+
+def _client(client: Any = None) -> Any:
+    return sf.client(client)
+
+
+def _kind_of(r: dict[str, Any]) -> str:
+    return KINDS.get(re.sub(r"\.html?$", "", _s(r.get("pgmSrcNm"))), "")
+
+
+def _term(r: dict[str, Any]) -> str:
+    y = _s(r.get("schyy"))
+    t = _s(r.get("shtmFgNm")) or {"U000200001": "1학기", "U000200002": "2학기", "U000200003": "여름학기", "U000200004": "겨울학기"}.get(_s(r.get("shtmFg")), "")
+    return f"{y}년 {t}".strip() if y else t
+
+
+def _amount(v: Any) -> int | None:
+    d = re.sub(r"[^0-9-]", "", _s(v))
+    return int(d) if d not in ("", "-") else None
+
+
+# ---------------------------------------------------------------------------
+# Reads
+# ---------------------------------------------------------------------------
+
+
+def _outside_windows(c: Any, u: dict[str, str], role: str) -> list[dict[str, Any]]:
+    t = sf.default_term(c, "F0065", PGM_OUTSIDE)
+    body = {"stuno": u["user_no"], "schyy": _s(t.get("schyy")), "shtmFg": _s(t.get("shtmFg")), "detaShtmFg": _s(t.get("detaShtmFg")),
+            "roleCd": role, "deptCd": u.get("posi_breu", "")}
+    return sf.first_list(c.call(U + "scho/stdw/findOutcmpScalApplyPsblListWeb.action", {"SNU": body}, PGM_OUTSIDE))
+
+
+def _outside_history(c: Any, u: dict[str, str]) -> list[dict[str, Any]]:
+    return sf.first_list(c.call(U + "scho/stdw/findOutcmpScalApplyHstrlListWeb.action", {"SNU": {"stuno": u["user_no"]}}, PGM_OUTSIDE))
+
+
+def _window_public(r: dict[str, Any], kind: str) -> dict[str, Any]:
+    title, fr, to = sf.split_period(_s(r.get("aplyCtnt") or r.get("aplyCntn")))
+    out = {
+        "kind": kind or "",
+        "name": _s(r.get("aplyBussNm")) or _s(r.get("aplyFgNm")),
+        "title": title,
+        "from": fr,
+        "to": to,
+        "term": _term(r),
+        "notice": _strip_html(r.get("notiCtnt"), 600),
+    }
+    if kind:
+        out["apply_with"] = f"mysnu_scholarship_apply kind={kind}"
+    else:
+        out["unsupported"] = f"'{out['name']}' 신청서는 아직 이 도구로 보낼 수 없어. 마이스누 장학신청 화면에서 직접 해 줘."
+    return out
+
+
+def mysnu_scholarships(*, year: str | int = "", client: Any = None) -> dict[str, Any]:
+    """Open scholarship windows, my applications and selections, and the year's scholarship calendar."""
+    c = _client(client)
+    u = sf.user(c, PGM_APPLY)
+    role = sf.role_cd(c, PGM_APPLY)
+    errors: list[str] = []
+    windows: list[dict[str, Any]] = []
+    applications: list[dict[str, Any]] = []
+
+    def _try(label: str, fn: Any) -> Any:
+        try:
+            return fn()
+        except mysnu.auth.AuthRequiredError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{label}: {str(e)[:120]}")
+            return []
+
+    for r in _try("교내 장학 신청 가능 목록", lambda: sf.open_windows(c, FUNC, role, PGM_APPLY)):
+        windows.append(_window_public(r, _kind_of(r)))
+    for r in _try("교외 장학 신청 가능 목록", lambda: _outside_windows(c, u, role)):
+        w = _window_public(r, "outside")
+        w["foundation"] = _s(r.get("scalFoundtnNm")) or w["name"]
+        windows.append(w)
+    for r in _try("교내 장학 신청 내역", lambda: sf.history(c, FUNC, role, PGM_APPLY)):
+        applications.append({
+            "kind": _kind_of(r), "name": _s(r.get("aplyFgNm")), "content": _strip_html(r.get("aplyCtnt"), 200),
+            "applied": _date(r.get("aplyDt")), "status": _s(r.get("progStFgNm")), "term": _term(r),
+        })
+    for r in _try("교외 장학 신청 내역", lambda: _outside_history(c, u)):
+        applications.append({
+            "kind": "outside", "name": _s(r.get("aplyBussNm")), "content": _s(r.get("schaffScheKorNm")),
+            "applied": _date(r.get("aplyDt")), "status": _s(r.get("accpStFgNm")), "term": _term(r),
+        })
+    applications.sort(key=lambda a: a["applied"], reverse=True)
+
+    yr = _s(year) or sf.today()[:4]
+    if not re.fullmatch(r"20\d{2}", yr):
+        raise security.InputValidationError("year는 2026 같은 학년도야.")
+    selections: list[dict[str, Any]] = []
+    sel_body = {"searchStdno": u["user_no"], "searchKorNm": "", "searchSussNm": "", "searchSchyy": yr, "searchShtmFg": "",
+                "searchDetaShtmFg": "", "saveMode": "", "searchScalSltProgStFg": "U073300004", "searchDetaBussCd": "", "strOrderChk": "Y"}
+    has_treaty = False
+    for r in _try("장학 선발 현황", lambda: sf.first_list(c.call(U + "scho/stdw/findScalAplySltInqAplyWeb.action", {"SNU": sel_body}, PGM_SELECTED))):
+        sel = {
+            "year": _s(r.get("schyy")), "term": _s(r.get("shtmFgNm")), "type": _s(r.get("scalBussFgNm")),
+            "scholarship": _s(r.get("scalNm")), "amount": _amount(r.get("scalTtAmt")), "selected": _date(r.get("sltDt")),
+        }
+        if _s(r.get("scalBussFg")) == "U070100006":
+            has_treaty = True
+            sel["service_agreement"] = "협약함" if (_int(r.get("stdAccpYnCnt")) or 0) > 0 else "협약 필요(학생이 직접 전자서명)"
+        selections.append(sel)
+
+    calendar: dict[str, str] = {}
+    cal = _try("장학 일정", lambda: [sf.first_row(c.call(U + "scho/stdw/findScalSlfDiagInq.action", {"SNU": {"schyy": yr, "stuno": u["user_no"]}}, PGM_SIMULATE))])
+    if cal and isinstance(cal[0], dict):
+        for m in range(1, 13):
+            text = _strip_html(cal[0].get(f"c{m}"), 400)
+            if text:
+                calendar[f"{m}월"] = text
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "open_windows": windows,
+        "applications": applications,
+        "selections": selections,
+        "calendar": calendar,
+        "year": yr,
+        "national_scholarship": NATIONAL_SCHOLARSHIP_NOTE,
+        "note": "신청은 mysnu_scholarship_apply로 해. 기본은 미리 보기고, 개인정보 동의·신분 확인 항목은 학생이 확인한 id를 confirmations로 넘겨야 보내.",
+    }
+    if has_treaty:
+        out["service_agreement_note"] = BK21_NOTE
+    if not windows:
+        out["message"] = "지금 열려 있는 장학 신청이 없어."
+    if errors:
+        out["errors"] = errors
+    return out
+
+
+def mysnu_scholarship_simulate(
+    *,
+    term: str | int = "",
+    registered_semesters: int | str = "",
+    gpa: float | str = "",
+    credits: int | str = "",
+    income_bracket: str = "",
+    client: Any = None,
+) -> dict[str, Any]:
+    """The school's scholarship simulation: which scholarships fit the given term, GPA and credits."""
+    c = _client(client)
+    u = sf.user(c, PGM_SIMULATE)
+    t = sf.default_term(c, "F0007", PGM_SIMULATE)
+    shtm = _s(t.get("shtmFg"))
+    if _s(term):
+        tv = _s(term).replace("학기", "")
+        shtm = {"1": "U000200001", "2": "U000200002"}.get(tv, "")
+        if not shtm:
+            raise security.InputValidationError("term은 1 또는 2야.")
+    try:
+        n = int(_s(registered_semesters))
+        avg = float(_s(gpa))
+        pnt = int(_s(credits))
+    except ValueError:
+        raise security.InputValidationError("registered_semesters(등록 학기 수), gpa(평균평점), credits(신청 학점)를 숫자로 줘.") from None
+    if not (0 <= n <= 20 and 0 <= avg <= 4.3 and 0 <= pnt <= 30):
+        raise security.InputValidationError("등록 학기 수는 0~20, 평점은 0~4.3, 학점은 0~30 사이로 줘.")
+    earn = ""
+    if _s(income_bracket):
+        earn = sf.pick_code(sf.codes(c, "U0710", PGM_SIMULATE)["U0710"], income_bracket, what="소득분위")
+    body = {"strSchyy": _s(t.get("schyy")), "strShtmFg": shtm, "strRegShtmCnt": str(n), "strAplyAvg": str(avg), "strAplyPnt": str(pnt),
+            "strEarnDecileFg": earn, "strStuno": u["user_no"], "strBdegrSystemFg": _s(t.get("bdegrSystemFg")), "strDetaShtmFg": _s(t.get("detaShtmFg"))}
+    rows = sf.first_list(c.call(U + "scho/stdw/findScalSlfDiagList.action", {"SNU": body}, PGM_SIMULATE))
+    items = [
+        {
+            "scope": _s(r.get("shioFgNm")), "scholarship": _s(r.get("scalNm")), "payment": _s(r.get("scalPayPayFg")),
+            "basis": _s(r.get("scalSltBasiFgNm")), "double_benefit": _s(r.get("duplBnftExcpYn")), "criteria": _strip_html(r.get("sltBasiCntn"), 400),
+        }
+        for r in rows
+    ]
+    return {
+        "ok": True,
+        "term": _term({"schyy": t.get("schyy"), "shtmFg": shtm}),
+        "count": len(items),
+        "scholarships": items,
+        "message": "학교 장학 시뮬레이션 결과야. 실제 선발은 장학 공지와 심사에 따라 달라." if items else "학교 시뮬레이션이 조건에 맞는 장학을 돌려주지 않았어(학교가 기준을 올려 두지 않았을 수 있어). 장학 공지도 함께 봐 줘.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Act
+# ---------------------------------------------------------------------------
+
+
+def _pick_window(rows: list[dict[str, Any]], name: str, what: str) -> dict[str, Any]:
+    if not rows:
+        return {}
+    if not _s(name):
+        if len(rows) == 1:
+            return rows[0]
+        raise security.InputValidationError(
+            f"{what}이 여러 개 열려 있어. window에 이름을 줘: " + ", ".join(_s(r.get("aplyBussNm")) or _s(r.get("aplyFgNm")) for r in rows)
+        )
+    q = _s(name).replace(" ", "")
+    hits = [r for r in rows if q in (_s(r.get("aplyBussNm")) + _s(r.get("aplyFgNm")) + _s(r.get("aplyCtnt") or r.get("aplyCntn")) + _s(r.get("scalFoundtnNm"))).replace(" ", "")]
+    if len(hits) != 1:
+        raise security.InputValidationError(
+            f"window '{_s(name)}'에 맞는 {what}이 {'여러 개' if hits else '없어'}: " + ", ".join(_s(r.get("aplyBussNm")) or _s(r.get("aplyFgNm")) for r in (hits or rows))
+        )
+    return hits[0]
+
+
+def _search(u: dict[str, str], w: dict[str, Any], deta: str) -> dict[str, Any]:
+    return {
+        "searchStdno": u["user_no"], "searchKorNm": "", "searchSussNm": "", "searchSchyy": _s(w.get("schyy")), "searchShtmFg": _s(w.get("shtmFg")),
+        "searchDetaShtmFg": _s(w.get("detaShtmFg")), "searchDetaBussCd": deta, "adminCheck": "", "adminTime": "", "today": "", "msgChk": "", "rowStatus": "",
+    }
+
+
+def _period(c: Any, search: dict[str, Any], plan: _Plan, label: str, *, need: str = "") -> bool:
+    day = sf.first_row(c.call(U + "scho/stdw/findScalSltAplyWebDay.action", {"SNU": search}, PGM_APPLY))
+    colg = _int(day.get("colgCnt"))
+    if need == "grad" and colg == 0:
+        plan.blockers.append("대학원생만 신청할 수 있어.")
+        return False
+    if need == "undergrad" and (colg or 0) > 0:
+        plan.blockers.append("학부생만 신청할 수 있어.")
+        return False
+    if _s(day.get("schyy")):
+        for k_src, k_dst in (("schyy", "searchSchyy"), ("shtmFg", "searchShtmFg"), ("detaShtmFg", "searchDetaShtmFg"), ("toDay", "today")):
+            if _s(day.get(k_src)):
+                search[k_dst] = _s(day.get(k_src))
+        return True
+    if (_int(day.get("cnt")) or 0) == 0:
+        plan.blockers.append("이 장학을 신청할 수 있는 학생이 아니야.")
+    elif (_int(day.get("progCnt")) or 0) > 0:
+        plan.blockers.append(f"{label} 기간이 끝나서 지금은 볼 수만 있어.")
+    else:
+        plan.blockers.append(f"{label} 신청 기간이 아니야.")
+    return False
+
+
+def _student_checks(c: Any, search: dict[str, Any], plan: _Plan, *, check_overterm: bool) -> None:
+    r = sf.first_row(c.call(U + "scho/stdw/findStuInfoCnt.action", {"SNU": search}, PGM_APPLY))
+    if (_int(r.get("warnCnt")) or 0) > 0:
+        plan.blockers.append("학사경고자라 이 장학을 신청할 수 없어.")
+    if (_int(r.get("stuCnt")) or 0) > 0:
+        plan.blockers.append("재학생이 아니라 이 장학을 신청할 수 없어.")
+    if check_overterm and _s(r.get("shtmYn")) == "Y":
+        plan.blockers.append("학기 초과자라 이 장학을 신청할 수 없어.")
+
+
+def _apply_common_fields(c: Any, row: dict[str, Any], a: dict[str, Any], plan: _Plan, codes: dict[str, list[dict[str, str]]], u: dict[str, str]) -> dict[str, Any]:
+    """Address, housing, bank presence, guardian, reason; returns the safe summary."""
+    summary: dict[str, Any] = {}
+    if _s(a.get("zip_code")) or _s(a.get("address")):
+        z = re.sub(r"[^0-9]", "", _s(a.get("zip_code")))
+        if not re.fullmatch(r"\d{5}", z) or not _s(a.get("address")):
+            raise security.InputValidationError("새 주소는 zip_code(우편번호 5자리)와 address를 함께 줘.")
+        row["currAddrZipNo"], row["currAddr"] = z, _s(a.get("address"))[:200]
+        summary["address"] = "새로 입력한 주소"
+    if _s(a.get("address_detail")):
+        row["currDetaAddr"] = _s(a.get("address_detail"))[:200]
+    if not (_s(row.get("currAddrZipNo")) and _s(row.get("currAddr"))):
+        plan.missing.append("zip_code, address, address_detail: 거주지 주소(등록된 주소가 없어)")
+    elif not _s(row.get("currDetaAddr")):
+        plan.missing.append("address_detail: 거주지 상세 주소")
+    summary.setdefault("address", "등록된 주소")
+    if _s(a.get("housing")):
+        row["hsngTypeFg"] = sf.pick_code(codes["A0114"], a.get("housing"), what="주거 형태")
+    if not _s(row.get("hsngTypeFg")):
+        plan.missing.append("housing: " + ", ".join(r["name"] for r in codes["A0114"]))
+    summary["housing"] = sf.code_name(codes["A0114"], _s(row.get("hsngTypeFg")))
+    if not (_s(row.get("bankFg")) and _s(row.get("bacctNo")) and _s(row.get("depotrNm"))):
+        plan.blockers.append("장학금 받을 계좌(은행·계좌번호·예금주)가 학적에 없어. 마이스누 나의정보 > 개인정보수정에서 먼저 등록해 줘.")
+    elif _s(row.get("natiFg")) == "C010200018" and _s(row.get("depotrNm")) != u.get("name", _s(row.get("depotrNm"))):
+        plan.blockers.append("등록된 계좌의 예금주가 학생 이름과 달라. 개인정보수정에서 본인 계좌로 바꿔 줘.")
+    summary["bank_account"] = "등록된 계좌로"
+    g = a.get("guardian") or {}
+    if g:
+        if not isinstance(g, dict):
+            raise security.InputValidationError("guardian은 {relation, name, phone, workplace, position} 형태로 줘.")
+        if _s(g.get("relation")):
+            rel = [r for r in codes["A0169"] if plan.form == "living" or r["def2"] == "Y"]
+            row["fmRelFg"] = sf.pick_code(rel, g.get("relation"), what="보호자 관계")
+        for k, f in (("name", "guardPsnNm"), ("phone", "guardPsnTelno"), ("workplace", "guardPsnWrkplcNm"), ("position", "guardPsnWkpoNm")):
+            if _s(g.get(k)):
+                if k == "phone" and not sf.valid_phone(g.get(k)):
+                    raise security.InputValidationError("guardian.phone은 전화번호 형식으로 줘.")
+                row[f] = _s(g.get(k))[:100]
+        summary["guardian"] = "입력함"
+    return summary
+
+
+def _declaration(a: dict[str, Any], row: dict[str, Any], plan: _Plan) -> str:
+    d = _s(a.get("declaration")).lower()
+    d = _DECL_ALIASES.get(d, d)
+    for key, (field, _label) in DECLARATIONS.items():
+        row[field] = "N"
+    if not d:
+        return ""
+    if d not in DECLARATIONS:
+        raise security.InputValidationError("declaration은 national_merit, north_defector, basic_livelihood 중 하나(또는 없음)야.")
+    field, label = DECLARATIONS[d]
+    row[field] = "Y"
+    plan.confirm.append({"id": f"declaration_{d}", "text": f"본인은 {label}임을 확인합니다.", "required": True})
+    return label
+
+
+def _consent_gate(c: Any, u: dict[str, str], plan: _Plan) -> None:
+    if sf.consent_given(c, PGM_APPLY, u["user_no"], PGM_APPLY):
+        return
+    form = sf.consent_form(c, PGM_APPLY, PGM_APPLY)
+    if form["_found"]:
+        plan.consent = form
+        plan.consent_pgm = PGM_APPLY
+        plan.confirm += [{"id": i["id"], "text": i["text"], "required": i["required"], "optional": not i["required"]} for i in form["items"]]
+
+
+def _existing_window(c: Any, kind: str, role: str, name: str, open_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """For cancel/delete: the open window or, failing that, my latest application of that kind."""
+    if open_rows:
+        try:
+            return _pick_window(open_rows, name, KIND_LABELS[kind])
+        except security.InputValidationError:
+            if not _s(name):
+                raise
+    hist = [r for r in sf.history(c, FUNC, role, PGM_APPLY) if _kind_of(r) == kind]
+    hist.sort(key=lambda r: _s(r.get("aplyDt")), reverse=True)
+    if _s(name):
+        q = _s(name).replace(" ", "")
+        hist = [r for r in hist if q in (_s(r.get("aplyFgNm")) + _s(r.get("aplyCtnt"))).replace(" ", "")] or hist
+    return hist[0] if hist else {}
+
+
+def _set_action(plan: _Plan, row: dict[str, Any], state: str, label: str) -> bool:
+    if plan.action == "apply":
+        if state in (APPLIED, APPLIED2):
+            plan.blockers.append(f"{label}은 이미 신청됐어. 고치려면 action=cancel로 신청을 취소한 뒤 다시 신청해.")
+            return False
+        if state and state != DRAFT:
+            plan.blockers.append(f"{label}은 이미 심사·처리 단계라 바꿀 수 없어.")
+            return False
+        return True
+    if plan.action == "cancel":
+        if state not in (APPLIED, APPLIED2):
+            plan.blockers.append(f"취소할 {label} 신청이 없어(신청 상태인 것만 취소할 수 있어).")
+            return False
+        return True
+    if state != DRAFT or not row:
+        plan.blockers.append(f"지울 수 있는 {label} 작성중 신청서가 없어(신청한 건 먼저 cancel로 취소해).")
+        return False
+    return True
+
+
+def _plan_main(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _Plan, w: dict[str, Any]) -> None:
+    if _s(w.get("aplyScreenUrl")) == "U070219" and plan.action == "apply":
+        plan.blockers.append("한국 국적자와 수료생은 GS 장학금에 신청할 수 없어(해당하면 학교가 거절해).")
+    search = _search(u, w, "A0057")
+    if not _period(c, search, plan, "장학생 신청"):
+        return
+    cnt = _int(sf.first_row(c.call(U + "scho/stdw/findScalSltAplyWebCnt.action", {"SNU": search}, PGM_APPLY)).get("cnt")) or 0
+    if cnt == 0:
+        search["rowStatus"] = "insert"
+        row = dict(sf.first_row(c.call(U + "scho/stdw/findScalSltAplyWebStdInfo.action", {"SNU": search}, PGM_APPLY)))
+        row.update({"aplyDt": sf.today(), "progStFg": DRAFT, "progStFgNm": "작성중", "nation": "N", "north": "N", "basic": "N"})
+        state = ""
+    else:
+        search["rowStatus"] = "update"
+        row = dict(sf.first_row(c.call(U + "scho/stdw/findScalSltAplyWeb.action", {"SNU": search}, PGM_APPLY)))
+        state = _s(row.get("progStFg"))
+    if not _set_action(plan, row, state, "장학생 신청서"):
+        return
+    row.update({"scalAplyMthdFg": "U071200001", "persInfoOfferConsntYn": "N", "adminCheck": search["adminCheck"]})
+    for k in ("fatherHinsAmt", "motherHinsAmt", "fatherPropTax", "motherPropTax", "ptjobMmIncAmt"):
+        if _s(row.get(k)) == "":
+            row[k] = 0
+    url = "/uni//uni/scho/stdw/saveScalSltAplyWeb.action"
+    if plan.action == "cancel":
+        row["rowStatus"] = "normal"
+        plan.summary = {"cancel": KIND_LABELS["main"], "term": _term(row)}
+        plan.url, plan.body = url, {"SUN": row}
+    elif plan.action == "delete":
+        row["rowStatus"] = "delete"
+        plan.summary = {"delete": KIND_LABELS["main"] + " 작성중 신청서", "term": _term(row)}
+        plan.url, plan.body = url, {"SNU": row, "dGridHurt205": []}
+    else:
+        codes = sf.codes(c, "A0114|U0135|A0169", PGM_APPLY)
+        summary = _apply_common_fields(c, row, a, plan, codes, u)
+        if _s(a.get("tuition_source")):
+            row["schexpSuppFg"] = sf.pick_code(codes["U0135"], a.get("tuition_source"), what="학비 조달 방법")
+        if not _s(row.get("schexpSuppFg")):
+            plan.missing.append("tuition_source: " + ", ".join(r["name"] for r in codes["U0135"]))
+        if _s(a.get("monthly_income")) != "":
+            inc = _int(a.get("monthly_income"))
+            if inc is None or inc < 0:
+                raise security.InputValidationError("monthly_income은 만원 단위 숫자야.")
+            row["ptjobMmIncAmt"] = inc
+        reason = _s(a.get("reason"))
+        if reason:
+            if len(reason) > 400:
+                raise security.InputValidationError("장학금 신청 사유는 400자까지야.")
+            row["aplyResn"] = reason
+        decl = _declaration(a, row, plan)
+        row.update({"rowStatus": "update", "progStFg": APPLIED})
+        summary.update({
+            "scholarship": _s(w.get("aplyBussNm")) or KIND_LABELS["main"], "term": _term(row),
+            "tuition_source": sf.code_name(codes["U0135"], _s(row.get("schexpSuppFg"))),
+            "reason": _s(row.get("aplyResn")), "declaration": decl or "없음",
+            "family": "학적에 등록된 가족사항 그대로(이 도구는 가족사항을 바꾸지 않아)",
+        })
+        plan.summary = summary
+        plan.attach_row, plan.attach_name_key = row, "attachNm"
+        plan.existing_attach = _s(row.get("attachNo"))
+        plan.url, plan.body = url, {"SNU": row, "dGridHurt205": []}
+    finder = U + "scho/stdw/findScalSltAplyWeb.action"
+    plan.verify = lambda c2: _verify(c2, finder, search, plan.action)
+
+
+_LIVING = [
+    ("1차", "A0061", "AB0009", "U071200001"),
+    ("2차", "A0115", "AB0009", "U071200004"),
+    ("3차", "A0363", "AB0009", "U071200005"),
+]
+
+
+def _plan_living(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _Plan, w: dict[str, Any]) -> None:
+    name = _s(w.get("aplyFgNm")) + _s(w.get("aplyBussNm"))
+    deta, scal, mthd = "A0206", "AB0031", "U071200001"
+    if "생활비월정" in name or "living cost" in name.lower() or "living expenses" in name.lower():
+        tag = "3차" if ("3차" in name or "3rd" in name) else ("2차" if ("2차" in name or "2nd" in name) else "1차")
+        _, deta, scal, mthd = next(x for x in _LIVING if x[0] == tag)
+    support = deta == "A0206"
+    search = _search(u, w, deta)
+    search.update({"saveMode": "", "strScalAplyMthdFg": mthd, "searchScalCd": scal, "searchScalBussFg": "U070100005"})
+    if deta == "A0115" and plan.action == "apply":
+        dup = dict(search, strScalAplyMthdFg="U071200001", searchScalCd="AB0009")
+        if (_int(sf.first_row(c.call(U + "scho/stdw/findLaborScalAplyWebCnt.action", {"SNU": dup}, PGM_APPLY)).get("cnt")) or 0) > 0:
+            plan.blockers.append("생활비월정장학은 1차와 2차를 중복해서 신청할 수 없어.")
+            return
+    if not _period(c, search, plan, "생활비 장학", need="grad" if support else "undergrad"):
+        return
+    _student_checks(c, search, plan, check_overterm=not support)
+    if plan.blockers:
+        return
+    cnt = _int(sf.first_row(c.call(U + "scho/stdw/findLaborScalAplyWebCnt.action", {"SNU": search}, PGM_APPLY)).get("cnt")) or 0
+    if cnt == 0:
+        search["saveMode"] = "insert"
+        row = dict(sf.first_row(c.call(U + "scho/stdw/findScalSltAplyWebStdInfo.action", {"SNU": search}, PGM_APPLY)))
+        row.update({"aplyDt": sf.today(), "progStFg": DRAFT})
+        state = ""
+    else:
+        search["saveMode"] = "update"
+        row = dict(sf.first_row(c.call(U + "scho/stdw/findLifScalAplyWeb.action", {"SNU": search}, PGM_APPLY)))
+        state = _s(row.get("progStFg"))
+    label = "생활지원장학" if support else "생활비월정장학"
+    if not _set_action(plan, row, state, label):
+        return
+    if support and _s(row.get("bdegrSystemFg")) == "U000100002":
+        scal = "AE0084"
+    row.update({"scalBussFg": "U070100005", "scalAplyMthdFg": mthd, "scalCd": scal, "persInfoOfferConsntYn": "N",
+                "hacctDffcltyYn": "Y" if _s(row.get("hacctDffcltyYn")) == "Y" else "N"})
+    url = U + "scho/stdw/saveLifScalAplyWeb.action"
+    if plan.action in ("cancel", "delete"):
+        row["saveMode"] = "normal" if plan.action == "cancel" else "delete"
+        plan.summary = {plan.action: label + (" 신청" if plan.action == "cancel" else " 작성중 신청서"), "term": _term(row)}
+        plan.url, plan.body = url, {"SNU": row}
+    else:
+        codes = sf.codes(c, "A0114|A0169", PGM_APPLY)
+        summary = _apply_common_fields(c, row, a, plan, codes, u)
+        reason = _s(a.get("reason"))
+        if support:
+            if not reason and not _s(row.get("aplyResn")):
+                plan.missing.append("reason: 장학금 신청 사유(1000자 이하)")
+            if len(reason) > 1000:
+                raise security.InputValidationError("장학금 신청 사유는 1000자까지야.")
+            plan.attach_required = True
+        else:
+            reason = "선한인재장학금은 신청사유를 작성하지 않아도 신청됩니다."
+        if reason:
+            row["aplyResn"] = reason
+        row.update({"saveMode": "update", "progStFg": APPLIED})
+        summary.update({"scholarship": _s(w.get("aplyBussNm")) or label, "term": _term(row), "reason": _s(row.get("aplyResn")) if support else ""})
+        plan.summary = summary
+        plan.attach_row, plan.attach_name_key = row, "attachNm"
+        plan.existing_attach = _s(row.get("attachNo"))
+        plan.url, plan.body = url, {"SNU": row}
+    finder = U + "scho/stdw/findLifScalAplyWeb.action"
+    plan.verify = lambda c2: _verify(c2, finder, search, plan.action)
+
+
+def _plan_emergency(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _Plan, w: dict[str, Any]) -> None:
+    search = _search(u, w, "A0181")
+    search.update({"saveMode": "", "searchScalBussFg": "U070100001", "strScalCd": "AE0046", "strScalAplyMthdFg": "U071200001", "searchScalCd": "AE0046"})
+    if not _period(c, search, plan, "긴급구호장학", need="undergrad"):
+        return
+    _student_checks(c, search, plan, check_overterm=False)
+    if plan.blockers:
+        return
+    cnt = _int(sf.first_row(c.call(U + "scho/stdw/findLaborScalAplyWebCnt.action", {"SNU": search}, PGM_APPLY)).get("cnt")) or 0
+    if cnt == 0:
+        search["saveMode"] = "insert"
+        row = dict(sf.first_row(c.call(U + "scho/stdw/findScalSltAplyWebStdInfo.action", {"SNU": search}, PGM_APPLY)))
+        row.update({"aplyDt": sf.today(), "progStFg": DRAFT})
+        state = ""
+    else:
+        search["saveMode"] = "update"
+        row = dict(sf.first_row(c.call(U + "scho/stdw/findSOSScalApplyWeb.action", {"SNU": search}, PGM_APPLY)))
+        state = _s(row.get("progStFg"))
+    if not _set_action(plan, row, state, "긴급구호장학"):
+        return
+    row.update({"scalBussFg": "U070100001", "scalCd": "AE0046", "scalAplyMthdFg": "U071200001", "persInfoOfferConsntYn": "N",
+                "hacctDffcltyYn": "Y" if _s(row.get("hacctDffcltyYn")) == "Y" else "N"})
+    url = U + "scho/stdw/saveSOSScalApplyWeb.action"
+    if plan.action in ("cancel", "delete"):
+        row["saveMode"] = "normal" if plan.action == "cancel" else "delete"
+        plan.summary = {plan.action: "긴급구호장학" + (" 신청" if plan.action == "cancel" else " 작성중 신청서"), "term": _term(row)}
+        plan.url, plan.body = url, {"SNU": row}
+    else:
+        codes = sf.codes(c, "A0114|A0169", PGM_APPLY)
+        summary = _apply_common_fields(c, row, a, plan, codes, u)
+        reason = _s(a.get("reason"))
+        if reason:
+            if len(reason) > 1000:
+                raise security.InputValidationError("장학금 신청 사유는 1000자까지야.")
+            row["aplyResn"] = reason
+        if not _s(row.get("aplyResn")):
+            plan.missing.append("reason: 긴급구호가 필요한 사정(1000자 이하)")
+        row.update({"saveMode": "update", "progStFg": APPLIED})
+        summary.update({"scholarship": "SNU 긴급구호장학금", "term": _term(row), "reason": "입력함" if _s(row.get("aplyResn")) else ""})
+        plan.summary = summary
+        plan.attach_row, plan.attach_name_key = row, "attachNm"
+        plan.existing_attach = _s(row.get("attachNo"))
+        plan.url, plan.body = url, {"SNU": row}
+    finder = U + "scho/stdw/findSOSScalApplyWeb.action"
+    plan.verify = lambda c2: _verify(c2, finder, search, plan.action)
+
+
+def _plan_outside(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _Plan) -> None:
+    wins = _outside_windows(c, u, role)
+    hist = _outside_history(c, u)
+    pool = wins if plan.action == "apply" else (hist or wins)
+    if not pool:
+        plan.blockers.append("지금 열려 있는 교외 장학 신청이 없어." if plan.action == "apply" else "교외 장학 신청 내역이 없어.")
+        return
+    w = _pick_window(pool, _s(a.get("window")), "교외 장학")
+    base = {"stuno": u["user_no"], "schyy": _s(w.get("schyy")), "shtmFg": _s(w.get("shtmFg")), "detaShtmFg": _s(w.get("detaShtmFg")),
+            "scalBussFg": "U070100002", "scalAplyMthdFg": "U071200001", "scalFoundtnCd": _s(w.get("scalFoundtnCd"))}
+    found = {"strUnivCd": u.get("posi_breu", ""), "strSustCd": u.get("posi_dept", ""), "strSchregFg": u.get("hoof_st", ""), "strStuno": u["user_no"],
+             "strDetaShtmFg": base["detaShtmFg"], "strScalFoundtnCd": base["scalFoundtnCd"], "strType": "search", "schyy": base["schyy"],
+             "shtmFg": base["shtmFg"], "detaShtmFg": base["detaShtmFg"], "scalBussFg": base["scalBussFg"], "scalAplyMthdFg": base["scalAplyMthdFg"], "strUseYn": "Y"}
+    info = sf.first_row(c.call(U + "scho/base/findScalFoundtnReg.action", {"SNU": found}, PGM_OUTSIDE))
+    cnt_rows = sf.first_list(c.call(U + "scho/stdw/findOutcmpScalApplyCntWeb.action", {"SNU": base}, PGM_OUTSIDE))
+    if not cnt_rows:
+        plan.blockers.append("이 교외 장학은 신청할 수 있는 대상이 아니야.")
+        return
+    cnt = _int(cnt_rows[0].get("cnt")) or 0
+    if cnt == 0:
+        row = dict(base, saveMode="insert", progStFg=DRAFT)
+        state = ""
+    else:
+        prev = sf.first_row(c.call(U + "scho/stdw/findOutcmpScalApplyHstrlListWeb.action", {"SNU": dict(base, posiBreuCd=u.get("posi_breu", ""), roleCd=role)}, PGM_OUTSIDE))
+        row = dict(prev)
+        row.update(base)
+        row["saveMode"] = "update"
+        state = _s(row.get("progStFg"))
+        if _s(row.get("isPast")) == "0":
+            plan.blockers.append("이 교외 장학 신청 기간이 끝나서 바꿀 수 없어.")
+            return
+    if not _set_action(plan, row, state, "교외 장학"):
+        return
+    name = _s(info.get("scalFoundtnNm")) or _s(w.get("aplyBussNm"))
+    plan.summary = {
+        "scholarship": name,
+        "term": _term(w),
+        "requirements": {"grades": _strip_html(info.get("sltCondRemk1"), 300), "income": _strip_html(info.get("sltCondRemk2"), 300)},
+        "documents": _strip_html(info.get("submDocCtnt"), 400),
+        "note": _strip_html(info.get("remk"), 300),
+    }
+    if plan.action == "apply":
+        row.update({"evntMode": "aply", "aplyDt": sf.today(), "progStFg": APPLIED})
+        plan.attach_row, plan.attach_name_key = row, "attachNm"
+        plan.existing_attach = _s(row.get("attachNo"))
+        if _s(info.get("submDocCtnt")):
+            plan.warnings.append("제출 서류가 정해진 장학이야. attachments로 서류를 함께 올려 줘.")
+    elif plan.action == "cancel":
+        row.update({"evntMode": "cancel", "aplyDt": "", "progStFg": DRAFT})
+        plan.summary = {"cancel": name, "term": _term(w)}
+    else:
+        row["evntMode"] = "delete"
+        plan.summary = {"delete": name + " 작성중 신청서", "term": _term(w)}
+    plan.url, plan.body = U + "scho/stdw/saveOutcmpScalApplyWeb.action", {"SNU": row}
+
+    def _v(c2: Any) -> tuple[bool, str]:
+        cnt2 = _int(sf.first_row(c2.call(U + "scho/stdw/findOutcmpScalApplyCntWeb.action", {"SNU": base}, PGM_OUTSIDE)).get("cnt")) or 0
+        if plan.action == "delete":
+            return (cnt2 == 0, "신청서가 지워진 걸 확인했어." if cnt2 == 0 else "지우기를 보냈지만 신청서가 아직 남아 있어.")
+        r2 = sf.first_row(c2.call(U + "scho/stdw/findOutcmpScalApplyHstrlListWeb.action", {"SNU": dict(base, posiBreuCd=u.get("posi_breu", ""), roleCd=role)}, PGM_OUTSIDE))
+        st = _s(r2.get("progStFg"))
+        want = APPLIED if plan.action == "apply" else DRAFT
+        return (st == want, "신청 상태가 바뀐 걸 확인했어." if st == want else "보냈지만 신청 상태가 확인되지 않았어.")
+
+    plan.verify = _v
+
+
+def _verify(c: Any, finder: str, search: dict[str, Any], action: str) -> tuple[bool, str]:
+    row = sf.first_row(c.call(finder, {"SNU": search}, PGM_APPLY))
+    st = _s(row.get("progStFg"))
+    if action == "apply":
+        ok = st in (APPLIED, APPLIED2)
+        return ok, "신청 상태로 저장된 걸 확인했어." if ok else "보냈지만 신청 상태가 확인되지 않았어."
+    if action == "cancel":
+        ok = st not in (APPLIED, APPLIED2)
+        return ok, "신청이 취소된 걸 확인했어." if ok else "취소를 보냈지만 아직 신청 상태로 보여."
+    ok = not row or st == ""
+    return ok, "신청서가 지워진 걸 확인했어." if ok else "지우기를 보냈지만 신청서가 아직 남아 있어."
+
+
+def mysnu_scholarship_apply(
+    kind: str = "",
+    *,
+    action: str = "apply",
+    window: str = "",
+    housing: str = "",
+    tuition_source: str = "",
+    zip_code: str = "",
+    address: str = "",
+    address_detail: str = "",
+    monthly_income: int | str = "",
+    guardian: dict[str, Any] | None = None,
+    reason: str = "",
+    declaration: str = "",
+    attachments: Any = None,
+    attach_no: str = "",
+    confirmations: Any = None,
+    execute: bool = False,
+    allow_arbitrary_local: bool = False,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Apply for, cancel or delete a mySNU scholarship application. Preview unless `execute=True`."""
+    act = _s(action).lower() or "apply"
+    if act not in ("apply", "cancel", "delete"):
+        raise security.InputValidationError("action은 apply, cancel, delete 중 하나야.")
+    k = _KIND_ALIASES.get(_s(kind).lower().replace(" ", ""), "") if _s(kind) else ""
+    if _s(kind) and not k:
+        raise security.InputValidationError("kind는 main, living, emergency, outside 중 하나야.")
+    c = _client(client)
+    u = sf.user(c, PGM_APPLY)
+    role = sf.role_cd(c, PGM_APPLY)
+    a = {"window": window, "housing": housing, "tuition_source": tuition_source, "zip_code": zip_code, "address": address,
+         "address_detail": address_detail, "monthly_income": monthly_income, "guardian": guardian or {}, "reason": reason, "declaration": declaration}
+    if k == "outside":
+        plan = _Plan("outside", act)
+        plan.pgm = PGM_OUTSIDE
+        _plan_outside(c, u, a, role, plan)
+        return run_plan(c, plan, confirmations=confirmations, attachments=attachments, attach_no=attach_no,
+                        allow_arbitrary_local=allow_arbitrary_local, execute=execute, label=KIND_LABELS["outside"] + ("" if act == "apply" else f" {act}"))
+    open_rows = sf.open_windows(c, FUNC, role, PGM_APPLY)
+    if not k:
+        kinds = {_kind_of(r) for r in open_rows if _kind_of(r)}
+        if _s(window):
+            w = _pick_window([r for r in open_rows if _kind_of(r)], window, "장학 신청")
+            k = _kind_of(w)
+        elif len(kinds) == 1:
+            k = kinds.pop()
+        else:
+            raise security.InputValidationError("kind(main, living, emergency, outside)나 window(장학 이름)를 줘." + (" 지금 열린 것: " + ", ".join(_s(r.get("aplyBussNm")) for r in open_rows) if open_rows else ""))
+    rows = [r for r in open_rows if _kind_of(r) == k]
+    plan = _Plan(k, act)
+    plan.pgm = PGM_APPLY
+    if act == "apply":
+        if not rows:
+            plan.blockers.append(f"지금 열려 있는 {KIND_LABELS[k]} 신청이 없어.")
+            return run_plan(c, plan, confirmations=confirmations, attachments=None, attach_no="", allow_arbitrary_local=False, execute=False, label=KIND_LABELS[k])
+        w = _pick_window(rows, window, KIND_LABELS[k])
+        _consent_gate(c, u, plan)
+    else:
+        w = _existing_window(c, k, role, window, rows)
+        if not w:
+            plan.blockers.append(f"{KIND_LABELS[k]} 신청 내역이 없어.")
+            return run_plan(c, plan, confirmations=confirmations, attachments=None, attach_no="", allow_arbitrary_local=False, execute=False, label=KIND_LABELS[k])
+    {"main": _plan_main, "living": _plan_living, "emergency": _plan_emergency}[k](c, u, a, role, plan, w)
+    label = KIND_LABELS[k] + {"apply": "", "cancel": " 취소", "delete": " 작성중 신청서 삭제"}[act]
+    out = run_plan(c, plan, confirmations=confirmations, attachments=attachments, attach_no=attach_no,
+                   allow_arbitrary_local=allow_arbitrary_local, execute=execute, label=label)
+    if out.get("note") == mysnu_status_note():
+        out["note"] = UNVERIFIED_NOTE
+    return out
+
+
+def mysnu_status_note() -> str:
+    from .student_status import UNVERIFIED_NOTE as n
+
+    return n

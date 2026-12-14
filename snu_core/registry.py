@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, campus, certificates, dept_notices, etl, etl_acts, lecture_eval, library, library_seats, mysnu, portal, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, certificates, dept_notices, etl, etl_acts, lecture_eval, library, library_seats, mysnu, portal, scholarship, student_status, sugang, sugang_account, sugang_plan, tuition
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -42,6 +42,28 @@ def is_tool_allowed_in_mode(spec: ToolSpec, access_mode: str) -> bool:
         return spec.access_tier in ("public", "personal-read")
     return True
 
+
+
+ATTACHMENTS_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "maxItems": 5,
+    "items": {
+        "oneOf": [
+            {"type": "string", "maxLength": 1000},
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "maxLength": 1000},
+                    "name": {"type": "string", "maxLength": 200},
+                    "content_base64": {"type": "string", "maxLength": 35_000_000},
+                },
+                "additionalProperties": False,
+            },
+        ]
+    },
+    "default": [],
+    "description": "증빙 파일: data 폴더의 downloads/ 또는 uploads/ 아래 경로, 또는 {name, content_base64}",
+}
 
 TOOLS: list[ToolSpec] = [
     ToolSpec(
@@ -1751,6 +1773,165 @@ TOOLS: list[ToolSpec] = [
         handler=lambda a: lecture_eval.mysnu_survey_submit(a["survey"], answers=a.get("answers") or {}, execute=a.get("execute", False)),
         read_only=False,
         destructive=False,
+        access_tier="full",
+    ),
+    # ---- mySNU student-status changes and scholarships (stage 8) ---------------
+    ToolSpec(
+        name="mysnu_status_changes",
+        summary="학적변동(휴학·복학·자퇴·전과·전공배정·학적부 정정) 신청 가능 목록과 내 신청 내역",
+        description="지금 열린 학적변동 신청(휴학, 복학, 자퇴, 재입학, 전과, 전공·과정, 전공 포기, 학적부 기재사항 정정)과 기간·유의사항, 각 신청을 보낼 `form`, 그리고 내 신청 내역(진행 상태, 취소 여부)을 봅니다. `category`로 좁힐 수 있습니다(status, transfer, major, major_cancel, record_fix).",
+        schema={"type": "object", "properties": {"category": {"type": "string", "maxLength": 20, "default": "all"}}, "additionalProperties": False},
+        handler=lambda a: student_status.mysnu_status_changes(category=a.get("category", "all")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_major_programs",
+        summary="다전공(복수전공·부전공) 선발 학과 목록과 전공배정 선발 인원",
+        description="학사과정 다전공 선발정보(복수전공·부전공·주전공으로 받을 수 있는 학과·전공과 소개)를 봅니다. `kind`=double|minor|major|all, `query`로 대학·학과 이름을 거를 수 있습니다. 전공배정 선발 인원 공지가 있으면 함께 줍니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["all", "major", "double", "minor"], "default": "all"},
+                "query": {"type": "string", "maxLength": 60, "default": ""},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 50},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: student_status.mysnu_major_programs(kind=a.get("kind", "all"), query=a.get("query", ""), limit=a.get("limit", 50)),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_status_apply",
+        summary="휴학·복학·자퇴·학적부 정정·전과·전공배정 신청 또는 취소 (기본은 미리 보기, 전체 모드)",
+        description=(
+            "마이스누 학적변동 신청을 보내거나 취소합니다. `form`=leave(휴학)|return(복학·복귀)|withdraw(자퇴)|record_fix(학적부 기재사항 정정)|transfer(전과)|major_assign(전공배정), `action`=apply|cancel. "
+            "먼저 화면과 같은 자격·기간 검사를 하고, 빠진 값은 `missing`, 막히는 이유는 `blockers`로 알려 줍니다. "
+            "서약·안내·개인정보 동의(휴학 등록금 반환 서약, 전과 시 연계전공·교직 자동 취소 등)는 `needs_confirmation`에 문구와 id로 나오며, 학생 본인이 읽고 확인한 id만 `confirmations`로 넘겨야 보냅니다. "
+            "휴학: leave_type(가사·질병·군·창업·육아·임신출산), reason, return_year/return_term, tuition_refund(refund|carry_over), 군휴학은 enlist_date/discharge_date, 육아는 child_name/child_birth, 가사 외에는 증빙 `attachments`. "
+            "복학: 군복학이면 reason(discharge|home_return)과 날짜, 증빙. 자퇴: reason, 환불 계좌. 정정: new_korean_name 등과 reason(주민등록번호 정정은 화면에서 직접). 전과: target(학과). 전공배정: choices(지망 순). "
+            "기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 보내고 신청 내역을 다시 읽어 확인합니다."
+        ),
+        schema={
+            "type": "object",
+            "required": ["form"],
+            "properties": {
+                "form": {"type": "string", "enum": ["leave", "return", "withdraw", "record_fix", "transfer", "major_assign"]},
+                "action": {"type": "string", "enum": ["apply", "cancel"], "default": "apply"},
+                "leave_type": {"type": "string", "maxLength": 30, "default": ""},
+                "reason": {"type": "string", "maxLength": 60, "default": "", "description": "사유 구분(이름·코드). 정정은 정정 사유 글"},
+                "reason_detail": {"type": "string", "maxLength": 2000, "default": ""},
+                "return_year": {"type": ["integer", "string"], "default": ""},
+                "return_term": {"type": ["integer", "string"], "default": ""},
+                "enlist_date": {"type": "string", "maxLength": 10, "default": ""},
+                "discharge_date": {"type": "string", "maxLength": 10, "default": ""},
+                "home_return_date": {"type": "string", "maxLength": 10, "default": ""},
+                "child_name": {"type": "string", "maxLength": 50, "default": ""},
+                "child_birth": {"type": "string", "maxLength": 10, "default": ""},
+                "study_country": {"type": "string", "maxLength": 40, "default": ""},
+                "tuition_refund": {"type": "string", "enum": ["", "refund", "carry_over"], "default": ""},
+                "refund_bank": {"type": "string", "maxLength": 30, "default": ""},
+                "refund_account": {"type": "string", "maxLength": 20, "default": ""},
+                "refund_holder": {"type": "string", "maxLength": 30, "default": ""},
+                "new_korean_name": {"type": "string", "maxLength": 50, "default": ""},
+                "new_english_name": {"type": "string", "maxLength": 100, "default": ""},
+                "new_hanja_name": {"type": "string", "maxLength": 50, "default": ""},
+                "new_nationality": {"type": "string", "maxLength": 40, "default": ""},
+                "passport_not_issued": {"type": "boolean", "default": False},
+                "target": {"type": "string", "maxLength": 80, "default": ""},
+                "day_night": {"type": "string", "maxLength": 10, "default": ""},
+                "choices": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 80}, "default": []},
+                "cancel_reason": {"type": "string", "maxLength": 1000, "default": ""},
+                "cancel_reason_type": {"type": "string", "maxLength": 40, "default": ""},
+                "phone": {"type": "string", "maxLength": 20, "default": ""},
+                "attachments": ATTACHMENTS_SCHEMA,
+                "attach_no": {"type": "string", "maxLength": 64, "default": ""},
+                "confirmations": {"type": "array", "maxItems": 30, "items": {"type": "string", "maxLength": 60}, "default": []},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: student_status.mysnu_status_apply(
+            a["form"], **{k: v for k, v in a.items() if k != "form"}, allow_arbitrary_local=False,
+        ),
+        read_only=False,
+        destructive=True,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="mysnu_scholarships",
+        summary="교내·교외 장학 신청 가능 목록, 내 장학 신청 내역, 선발 현황, 장학 일정",
+        description="마이스누 장학: 지금 열린 교내·교외 장학 신청(기간·유의사항·보낼 `kind`), 내 신청 내역과 진행 상태, 선발된 장학(장학명·금액·선발일), 한 해 장학 일정을 봅니다. 국가장학금은 한국장학재단에서 직접 신청한다는 안내도 줍니다.",
+        schema={"type": "object", "properties": {"year": {"type": ["integer", "string"], "default": ""}}, "additionalProperties": False},
+        handler=lambda a: scholarship.mysnu_scholarships(year=a.get("year", "")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_scholarship_simulate",
+        summary="장학 시뮬레이션: 학기·평점·학점으로 받을 수 있는 장학 찾기",
+        description="마이스누 장학 시뮬레이션을 돌립니다. registered_semesters(등록 학기 수), gpa(평균평점), credits(신청 학점), 선택으로 term(1|2)과 income_bracket(소득분위)을 주면 조건에 맞는 교내·교외 장학과 선발 기준을 돌려줍니다.",
+        schema={
+            "type": "object",
+            "required": ["registered_semesters", "gpa", "credits"],
+            "properties": {
+                "term": {"type": ["integer", "string"], "default": ""},
+                "registered_semesters": {"type": ["integer", "string"]},
+                "gpa": {"type": ["number", "string"]},
+                "credits": {"type": ["integer", "string"]},
+                "income_bracket": {"type": "string", "maxLength": 20, "default": ""},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: scholarship.mysnu_scholarship_simulate(
+            term=a.get("term", ""), registered_semesters=a["registered_semesters"], gpa=a["gpa"], credits=a["credits"], income_bracket=a.get("income_bracket", ""),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_scholarship_apply",
+        summary="교내·교외 장학 신청, 신청 취소, 작성중 신청서 삭제 (기본은 미리 보기, 전체 모드)",
+        description=(
+            "마이스누 장학 신청서를 보냅니다. `kind`=main(장학생 신청서)|living(생활비월정·생활지원)|emergency(긴급구호)|outside(교외), 여러 개 열려 있으면 `window`에 장학 이름. "
+            "`action`=apply|cancel|delete. 신청에는 housing(주거 형태), main은 tuition_source(학비 조달 방법), 주소가 없으면 zip_code/address/address_detail, 선택으로 reason, monthly_income, guardian, 증빙 `attachments`. "
+            "장학금 계좌는 학적에 등록된 계좌를 쓰고(없으면 개인정보수정에서 먼저 등록), 결과에 계좌·주소는 나오지 않습니다. "
+            "장학 개인정보 수집·이용 동의와 `declaration`(국가유공자·북한이탈주민·기초생활수급자) 확인은 `needs_confirmation`으로 나오며 학생이 확인한 id를 `confirmations`로 넘겨야 보냅니다. "
+            "기본은 미리 보기, `execute=true`면 실제로 보내고 다시 읽어 확인합니다."
+        ),
+        schema={
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["", "main", "living", "emergency", "outside"], "default": ""},
+                "action": {"type": "string", "enum": ["apply", "cancel", "delete"], "default": "apply"},
+                "window": {"type": "string", "maxLength": 100, "default": ""},
+                "housing": {"type": "string", "maxLength": 30, "default": ""},
+                "tuition_source": {"type": "string", "maxLength": 30, "default": ""},
+                "zip_code": {"type": "string", "maxLength": 7, "default": ""},
+                "address": {"type": "string", "maxLength": 200, "default": ""},
+                "address_detail": {"type": "string", "maxLength": 200, "default": ""},
+                "monthly_income": {"type": ["integer", "string"], "default": ""},
+                "guardian": {
+                    "type": "object",
+                    "properties": {k: {"type": "string", "maxLength": 100} for k in ("relation", "name", "phone", "workplace", "position")},
+                    "additionalProperties": False,
+                    "default": {},
+                },
+                "reason": {"type": "string", "maxLength": 1000, "default": ""},
+                "declaration": {"type": "string", "enum": ["", "national_merit", "north_defector", "basic_livelihood"], "default": ""},
+                "attachments": ATTACHMENTS_SCHEMA,
+                "attach_no": {"type": "string", "maxLength": 64, "default": ""},
+                "confirmations": {"type": "array", "maxItems": 30, "items": {"type": "string", "maxLength": 60}, "default": []},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: scholarship.mysnu_scholarship_apply(
+            a.get("kind", ""), **{k: v for k, v in a.items() if k != "kind"}, allow_arbitrary_local=False,
+        ),
+        read_only=False,
+        destructive=True,
         access_tier="full",
     ),
 ]

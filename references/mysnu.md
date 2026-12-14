@@ -17,6 +17,12 @@
 | 강의평가·조교평가 저장·확정 (미리 보기 기본) | `snu mysnu eval-submit <과목> [--answer q1=5 ...] [--default-score 5] [--confirm] [--ta] [--type regular\|mid] [--execute]` | `mysnu_lecture_eval_submit` (full) |
 | 강좌 설문 목록·문항 | `snu mysnu survey [설문]` | `mysnu_surveys` |
 | 강좌 설문 제출 (미리 보기 기본) | `snu mysnu survey-submit <설문> --answers JSON [--execute]` | `mysnu_survey_submit` (full) |
+| 지금 열린 학적변동 신청·내 신청 내역 | `snu mysnu status [--category all]` | `mysnu_status_changes` |
+| 복수·부·연합·연계전공 목록 | `snu mysnu majors-multi [검색어] [--kind] [--limit]` | `mysnu_major_programs` |
+| 휴학·복학·자퇴·학적부 정정·전과·전공배정 신청/취소 (미리 보기 기본) | `snu mysnu status-apply <form> [...] [--confirm ids] [--attach 파일] [--cancel] [--execute]` | `mysnu_status_apply` (full) |
+| 교내 장학 열린 신청·내 신청·선발 내역·월별 일정 | `snu mysnu scholarships [--year]` | `mysnu_scholarships` |
+| 교내 장학 모의 판정 | `snu mysnu scholarship-simulate --semesters --gpa --credits [--term] [--income-bracket]` | `mysnu_scholarship_simulate` |
+| 장학생·생활비·긴급·외부 장학 신청/취소/삭제 (미리 보기 기본) | `snu mysnu scholarship-apply [kind] [...] [--confirm ids] [--cancel\|--delete] [--execute]` | `mysnu_scholarship_apply` (full) |
 
 ## 동작 방식
 
@@ -72,3 +78,19 @@
 ## 강좌 설문 (`mysnu_surveys`, `mysnu_survey_submit`)
 
 - 학교가 강좌별로 여는 설문 목록과 문항, 제출. 지금 열린 설문이 없으면 없다고 말한다. 제출은 미리 보기 기본이다.
+
+## 학적변동 (`mysnu_status_changes`, `mysnu_major_programs`, `mysnu_status_apply`)
+
+- `status`: 마이스누 > 학적 > 학적변동·전과·전공 신청 화면에 지금 열린 신청(이름, 기간, 다룰 `--form`)과 내 신청 내역(진행 상태, 취소 가능 여부). 학과별 다전공 지원서처럼 만들지 않은 양식은 `unsupported`로 이유와 함께 나온다.
+- `status-apply`의 양식: `leave`(휴학: 종류·사유는 학교 코드 목록에서 고르고, 복학 예정 학기가 한 번에 쉴 수 있는 학기 수·휴학 연한을 넘는지, 군·출산·유학 날짜, 등록금 반환/이월과 반환 계좌, 첨부 확인), `return`(복학: 학교 기본 학기가 늦게 바뀌면 열린 창의 학기를 따른다), `withdraw`(자퇴), `record_fix`(국문·영문·한자 이름, 국적. 주민등록번호 정정은 받지 않는다), `transfer`(전과: 지원 학과, 주·야간, 학교의 지원 자격 확인), `major_assign`(전공배정: 지망 순서). `--cancel`은 학교가 허용하는 신청만 취소한다.
+- 학교 화면의 기간·자격 확인을 먼저 하고, 막히면 학교가 말하는 이유로 멈춘다(`blocked`). 빠진 값은 `needs_input`으로 고를 수 있는 값과 함께 돌려준다.
+- 학생 본인이 하는 서약·동의(등록금 반환 서약 5개와 최종 확인, 전과하면 연계 과정이 취소된다는 안내, 개인정보 수집·이용 동의)는 도구가 체크하지 않는다. 미리 보기의 `needs_confirmation`에 id와 문구가 나오고, 학생이 동의한 id를 `--confirm`(MCP `confirmations`)으로 넘겨야 `--execute`가 보낸다. 빠지면 `needs_confirmation`으로 멈추고 아무것도 보내지 않는다.
+- 첨부(최대 5개)는 `--execute` 때만 SHINE 파일 서비스로 올리고, 올라간 걸 확인한 뒤 신청한다. MCP/OpenAPI에서는 데이터 폴더의 파일이나 `{name, content_base64}`만 받는다.
+- 보낸 뒤에는 신청 내역을 다시 읽어 확인한다. 실제 신청은 개발 중 한 번도 보내지 않았다(`request_verified: false`).
+
+## 교내 장학 (`mysnu_scholarships`, `mysnu_scholarship_simulate`, `mysnu_scholarship_apply`)
+
+- `scholarships`: 지금 열린 교내·외부 장학 신청, 내 신청과 진행 상태, 선발 내역(학기, 구분, 장학명, 금액), 그 해 월별 장학 일정. 국가장학금은 한국장학재단에서 신청한다는 안내와, BK21 협약은 학생이 직접 전자서명해야 한다는 안내가 함께 나온다.
+- `scholarship-simulate`: 학교의 장학 모의 판정. 학교가 기준을 올려 두지 않았으면 빈 결과가 나오고, 그렇다고 말한다.
+- `scholarship-apply`: `main`(장학생 신청), `living`(생활비 장학, 차수는 열린 창에서), `emergency`(긴급 장학), `outside`(외부 장학). 주거 형태, 학비 부담자, 주소, 보호자, 사유, 첨부를 받는다. 등록된 계좌가 없거나 한국 국적 학생의 예금주가 본인과 다르면 멈춘다. 계좌번호·주소는 결과에 넣지 않는다.
+- 개인정보 동의와 국가유공자·북한이탈주민·기초생활수급자 신고(`--declaration`)는 `needs_confirmation` id로 호출한 쪽에 넘긴다. `--cancel`은 제출한 신청을 되돌리고, `--delete`는 작성 중인 신청서를 지운다.

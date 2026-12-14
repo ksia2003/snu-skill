@@ -284,6 +284,67 @@ class ShineClient:
             raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
 
 
+    # -- file uploads --------------------------------------------------------
+    def _post_multipart(
+        self, opener: Any, path: str, fields: dict[str, str], files: list[dict[str, Any]], file_field: str
+    ) -> str:
+        import uuid
+
+        def _q(v: str) -> str:
+            return v.replace("\\", "\\\\").replace('"', "%22").replace("\r", " ").replace("\n", " ")
+
+        boundary = "----snuskill" + uuid.uuid4().hex
+        parts: list[bytes] = []
+        for k, v in fields.items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{_q(k)}"\r\n\r\n{v}\r\n'.encode("utf-8"))
+        for f in files:
+            parts.append(
+                (
+                    f'--{boundary}\r\nContent-Disposition: form-data; name="{_q(file_field)}"; filename="{_q(f["name"])}"\r\n'
+                    f'Content-Type: {f.get("content_type") or "application/octet-stream"}\r\n\r\n'
+                ).encode("utf-8")
+            )
+            parts.append(f["data"])
+            parts.append(b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        url = f"{SHINE_ORIGIN}{path}"
+        req = urllib.request.Request(
+            url,
+            data=b"".join(parts),
+            method="POST",
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Referer": SHINE_REFERER,
+                "User-Agent": "Mozilla/5.0 (snu-skill)",
+            },
+        )
+        try:
+            with opener.open(req, timeout=120) as resp:
+                final_host = (urllib.parse.urlparse(resp.geturl() or url).hostname or "").lower()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise SessionExpired() from e
+            raise RuntimeError(f"마이스누 첨부파일 서버가 HTTP {e.code}로 응답했어.") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"마이스누 첨부파일 서버에 연결하지 못했어: {e.reason}") from e
+        text = raw[:MAX_RESPONSE_BYTES].decode("utf-8", "replace")
+        if SESSION_EXPIRED_MARK in text or final_host != "shine.snu.ac.kr":
+            raise SessionExpired()
+        return text
+
+    def upload(self, path: str, fields: dict[str, str], files: list[dict[str, Any]], *, file_field: str = "attcFile") -> str:
+        """POST files as multipart/form-data (SHINE's common attachment upload); same SSO re-open as `call`."""
+        try:
+            return self._post_multipart(self._get_opener(fresh=False), path, fields, files, file_field)
+        except SessionExpired:
+            self._drop_cache()
+        try:
+            return self._post_multipart(self._get_opener(fresh=True), path, fields, files, file_field)
+        except SessionExpired:
+            self._drop_cache()
+            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+
     # -- file downloads ------------------------------------------------------
     def _get_bytes(self, opener: Any, path: str, query: dict[str, str], max_bytes: int) -> tuple[bytes, str]:
         url = f"{SHINE_ORIGIN}{path}?" + urllib.parse.urlencode(query)

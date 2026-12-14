@@ -6,7 +6,7 @@ description: >-
   서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람, 과제 제출·재제출·토론 글쓰기·퀴즈 응시·eTL 메시지(미리 보기 기본),
   캠퍼스 생활·마이스누 포털(`snu portal`)의 학사일정·통합 공지·학식 메뉴 조회,
   관악캠퍼스(`snu campus`)의 셔틀 다음 차 시간·건물 번호/이름/강의실 찾기,
-  마이스누(`snu mysnu`)의 내 성적·평점·졸업요건 충족 현황·학적(재학/휴학, 학년, 휴학·복학 신청 내역) 조회와 강의평가·조교평가·강좌 설문 조회·제출(미리 보기 기본),
+  마이스누(`snu mysnu`)의 내 성적·평점·졸업요건 충족 현황·학적(재학/휴학, 학년, 휴학·복학 신청 내역) 조회와 강의평가·조교평가·강좌 설문 조회·제출, 휴학·복학·자퇴·전과·전공배정 신청과 교내 장학 조회·신청(미리 보기 기본),
   그리고 수강편람·수강신청(`snu sugang`)의 강좌 검색(학과·세부 전공)·강의계획서·실시간 수강여석·장바구니 경쟁률 확인, 첨부 계획서 열람,
   시간표 겹침·학점 합계·선수과목·재수강 확인, 관심강좌·장바구니 담기와 수강신청·취소(미리 보기 기본, 보안숫자는 사람이 입력)를 수행할 때 사용한다.
 ---
@@ -140,9 +140,17 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 강의평가·조교평가 대상·기간·문항 (예: "강의평가 남은 거 있어?") | `"$SNU" mysnu eval [과목] [--ta] [--year 2026 --term 2]` |
 | 강의평가 저장·확정 (기본 미리 보기, 확정은 되돌릴 수 없음) | `"$SNU" mysnu eval-submit "<과목>" --answer q1=5 --answer q14="<서술>" [--default-score 5] [--confirm] [--ta] [--execute]` |
 | 강좌 설문 목록·제출 | `"$SNU" mysnu survey [설문]` / `"$SNU" mysnu survey-submit "<설문>" --answers '<JSON>' [--execute]` |
+| 지금 열린 휴학·복학·자퇴·전과·전공배정 신청과 내 신청 내역 (예: "복학 신청 언제까지야?") | `"$SNU" mysnu status [--category status\|transfer\|major\|major_cancel\|record_fix\|all]` |
+| 복수전공·부전공·연합·연계전공 목록 | `"$SNU" mysnu majors-multi [검색어] [--kind]` |
+| 휴학·복학·자퇴·학적부 정정·전과·전공배정 신청/취소 (기본 미리 보기) | `"$SNU" mysnu status-apply <leave\|return\|withdraw\|record_fix\|transfer\|major_assign> [옵션] [--attach 파일] [--confirm <id,...>] [--cancel] [--execute]` |
+| 교내 장학 열린 신청·내 신청·선발 내역·장학 일정 (예: "이번 학기 장학금 받았어?") | `"$SNU" mysnu scholarships [--year 2026]` |
+| 받을 수 있는 교내 장학 모의 판정 | `"$SNU" mysnu scholarship-simulate --semesters 4 --gpa 3.6 --credits 18 [--income-bracket 3구간]` |
+| 장학생·생활비·긴급·외부 장학 신청/취소 (기본 미리 보기) | `"$SNU" mysnu scholarship-apply [main\|living\|emergency\|outside] [--housing 자취 --tuition-source 부모 ...] [--confirm <id,...>] [--cancel\|--delete] [--execute]` |
 
 - 등록금은 학생이 본인 가상계좌로 은행 이체해서 낸다. 이 도구는 돈을 보내지 않고, 고지서 PDF는 마이스누 화면에서 직접 저장한다.
 - 증명서는 `cert list`의 코드로 `cert issue`(미리 보기) → `--execute` → `cert history`에서 id 확인 → `cert download <id>` 순서다. 전자증명서는 발급 후 30일 동안만 받을 수 있다.
+- 학적·장학 신청서의 서약·동의·신고 체크(등록금 반환 서약, 전과 안내 확인, 개인정보 동의, 국가유공자 등 신고)는 도구가 대신 체크하지 않는다. 미리 보기의 `needs_confirmation`에 나온 항목을 학생 본인에게 보여 주고, 본인이 동의한 id만 `--confirm`으로 넘긴다. 주민등록번호 정정은 받지 않는다.
+- 국가장학금은 한국장학재단에서 신청한다. 이 도구는 교내 장학만 다룬다.
 - `graduation`은 학생이 마이스누에서 마지막으로 돌린 졸업 시뮬레이션 결과다. `stale`이 참이면 지금 성적과 다를 수 있다고 함께 말한다.
 - 종료 코드 3(`[재로그인 필요]`)이면 사용자에게 `snu auth login` 후 `snu auth save`를 부탁한다.
 

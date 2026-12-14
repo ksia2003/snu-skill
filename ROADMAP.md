@@ -65,7 +65,19 @@ the screen structure first. Act features are on the same list.
    full mode only). Still open: a live send of each act (request shapes read
    from the site's scripts), and the branch libraries' own booking systems
    (forms and apps outside the central booking site).
-6. Enrollment-change (leave/return/major) and scholarship applications.
+6. Enrollment-change and scholarship applications: done (`snu mysnu
+   status|majors-multi|status-apply|scholarships|scholarship-simulate|
+   scholarship-apply`). Open windows and history, leave/return/withdraw/
+   record fix/department transfer/major assignment applications and cancels,
+   multi-major program list, in-school scholarship windows, applications,
+   selections and calendar, eligibility simulation, and 장학생/생활비/긴급/
+   외부 장학 applications (preview by default, full mode only). Statements
+   the student makes themselves (pledges, consent, declarations) are handed
+   to the caller as confirmation ids. Still open: a live send of each
+   application (request shapes read from the site's scripts), the
+   attachment upload's answer, department-specific multi-major application
+   forms, and the simulation, which returned nothing for every input while
+   the school had no criteria loaded. 국가장학금 stays at 한국장학재단.
 
 7. eTL acts and course evaluations: done (`snu etl assignment|submit|comment|
    discussions|discuss|quizzes|quiz|inbox|message`, `snu mysnu eval|
