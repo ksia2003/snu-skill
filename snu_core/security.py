@@ -1743,7 +1743,7 @@ _OS_ROOT_DIRS = frozenset(
 _POSIX_SEG_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*"
 _POSIX_SEG_RE = re.compile(_POSIX_SEG_PAT)
 _WEB_ENDPOINT_SUFFIX_PAT = (
-    r"\.(?:html?|xhtml|shtml|php|jsp|jspx|asp|aspx|do|action)(?=$|[^A-Za-z0-9_-])"
+    r"\.(?:html?|xhtml|shtml|php|jsp|jspx|asp|aspx|do|action)(?=$|(?!\.[A-Za-z0-9가-힣_-])[^A-Za-z0-9_-])"
 )
 _URL_LOCAL_EXT_END_LOOKAHEAD = rf"(?=$|(?!{_WEB_ENDPOINT_SUFFIX_PAT})[^A-Za-z0-9_-])"
 _SEG_LOCAL_EXT_BOUNDARY_RE = re.compile(
@@ -1755,7 +1755,7 @@ _SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
     + _POSIX_SEG_PAT
     + r"\."
     + _LOCAL_FILE_EXT_PAT
-    + r"(?:\.[A-Za-z0-9]{1,12})*)"
+    + r"(?:\.[A-Za-z0-9가-힣_-]{1,32})*)"
     + r"(?=$|[^A-Za-z0-9_-])",
     re.I,
 )
