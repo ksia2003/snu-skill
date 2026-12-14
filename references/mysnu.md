@@ -1,6 +1,6 @@
-# 마이스누 내 성적·졸업요건·학적·등록금·증명서 (`snu mysnu`)
+# 마이스누 내 성적·졸업요건·학적·등록금·증명서·강의평가 (`snu mysnu`)
 
-본인 기록을 읽는 기능이라 서울대 통합 로그인 세션이 필요하다 (`snu auth login` 후 `snu auth save`). MCP/OpenAPI에서 읽기 도구는 `personal-read`와 `full` 모드에만 나오고 `public` 모드에서는 막힌다. 분납 신청과 증명서 발급 신청은 `full` 모드에만 있고, 기본은 미리 보기라 `execute`/`--execute`를 줘야 실제로 보낸다.
+본인 기록을 읽는 기능이라 서울대 통합 로그인 세션이 필요하다 (`snu auth login` 후 `snu auth save`). MCP/OpenAPI에서 읽기 도구는 `personal-read`와 `full` 모드에만 나오고 `public` 모드에서는 막힌다. 분납 신청, 증명서 발급 신청, 강의평가·강좌설문 제출은 `full` 모드에만 있고, 기본은 미리 보기라 `execute`/`--execute`를 줘야 실제로 보낸다.
 
 | 작업 | CLI | MCP/OpenAPI 도구 |
 |---|---|---|
@@ -13,6 +13,10 @@
 | 증명서 신청·발급 내역 (전자증명서 유효기간) | `snu mysnu cert history [--kind electronic\|internet\|postal] [--since --until]` | `mysnu_cert_history` |
 | 발급된 전자증명서 PDF 받기 | `snu mysnu cert download <id> [--out 파일.pdf]` | `mysnu_cert_download` |
 | 전자증명서 발급 신청 (무료, 미리 보기 기본) | `snu mysnu cert issue 03 22:1:1 [--purpose A017800001] [--opt optVal4=2025] [--execute]` | `mysnu_cert_issue` (full) |
+| 강의평가·조교평가 대상 과목, 기간, 문항 | `snu mysnu eval [과목] [--ta] [--year 2026 --term 1\|2\|여름\|겨울]` | `mysnu_lecture_eval` |
+| 강의평가·조교평가 저장·확정 (미리 보기 기본) | `snu mysnu eval-submit <과목> [--answer q1=5 ...] [--default-score 5] [--confirm] [--ta] [--type regular\|mid] [--execute]` | `mysnu_lecture_eval_submit` (full) |
+| 강좌 설문 목록·문항 | `snu mysnu survey [설문]` | `mysnu_surveys` |
+| 강좌 설문 제출 (미리 보기 기본) | `snu mysnu survey-submit <설문> --answers JSON [--execute]` | `mysnu_survey_submit` (full) |
 
 ## 동작 방식
 
@@ -56,3 +60,15 @@
 - `issue`: 학교 화면과 같은 순서(신청 목록 비우기 → 담기 → 신청)로 전자증명서를 신청하고, 발급 내역에서 새 항목을 찾아 돌려준다. 국문·영문 각 0~5부. 영문은 사용처(`purpose`), 등록금납부확인서는 연도(`optVal4`)가 필요하고 없으면 선택지를 돌려준다. 수수료가 붙은 증명서와 교육비납입증명서(추가 확인 창)는 신청하지 않는다. 실제 신청으로는 아직 확인하지 않았다(`request_verified=false`).
 - 우편 신청과 인터넷 출력(OZ 프린트)은 아직 만들지 않았다.
 - 주민등록번호·이름·학번 같은 신분 정보는 결과에 넣지 않는다(신분은 단과대·학과·과정·학적 상태로만 보여 준다).
+
+## 강의평가 (`mysnu_lecture_eval`, `mysnu_lecture_eval_submit`)
+
+- 마이스누 > 수업 > 강의평가와 같은 값: 학기의 평가 차수(정기·중간)와 기간, 대상 과목(과목명·교수·평가 여부·지금 할 수 있는지), 과목을 고르면 문항(`q1`…, 화면 번호 `2-1` 같은 라벨, 점수 척도나 선택지, 필수 여부)과 저장된 답.
+- 학기를 안 주면 학교가 정한 지금 평가 학기를 쓴다. 대상이 없으면 "대상 과목이 없어"라고 분명히 말한다. 같은 과목이 정기·중간 둘 다 있으면 키 끝에 `/mid`가 붙고, 열린 쪽(같으면 정기)을 고른다.
+- 제출은 학교 화면처럼 저장 → (`--confirm`이면) 확정 두 단계다. 확정하면 고칠 수 없다. 답은 `q3=5`, `2-1=4`처럼 주고, 빈 객관식은 `--default-score`로 채울 수 있다. 저장 뒤 다시 읽어 확인한다. 평가 기간이 아니면 `not_allowed`.
+- `--ta`는 조교평가(같은 방식, 다른 척도)다.
+- 결과에 학번 같은 개인 키는 넣지 않는다. 실제 계정으로는 지난 학기 조회와 미리 보기만 확인했고, 저장·확정 요청은 화면 코드로 만든 모양이라 실제로 보내 본 적은 없다.
+
+## 강좌 설문 (`mysnu_surveys`, `mysnu_survey_submit`)
+
+- 학교가 강좌별로 여는 설문 목록과 문항, 제출. 지금 열린 설문이 없으면 없다고 말한다. 제출은 미리 보기 기본이다.

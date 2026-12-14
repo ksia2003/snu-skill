@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, campus, certificates, dept_notices, etl, library, library_seats, mysnu, portal, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, certificates, dept_notices, etl, etl_acts, lecture_eval, library, library_seats, mysnu, portal, sugang, sugang_account, sugang_plan, tuition
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -1461,6 +1461,294 @@ TOOLS: list[ToolSpec] = [
         handler=lambda a: certificates.cert_issue(
             a["certs"], identity=a.get("identity", 0), purpose=a.get("purpose", ""), options=a.get("options") or {}, execute=a.get("execute", False)
         ),
+        read_only=False,
+        destructive=False,
+        access_tier="full",
+    ),
+    # ---- eTL acts (stage 7) -------------------------------------------------
+    ToolSpec(
+        name="etl_assignment",
+        summary="eTL 과제 하나 자세히 (제출 방식·허용 파일·남은 횟수·내 제출 기록·댓글)",
+        description="eTL 과제 하나를 자세히 봅니다: 설명, 마감·잠금, 받는 제출 방식(파일·텍스트·주소), 허용 확장자, 제출 가능 횟수와 남은 횟수, 표절 검사 여부, 내 제출과 이전 시도, 채점자 댓글, 루브릭. `course`는 과목명·과목 ID, `assignment`는 과제 이름 일부나 과제 ID입니다.",
+        schema={
+            "type": "object",
+            "required": ["course", "assignment"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 120, "description": "과목명 일부 또는 과목 ID"},
+                "assignment": {"type": "string", "maxLength": 200, "description": "과제 이름 일부 또는 과제 ID"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_assignment(a["course"], a["assignment"]),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_submit",
+        summary="eTL 과제 제출·재제출 (파일·텍스트·주소, 기본은 미리 보기, 전체 모드)",
+        description="eTL 과제를 제출하거나 다시 제출합니다. `files`(파일), `text`(텍스트 입력), `url`(웹사이트 주소) 중 과제가 받는 하나를 주고, 채점자에게 남길 `comment`를 함께 줄 수 있습니다. 파일은 이 도구의 데이터 폴더(downloads/·uploads/) 안 경로나 `{name, content_base64}`(25MB까지)로 줍니다. 기본은 미리 보기로 제출 방식·잠금·남은 횟수·확장자·마감을 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 제출합니다. 다시 내면 새 시도로 기록되고, 학생이 제출을 지우는 기능은 eTL에 없습니다. 표절 검사를 하는 과제는 학교 화면의 약관 동의를 학생이 했을 때 `agree_eula=true`로 부릅니다.",
+        schema={
+            "type": "object",
+            "required": ["course", "assignment"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 120},
+                "assignment": {"type": "string", "maxLength": 200},
+                "files": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                        "oneOf": [
+                            {"type": "string", "maxLength": 1000},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string", "maxLength": 1000},
+                                    "name": {"type": "string", "maxLength": 200},
+                                    "content_base64": {"type": "string", "maxLength": 35_000_000},
+                                },
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                    "default": [],
+                },
+                "text": {"type": "string", "maxLength": 200000, "default": "", "description": "텍스트 입력 과제 본문 (일반 글이면 문단으로 바꿔 보냄)"},
+                "url": {"type": "string", "maxLength": 2000, "default": "", "description": "웹사이트 주소 제출"},
+                "comment": {"type": "string", "maxLength": 8000, "default": "", "description": "제출과 함께 남길 댓글"},
+                "agree_eula": {"type": "boolean", "default": False, "description": "표절 검사 도구 약관에 학생이 동의함"},
+                "execute": {"type": "boolean", "default": False, "description": "true면 실제로 제출 (기본 false = 미리 보기)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_submit(
+            a["course"], a["assignment"], text=a.get("text", ""), url=a.get("url", ""), files=a.get("files") or [],
+            comment=a.get("comment", ""), agree_eula=a.get("agree_eula", False), execute=a.get("execute", False),
+            allow_arbitrary_local=False,
+        ),
+        read_only=False,
+        destructive=False,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="etl_submission_comment",
+        summary="내 과제 제출에 댓글 남기기 (기본은 미리 보기, 전체 모드)",
+        description="eTL 과제의 내 제출물에 댓글(채점자·교수에게 남기는 말)을 남깁니다. 기본은 미리 보기, `execute=true`면 실제로 남깁니다.",
+        schema={
+            "type": "object",
+            "required": ["course", "assignment", "text"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 120},
+                "assignment": {"type": "string", "maxLength": 200},
+                "text": {"type": "string", "maxLength": 8000},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_submission_comment(a["course"], a["assignment"], a["text"], execute=a.get("execute", False)),
+        read_only=False,
+        destructive=False,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="etl_discussions",
+        summary="eTL 토론 목록·토론 글 읽기",
+        description="과목의 토론 주제 목록(잠금·마감·글 수·내가 써야 보이는지)을 보거나, `topic`(제목 일부 또는 ID)을 주면 본문과 모든 글·답글(글 번호 포함)을 읽습니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 120},
+                "topic": {"type": "string", "maxLength": 200, "default": ""},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_discussions(a["course"], topic=a.get("topic", ""), limit=a.get("limit", 30)),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_discussion_post",
+        summary="eTL 토론 글 쓰기·답글·수정·삭제 (기본은 미리 보기, 전체 모드)",
+        description="eTL 토론에 `action`=`post`(새 글), `reply`(글 `entry_id`에 답글), `edit`(내 글 수정), `delete`(내 글 삭제)를 합니다. 글 번호는 `etl_discussions`에서 봅니다. 기본은 미리 보기로 잠금·권한만 확인하고 아무것도 보내지 않습니다. `execute=true`면 실제로 보냅니다.",
+        schema={
+            "type": "object",
+            "required": ["course", "topic"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 120},
+                "topic": {"type": "string", "maxLength": 200},
+                "action": {"type": "string", "enum": list(etl_acts.DISCUSSION_ACTIONS), "default": "post"},
+                "message": {"type": "string", "maxLength": 200000, "default": ""},
+                "entry_id": {"type": "integer", "minimum": 1, "description": "답글·수정·삭제할 글 번호"},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_discussion_post(
+            a["course"], a["topic"], a.get("message", ""), action=a.get("action", "post"), entry_id=a.get("entry_id"), execute=a.get("execute", False)
+        ),
+        read_only=False,
+        destructive=True,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="etl_quizzes",
+        summary="eTL 퀴즈 목록·퀴즈 정보와 내 응시 기록",
+        description="과목의 eTL 기본 퀴즈 목록(마감·시간 제한·응시 횟수·잠금)을 보거나, `quiz`를 주면 설명과 내 응시 기록·진행 중인 응시를 봅니다. 퀴즈 메뉴를 끈 과목은 그렇다고 알려 줍니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {"course": {"type": "string", "maxLength": 120}, "quiz": {"type": "string", "maxLength": 200, "default": ""}},
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_quizzes(a["course"], quiz=a.get("quiz", "")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_quiz_act",
+        summary="eTL 퀴즈 응시: 시작·문항 보기·답 저장·제출 (기본은 미리 보기, 전체 모드)",
+        description="eTL 퀴즈를 봅니다. `action`=`start`(응시 시작, 응시 횟수를 쓰고 시간 제한이 흐름), `questions`(진행 중 응시의 문항과 보기, 저장된 답), `answer`(`answers`로 답 저장, 제출은 아님), `submit`(응시 제출·종료). `start`·`answer`·`submit`은 기본이 미리 보기이고 `execute=true`면 실제로 보냅니다. 답 형식은 `questions` 결과의 `answer_formats`에 있습니다.",
+        schema={
+            "type": "object",
+            "required": ["course", "quiz", "action"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 120},
+                "quiz": {"type": "string", "maxLength": 200},
+                "action": {"type": "string", "enum": list(etl_acts.QUIZ_ACTIONS)},
+                "answers": {
+                    "description": "[{question_id, answer}] 또는 {question_id: answer}",
+                    "oneOf": [
+                        {"type": "array", "maxItems": 300, "items": {"type": "object"}},
+                        {"type": "object", "maxProperties": 300},
+                    ],
+                },
+                "access_code": {"type": "string", "maxLength": 100, "default": ""},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_quiz_act(
+            a["course"], a["quiz"], action=a["action"], answers=a.get("answers"), access_code=a.get("access_code", ""), execute=a.get("execute", False)
+        ),
+        read_only=False,
+        destructive=True,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="etl_inbox",
+        summary="eTL 받은 메시지함 목록·대화 읽기",
+        description="eTL 메시지함(`scope`: inbox, unread, sent, archived, starred)의 대화 목록을 보거나, `conversation`(대화 ID)을 주면 그 대화의 메시지를 모두 읽습니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "conversation": {"type": "integer", "minimum": 1},
+                "scope": {"type": "string", "enum": ["inbox", "unread", "sent", "archived", "starred"], "default": "inbox"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_inbox(conversation=a.get("conversation"), scope=a.get("scope", "inbox"), limit=a.get("limit", 20)),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="etl_message",
+        summary="eTL 메시지 보내기·답장 (교수·조교·수강생, 기본은 미리 보기, 전체 모드)",
+        description="eTL 메시지를 보냅니다. 새 메시지는 `course`, `to`(`teachers`=교수자 전체, `tas`=조교 전체, 또는 이 과목 사람 이름·사용자 ID), `subject`, `body`를 줍니다. 받는 사람마다 따로 보내집니다. 대화에 답장하려면 `conversation`과 `body`만 줍니다. 기본은 미리 보기로 받는 사람을 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 보냅니다.",
+        schema={
+            "type": "object",
+            "required": ["body"],
+            "properties": {
+                "body": {"type": "string", "maxLength": 20000},
+                "course": {"type": "string", "maxLength": 120, "default": ""},
+                "to": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 80}, "default": []},
+                "subject": {"type": "string", "maxLength": 255, "default": ""},
+                "conversation": {"type": "integer", "minimum": 1},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: etl_acts.etl_message(
+            body=a["body"], course=a.get("course", ""), to=a.get("to") or [], subject=a.get("subject", ""),
+            conversation=a.get("conversation"), execute=a.get("execute", False),
+        ),
+        read_only=False,
+        destructive=False,
+        access_tier="full",
+    ),
+    # ---- mySNU lecture evaluations and surveys (stage 7) -----------------------
+    ToolSpec(
+        name="mysnu_lecture_eval",
+        summary="강의평가·강의조교 평가: 평가 기간, 평가할 과목과 상태, 문항지",
+        description="마이스누 강의평가(`kind=lecture`) 또는 강의조교 평가(`kind=ta`)의 평가 기간, 대상 과목과 상태(미평가·평가·확정, 지금 평가 가능한지)를 봅니다. 생략하면 학교가 정한 현재 평가 학기이고, `year`+`term`으로 지난 학기도 봅니다. `course`(과목명·교과목번호·course_key)를 주면 문항지 전체를 각 문항 key, 점수 뜻(choices), 이미 저장된 답과 함께 돌려줍니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["lecture", "ta"], "default": "lecture"},
+                "year": {"type": "integer", "minimum": 2014, "maximum": 2100},
+                "term": {"type": "string", "maxLength": 10, "default": "", "description": "1, 2, 여름, 겨울"},
+                "course": {"type": "string", "maxLength": 120, "default": ""},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: lecture_eval.mysnu_lecture_eval(kind=a.get("kind", "lecture"), year=a.get("year"), term=a.get("term", ""), course=a.get("course", "")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_lecture_eval_submit",
+        summary="강의평가·강의조교 평가 답하기(저장)·확정 (기본은 미리 보기, 전체 모드)",
+        description="과목 하나의 평가에 답합니다. `answers`는 {문항 key 또는 번호(예: \"2-1\"): 점수 0~5 또는 글}, 빈 객관식은 `default_score`(1~5)로 채울 수 있습니다. 모든 문항(서술형 포함)에 답해야 저장되며, 글은 1300자까지입니다. 정기(기말) 강의평가는 `confirm=true`면 저장 뒤 확정까지 합니다(확정하면 더는 못 고침). 기본은 미리 보기로 채운 답과 빠진 문항만 보여 주고 아무것도 보내지 않습니다. `execute=true`면 실제로 저장하고 상태를 다시 읽어 확인합니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {
+                "course": {"type": "string", "maxLength": 120},
+                "kind": {"type": "string", "enum": ["lecture", "ta"], "default": "lecture"},
+                "eval_type": {"type": "string", "enum": ["", "regular", "mid"], "default": "", "description": "정기(기말)·중간 중 하나로 좁힐 때"},
+                "answers": {"type": "object", "maxProperties": 100, "additionalProperties": {"type": ["integer", "string"]}, "default": {}},
+                "default_score": {"type": "integer", "minimum": 1, "maximum": 5},
+                "confirm": {"type": "boolean", "default": False, "description": "저장 뒤 확정 (정기 강의평가만, 되돌릴 수 없음)"},
+                "year": {"type": "integer", "minimum": 2014, "maximum": 2100},
+                "term": {"type": "string", "maxLength": 10, "default": ""},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: lecture_eval.mysnu_lecture_eval_submit(
+            a["course"], kind=a.get("kind", "lecture"), eval_type=a.get("eval_type", ""), answers=a.get("answers") or {},
+            default_score=a.get("default_score"), confirm=a.get("confirm", False), year=a.get("year"), term=a.get("term", ""),
+            execute=a.get("execute", False),
+        ),
+        read_only=False,
+        destructive=True,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="mysnu_surveys",
+        summary="마이스누 강좌설문 목록·문항",
+        description="마이스누 강좌설문 목록(기간, 지금 응답 가능한지, 이미 응답했는지)을 보거나, `survey`(제목 일부·ID)를 주면 문항과 보기를 봅니다.",
+        schema={"type": "object", "properties": {"survey": {"type": "string", "maxLength": 120, "default": ""}}, "additionalProperties": False},
+        handler=lambda a: lecture_eval.mysnu_surveys(survey=a.get("survey", "")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_survey_submit",
+        summary="마이스누 강좌설문 응답 (기본은 미리 보기, 전체 모드)",
+        description="강좌설문에 답합니다. `answers`는 {문항번호: 보기번호 | [보기번호,...] | 글 | {\"choice\": 보기번호, \"other\": 기타 내용}}입니다. 필수 문항이 빠지면 보내지 않습니다. 한 번 내면 다시 낼 수 없습니다. 기본은 미리 보기, `execute=true`면 실제로 냅니다.",
+        schema={
+            "type": "object",
+            "required": ["survey", "answers"],
+            "properties": {
+                "survey": {"type": "string", "maxLength": 120},
+                "answers": {"type": "object", "maxProperties": 200},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: lecture_eval.mysnu_survey_submit(a["survey"], answers=a.get("answers") or {}, execute=a.get("execute", False)),
         read_only=False,
         destructive=False,
         access_tier="full",

@@ -67,8 +67,20 @@ the screen structure first. Act features are on the same list.
    (forms and apps outside the central booking site).
 6. Enrollment-change (leave/return/major) and scholarship applications.
 
-Later: eTL assignment submission and
-quizzes, course evaluations, career and extracurricular programs,
+7. eTL acts and course evaluations: done (`snu etl assignment|submit|comment|
+   discussions|discuss|quizzes|quiz|inbox|message`, `snu mysnu eval|
+   eval-submit|survey|survey-submit`). Assignment detail, file/text/URL
+   submission and resubmission with plagiarism-agreement check, submission
+   comments, discussion read/post/reply/edit/delete, classic quiz
+   start/questions/answer/submit, eTL inbox and messages to teachers, TAs or
+   classmates; mySNU lecture and TA evaluation (rounds, targets, questions,
+   save and confirm) and course surveys. All acts preview by default, full
+   mode only. Still open: a live send of each act (no open term while on
+   leave; request shapes read from the sites' scripts and the Canvas API),
+   and New Quizzes, which eTL runs as an outside tool. Students can't delete
+   a submission on eTL, so there is no cancel.
+
+Later: career and extracurricular programs,
 dormitory and clinic bookings, counseling requests, password change.
 
 ## Act features: all open

@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, certificates, dept_notices, etl, library, library_seats, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, certificates, dept_notices, etl, etl_acts, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan, tuition
 
 
 def _ensure_utf8_streams() -> None:
@@ -1071,6 +1071,244 @@ def build_parser() -> argparse.ArgumentParser:
     sp_evw.set_defaults(func=_cmd_evw)
 
     # 6. snu portal
+    # --- eTL acts: assignment detail, submit, comments, discussions, quizzes, inbox ---
+    def _act_head(d: dict[str, Any]) -> str:
+        return {
+            "preview": "[미리 보기, 아직 안 보냄]",
+            "not_allowed": "[보낼 수 없음]",
+            "not_ready": "[아직 못 보냄]",
+            "not_started": "[응시 전]",
+            "already_started": "[이미 응시 중]",
+        }.get(d.get("status", ""), "[완료]" if d.get("executed") else "")
+
+    def _fmt_act(d: dict[str, Any]) -> None:
+        bits = []
+        for k in ("course", "assignment", "topic", "quiz", "target", "survey"):
+            v = d.get(k)
+            if isinstance(v, dict):
+                bits.append(str(v.get("name") or v.get("title") or ""))
+        print(f"{_act_head(d)} {' / '.join(b for b in bits if b)}".strip())
+        if d.get("submission_type_label"):
+            print(f"  제출 방식: {d['submission_type_label']}")
+        for f in d.get("files") or []:
+            print(f"  파일: {f.get('name')} ({f.get('size')} bytes)")
+        if d.get("to"):
+            print(f"  받는 사람: {', '.join(d['to'])} | 제목: {d.get('subject', '')}")
+        for a in d.get("answers") or []:
+            if isinstance(a, dict) and "key" in a:
+                m = f" ({a['meaning']})" if a.get("meaning") else ""
+                ans = a.get("answer")
+                ans = (str(ans)[:60] + "…") if isinstance(ans, str) and len(ans) > 60 else ans
+                print(f"  {a['key']} [{a.get('label') or ''}] {ans}{m}  {a.get('text', '')[:40]}")
+        for p in d.get("problems") or []:
+            print(f"  ! {p}")
+        for w in d.get("warnings") or []:
+            print(f"  - {w}")
+        if d.get("message"):
+            print(f"  {d['message']}")
+        if d.get("note"):
+            print(f"  {d['note']}")
+
+    sp_eas1 = etl_sub.add_parser("assignment", help="과제 하나 자세히: 제출 방식·허용 파일·남은 횟수·내 제출 기록·댓글")
+    sp_eas1.add_argument("course")
+    sp_eas1.add_argument("assignment", help="과제 이름 일부 또는 과제 ID")
+    sp_eas1.add_argument("--json", action="store_true")
+
+    def _fmt_eas1(d: dict[str, Any]) -> None:
+        a = d["assignment"]
+        print(f"[{d['course']['name']}] {a['title']} (ID {a['assignment_id']})")
+        print(f"  마감: {a['due_at'] or '없음'} | 잠김: {a['lock_at'] or '-'} | 배점: {a.get('points_possible')}")
+        print(f"  제출 방식: {', '.join(a['submission_type_labels']) or '없음'}" + (f" | 확장자: {', '.join(a['allowed_extensions'])}" if a["allowed_extensions"] else ""))
+        left = "무제한" if a["attempts_left"] is None else f"{a['attempts_left']}번 남음"
+        print(f"  제출 횟수: {a['attempts_used']}번 냄, {left}" + (" | 표절 검사함" if a["plagiarism_check"] else ""))
+        if a["locked"]:
+            print(f"  잠김: {a['lock_reason']}")
+        s = d.get("my_submission") or {}
+        if s.get("submitted_at"):
+            print(f"  내 제출: {s['submitted_at']} ({s.get('attempt')}번째, {s.get('state')}{', 늦음' if s.get('late') else ''}) 점수 {s.get('score')}")
+            for f in s.get("files") or []:
+                print(f"    파일: {f['name']}")
+        for c in d.get("comments") or []:
+            print(f"  댓글 {c['author']} ({c['at']}): {c['text'][:200]}")
+        if a.get("description_text"):
+            print("  ---\n  " + a["description_text"][:1200].replace("\n", "\n  "))
+        print(f"  지금 제출 가능: {'예' if d['can_submit_now'] else '아니오'}")
+
+    sp_eas1.set_defaults(func=lambda a: _emit(etl_acts.etl_assignment(a.course, a.assignment), a.json, _fmt_eas1))
+
+    sp_esub = etl_sub.add_parser("submit", help="과제 제출·재제출: 파일·텍스트·주소 (기본 미리 보기)")
+    sp_esub.add_argument("course")
+    sp_esub.add_argument("assignment")
+    sp_esub.add_argument("--file", action="append", default=[], help="올릴 파일 경로 (여러 번)")
+    sp_esub.add_argument("--text", default="", help="텍스트 입력 과제 본문")
+    sp_esub.add_argument("--text-file", default="", help="본문을 읽을 텍스트 파일")
+    sp_esub.add_argument("--url", default="", help="웹사이트 주소 제출")
+    sp_esub.add_argument("--comment", default="")
+    sp_esub.add_argument("--agree-eula", action="store_true", help="표절 검사 도구 약관에 동의함")
+    sp_esub.add_argument("--execute", action="store_true", help="실제로 제출 (없으면 미리 보기)")
+    sp_esub.add_argument("--json", action="store_true")
+
+    def _cmd_esub(a: argparse.Namespace) -> int:
+        text = a.text
+        if a.text_file:
+            with open(a.text_file, encoding="utf-8") as fh:
+                text = fh.read(etl_acts.MAX_TEXT_CHARS + 1)
+        return _emit(
+            etl_acts.etl_submit(
+                a.course, a.assignment, text=text, url=a.url, files=a.file, comment=a.comment,
+                agree_eula=a.agree_eula, execute=a.execute, allow_arbitrary_local=True,
+            ),
+            a.json,
+            _fmt_act,
+        )
+
+    sp_esub.set_defaults(func=_cmd_esub)
+
+    sp_ecmt = etl_sub.add_parser("comment", help="내 과제 제출에 댓글 남기기 (기본 미리 보기)")
+    sp_ecmt.add_argument("course")
+    sp_ecmt.add_argument("assignment")
+    sp_ecmt.add_argument("text")
+    sp_ecmt.add_argument("--execute", action="store_true")
+    sp_ecmt.add_argument("--json", action="store_true")
+    sp_ecmt.set_defaults(
+        func=lambda a: _emit(etl_acts.etl_submission_comment(a.course, a.assignment, a.text, execute=a.execute), a.json, _fmt_act)
+    )
+
+    sp_edis = etl_sub.add_parser("discussions", help="토론 목록, 또는 토론 하나의 글·답글")
+    sp_edis.add_argument("course")
+    sp_edis.add_argument("topic", nargs="?", default="")
+    sp_edis.add_argument("--limit", type=int, default=30)
+    sp_edis.add_argument("--json", action="store_true")
+
+    def _fmt_edis(d: dict[str, Any]) -> None:
+        if "topics" in d:
+            print(f"[{d['course']['name']} 토론] {d['count']}개")
+            for t in d["topics"]:
+                tag = "잠김" if t["locked"] else ("글쓰기 가능" if t["can_reply"] else "읽기만")
+                due = f" | 마감 {t['due_at']}" if t.get("due_at") else ""
+                print(f"- [{tag}] {t['title']} (ID {t['topic_id']}) 글 {t.get('entries')}개{due}")
+            if d.get("message"):
+                print(d["message"])
+            return
+        t = d["topic"]
+        print(f"[{t['title']}] (ID {t['topic_id']}) {'잠김' if t['locked'] else ''}")
+        if t.get("message_text"):
+            print("  " + t["message_text"][:1500].replace("\n", "\n  "))
+
+        def walk(es: list[dict[str, Any]], depth: int) -> None:
+            for e in es:
+                pad = "  " * (depth + 1)
+                print(f"{pad}#{e['entry_id']} {e['author']} ({e['at']}): {'(삭제됨)' if e['deleted'] else e['text'][:300]}")
+                walk(e.get("replies") or [], depth + 1)
+
+        walk(d.get("entries") or [], 0)
+        if d.get("message"):
+            print(d["message"])
+
+    sp_edis.set_defaults(func=lambda a: _emit(etl_acts.etl_discussions(a.course, topic=a.topic, limit=a.limit), a.json, _fmt_edis))
+
+    sp_edp = etl_sub.add_parser("discuss", help="토론 글 쓰기·답글·수정·삭제 (기본 미리 보기)")
+    sp_edp.add_argument("course")
+    sp_edp.add_argument("topic")
+    sp_edp.add_argument("message", nargs="?", default="")
+    sp_edp.add_argument("--action", choices=list(etl_acts.DISCUSSION_ACTIONS), default="post")
+    sp_edp.add_argument("--entry", type=int, default=None, help="답글·수정·삭제할 글 번호")
+    sp_edp.add_argument("--execute", action="store_true")
+    sp_edp.add_argument("--json", action="store_true")
+    sp_edp.set_defaults(
+        func=lambda a: _emit(
+            etl_acts.etl_discussion_post(a.course, a.topic, a.message, action=a.action, entry_id=a.entry, execute=a.execute), a.json, _fmt_act
+        )
+    )
+
+    sp_eqz = etl_sub.add_parser("quizzes", help="퀴즈 목록, 또는 퀴즈 하나와 내 응시 기록")
+    sp_eqz.add_argument("course")
+    sp_eqz.add_argument("quiz", nargs="?", default="")
+    sp_eqz.add_argument("--json", action="store_true")
+
+    def _fmt_eqz(d: dict[str, Any]) -> None:
+        if "quizzes" in d:
+            print(f"[{d['course']['name']} 퀴즈] {d['count']}개")
+            for q in d["quizzes"]:
+                tl = f" | {q['time_limit_min']}분" if q.get("time_limit_min") else ""
+                print(f"- {q['title']} (ID {q['quiz_id']}) 마감 {q['due_at'] or '-'}{tl}{' | 잠김' if q['locked'] else ''}")
+            if d.get("message"):
+                print(d["message"])
+            return
+        q = d["quiz"]
+        print(f"[{q['title']}] 마감 {q['due_at'] or '-'} | 문항 {q.get('question_count')} | 시간 {q.get('time_limit_min') or '제한 없음'}")
+        for s in d.get("attempts") or []:
+            print(f"  {s['attempt']}번째: {s['state']} 점수 {s.get('score')} ({s.get('finished_at') or s.get('started_at')})")
+
+    sp_eqz.set_defaults(func=lambda a: _emit(etl_acts.etl_quizzes(a.course, quiz=a.quiz), a.json, _fmt_eqz))
+
+    sp_eqa = etl_sub.add_parser("quiz", help="퀴즈 응시: start·questions·answer·submit (start·answer·submit은 기본 미리 보기)")
+    sp_eqa.add_argument("course")
+    sp_eqa.add_argument("quiz")
+    sp_eqa.add_argument("action", choices=list(etl_acts.QUIZ_ACTIONS))
+    sp_eqa.add_argument("--answers", default="", help='JSON, 예: {"123": 456, "124": "답"}')
+    sp_eqa.add_argument("--access-code", default="")
+    sp_eqa.add_argument("--execute", action="store_true")
+    sp_eqa.add_argument("--json", action="store_true")
+
+    def _fmt_eqa(d: dict[str, Any]) -> None:
+        _fmt_act(d)
+        for q in d.get("questions") or []:
+            print(f"  Q{q.get('position')} (id {q['question_id']}, {q['type']}): {q['text'][:300]}")
+            for c in q.get("choices") or []:
+                print(f"     - {c['answer_id']}: {c['text'][:120]}")
+
+    def _cmd_eqa(a: argparse.Namespace) -> int:
+        answers = None
+        if a.answers:
+            try:
+                answers = json.loads(a.answers)
+            except ValueError as exc:
+                raise security.InputValidationError("--answers는 JSON으로 줘.") from exc
+        return _emit(
+            etl_acts.etl_quiz_act(a.course, a.quiz, action=a.action, answers=answers, access_code=a.access_code, execute=a.execute),
+            a.json,
+            _fmt_eqa,
+        )
+
+    sp_eqa.set_defaults(func=_cmd_eqa)
+
+    sp_einb = etl_sub.add_parser("inbox", help="eTL 메시지함 목록, 또는 대화 하나 읽기")
+    sp_einb.add_argument("conversation", nargs="?", type=int, default=None)
+    sp_einb.add_argument("--scope", choices=["inbox", "unread", "sent", "archived", "starred"], default="inbox")
+    sp_einb.add_argument("--limit", type=int, default=20)
+    sp_einb.add_argument("--json", action="store_true")
+
+    def _fmt_einb(d: dict[str, Any]) -> None:
+        if "conversations" in d:
+            print(f"[eTL 메시지함 {d['scope']}] {d['count']}개")
+            for c in d["conversations"]:
+                print(f"- {'● ' if c['unread'] else ''}{c['subject'] or '(제목 없음)'} (ID {c['conversation_id']}) {c['course']} | {c['last_at']}")
+                print(f"    {', '.join(c['with'])}: {c['last_message'][:120]}")
+            return
+        c = d["conversation"]
+        print(f"[{c['subject']}] {c['course']}")
+        for m in d.get("messages") or []:
+            print(f"- {m['from']} ({m['at']}): {m['text'][:800]}")
+
+    sp_einb.set_defaults(func=lambda a: _emit(etl_acts.etl_inbox(conversation=a.conversation, scope=a.scope, limit=a.limit), a.json, _fmt_einb))
+
+    sp_emsg = etl_sub.add_parser("message", help="eTL 메시지 보내기(교수·조교·수강생) 또는 답장 (기본 미리 보기)")
+    sp_emsg.add_argument("body")
+    sp_emsg.add_argument("--course", default="")
+    sp_emsg.add_argument("--to", action="append", default=[], help="teachers, tas, 이름 또는 사용자 ID (여러 번)")
+    sp_emsg.add_argument("--subject", default="")
+    sp_emsg.add_argument("--reply-to", type=int, default=None, help="답장할 대화 ID")
+    sp_emsg.add_argument("--execute", action="store_true")
+    sp_emsg.add_argument("--json", action="store_true")
+    sp_emsg.set_defaults(
+        func=lambda a: _emit(
+            etl_acts.etl_message(body=a.body, course=a.course, to=a.to, subject=a.subject, conversation=a.reply_to, execute=a.execute),
+            a.json,
+            _fmt_act,
+        )
+    )
+
     p_por = top.add_parser("portal", help="서울대 캠퍼스 생활·마이스누 포털 학사일정·통합 공지사항·학식 메뉴 조회")
     por_sub = p_por.add_subparsers(dest="action", required=True)
 
@@ -1352,7 +1590,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cbd.set_defaults(func=lambda a: _emit(campus.campus_building(a.query), a.json, _fmt_cbd))
 
     # 6-2. snu mysnu (personal academic records)
-    p_my = top.add_parser("mysnu", help="마이스누 내 성적·졸업요건 충족 현황·학적 정보 (로그인 필요, 읽기만)")
+    p_my = top.add_parser("mysnu", help="마이스누 성적·졸업요건·학적·등록금·증명서·강의평가·강좌설문 (로그인 필요)")
     my_sub = p_my.add_subparsers(dest="action", required=True)
 
     sp_myg = my_sub.add_parser("grades", help="전체·학기별 평점, 이수학점, 과목별 성적")
@@ -1657,6 +1895,113 @@ def build_parser() -> argparse.ArgumentParser:
             _fmt_ci,
         )
     )
+
+    # --- lecture evaluations and course surveys ---
+    sp_mev = my_sub.add_parser("eval", help="강의평가·강의조교 평가: 기간, 평가할 과목, 문항지")
+    sp_mev.add_argument("course", nargs="?", default="", help="과목명·교과목번호·course_key (주면 문항지)")
+    sp_mev.add_argument("--ta", action="store_true", help="강의조교 평가")
+    sp_mev.add_argument("--year", type=int, default=None)
+    sp_mev.add_argument("--term", default="", help="1, 2, 여름, 겨울")
+    sp_mev.add_argument("--json", action="store_true")
+
+    def _fmt_mev(d: dict[str, Any]) -> None:
+        print(f"[{d['term']} {d['kind_label']}]")
+        for r in d.get("rounds") or []:
+            print(f"  기간: {r['title'] or r['type']} {r['from']} ~ {r['to']}")
+        if "targets" in d:
+            for t in d["targets"]:
+                st = "확정" if t.get("confirmed") else ("평가함" if t["answered"] else "미평가")
+                extra = f" | 조교 {t['ta_name']}" if t.get("ta_name") else ""
+                print(f"- [{st}{'' if t['open_now'] else ', 기간 아님'}] {t['title']} [{t['course_key']}] {t.get('eval_type', '')}{extra}")
+            if d.get("message"):
+                print(d["message"])
+            return
+        t = d["target"]
+        print(f"- {t['title']} [{t['course_key']}] {t.get('eval_type', '')} | 지금 고칠 수 {'있음' if d['editable'] else '없음'}")
+        for q in d["questions"]:
+            ans = q.get("answer")
+            print(f"  {q['key']} [{q.get('label') or ''}] ({q['group']}) {q['text'][:90]}")
+            if q["answer_type"] == "scale":
+                print(f"      점수: {', '.join(f'{k}={v}' for k, v in q['choices'].items())} | 저장된 답: {ans if ans is not None else '-'}")
+            else:
+                print(f"      서술형 ({q['max_chars']}자까지) | 저장된 답: {(ans or '-')[:80]}")
+
+    sp_mev.set_defaults(
+        func=lambda a: _emit(
+            lecture_eval.mysnu_lecture_eval(kind="ta" if a.ta else "lecture", year=a.year, term=a.term, course=a.course), a.json, _fmt_mev
+        )
+    )
+
+    sp_mes = my_sub.add_parser("eval-submit", help="강의평가·강의조교 평가 답하기(저장)·확정 (기본 미리 보기)")
+    sp_mes.add_argument("course")
+    sp_mes.add_argument("--ta", action="store_true", help="강의조교 평가")
+    sp_mes.add_argument("--type", dest="eval_type", choices=["", "regular", "mid"], default="")
+    sp_mes.add_argument("--answer", action="append", default=[], help="문항key=점수 또는 문항key=글 (예: q1=5, 2-1=4, q13=좋았던 점…)")
+    sp_mes.add_argument("--default-score", type=int, default=None, help="빈 객관식을 채울 점수 1~5")
+    sp_mes.add_argument("--confirm", action="store_true", help="저장 뒤 확정 (정기 강의평가, 되돌릴 수 없음)")
+    sp_mes.add_argument("--year", type=int, default=None)
+    sp_mes.add_argument("--term", default="")
+    sp_mes.add_argument("--execute", action="store_true")
+    sp_mes.add_argument("--json", action="store_true")
+
+    def _parse_kv(items: list[str]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for it in items:
+            k, sep, v = it.partition("=")
+            if not sep or not k.strip():
+                raise security.InputValidationError(f"답은 문항=값 모양으로 줘: {it!r}")
+            v = v.strip()
+            out[k.strip()] = int(v) if re.fullmatch(r"[0-9]", v) else v
+        return out
+
+    sp_mes.set_defaults(
+        func=lambda a: _emit(
+            lecture_eval.mysnu_lecture_eval_submit(
+                a.course, kind="ta" if a.ta else "lecture", eval_type=a.eval_type, answers=_parse_kv(a.answer),
+                default_score=a.default_score, confirm=a.confirm, year=a.year, term=a.term, execute=a.execute,
+            ),
+            a.json,
+            _fmt_act,
+        )
+    )
+
+    sp_msv = my_sub.add_parser("survey", help="강좌설문 목록, 또는 설문 하나의 문항")
+    sp_msv.add_argument("survey", nargs="?", default="")
+    sp_msv.add_argument("--json", action="store_true")
+
+    def _fmt_msv(d: dict[str, Any]) -> None:
+        if "surveys" in d:
+            for s in d["surveys"]:
+                st = "응답함" if s["answered"] else ("응답 가능" if s["open_now"] else "기간 아님")
+                print(f"- [{st}] {s['title']} (ID {s['survey_id']}) {s['from']} ~ {s['to']}")
+            if d.get("message"):
+                print(d["message"])
+            return
+        print(f"[{d['survey']['title']}]")
+        for q in d["questions"]:
+            print(f"  {q['question_no']}. {'(필수) ' if q['required'] else ''}{q['text'][:200]} [{q['type']}]")
+            for c in q["choices"]:
+                if q["type"] != "text":
+                    print(f"      {c['no']}) {c['text']}{' (+기타 내용)' if c['other_text'] else ''}")
+
+    sp_msv.set_defaults(func=lambda a: _emit(lecture_eval.mysnu_surveys(survey=a.survey), a.json, _fmt_msv))
+
+    sp_mss = my_sub.add_parser("survey-submit", help="강좌설문 응답 (기본 미리 보기)")
+    sp_mss.add_argument("survey")
+    sp_mss.add_argument("--answers", required=True, help='JSON, 예: {"1": "2", "2": ["1","3"], "3": "의견"}')
+    sp_mss.add_argument("--execute", action="store_true")
+    sp_mss.add_argument("--json", action="store_true")
+
+    def _cmd_mss(a: argparse.Namespace) -> int:
+        try:
+            answers = json.loads(a.answers)
+        except ValueError as exc:
+            raise security.InputValidationError("--answers는 JSON으로 줘.") from exc
+        if not isinstance(answers, dict):
+            raise security.InputValidationError("--answers는 {문항번호: 답} 객체야.")
+        return _emit(lecture_eval.mysnu_survey_submit(a.survey, answers=answers, execute=a.execute), a.json, _fmt_act)
+
+    sp_mss.set_defaults(func=_cmd_mss)
 
     # 7. snu sugang
     p_sug = top.add_parser("sugang", help="서울대 수강편람 강좌 검색·강의계획서·실시간 여석·첨부 계획서 열람")

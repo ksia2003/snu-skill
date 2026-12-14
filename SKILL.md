@@ -3,10 +3,10 @@ name: snu
 description: >-
   서울대학교(SNU) 통합 조작 스킬. 서울대 통합 로그인 및 eTL 토큰 관리(`snu auth`),
   서울대 중앙도서관(`snu library`)의 자료 검색·운영시간·시설·대출·연장·예약·원문 PDF 및 웹 전자책 열람,
-  서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람,
+  서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람, 과제 제출·재제출·토론 글쓰기·퀴즈 응시·eTL 메시지(미리 보기 기본),
   캠퍼스 생활·마이스누 포털(`snu portal`)의 학사일정·통합 공지·학식 메뉴 조회,
   관악캠퍼스(`snu campus`)의 셔틀 다음 차 시간·건물 번호/이름/강의실 찾기,
-  마이스누(`snu mysnu`)의 내 성적·평점·졸업요건 충족 현황·학적(재학/휴학, 학년, 휴학·복학 신청 내역) 조회,
+  마이스누(`snu mysnu`)의 내 성적·평점·졸업요건 충족 현황·학적(재학/휴학, 학년, 휴학·복학 신청 내역) 조회와 강의평가·조교평가·강좌 설문 조회·제출(미리 보기 기본),
   그리고 수강편람·수강신청(`snu sugang`)의 강좌 검색(학과·세부 전공)·강의계획서·실시간 수강여석·장바구니 경쟁률 확인, 첨부 계획서 열람,
   시간표 겹침·학점 합계·선수과목·재수강 확인, 관심강좌·장바구니 담기와 수강신청·취소(미리 보기 기본, 보안숫자는 사람이 입력)를 수행할 때 사용한다.
 ---
@@ -96,6 +96,14 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 주차별 학습 모듈 및 강의자료(`file_id`) 목록 | `"$SNU" etl materials "<과목명 또는 과목ID>" [--query "1주차"]` |
 | 강의자료·첨부파일 다운로드 | `"$SNU" etl download "<file_id 또는 검색어>" [--course "<과목>"]` |
 | PDF 강의슬라이드 즉시 이미지·텍스트 열람 | `"$SNU" etl view "<file_id 또는 검색어>" [--course "<과목>"] --pages 1-5` |
+| 과제 하나 자세히 (제출 방식·허용 파일·잠김·남은 횟수·내 제출 기록) | `"$SNU" etl assignment "<과목>" "<과제>"` |
+| 과제 제출·재제출 (예: "이 파일 3주차 과제로 내줘", 기본 미리 보기) | `"$SNU" etl submit "<과목>" "<과제>" --file <파일> [--text "<본문>"] [--url <주소>] [--comment "<댓글>"] [--agree-eula] [--execute]` |
+| 제출물에 댓글 | `"$SNU" etl comment "<과목>" "<과제>" "<댓글>" [--execute]` |
+| 토론 읽기·글쓰기·답글·수정·삭제 | `"$SNU" etl discussions "<과목>" [주제]` / `"$SNU" etl discuss "<과목>" "<주제>" "<내용>" [--action post\|reply\|edit\|delete] [--entry <글ID>] [--execute]` |
+| 퀴즈 목록·시작·문항·답 저장·제출 | `"$SNU" etl quizzes "<과목>" [퀴즈]` / `"$SNU" etl quiz "<과목>" "<퀴즈>" start\|questions\|answer\|submit [--answers '<JSON>'] [--execute]` |
+| eTL 메시지함·교수/조교에게 메시지 (예: "교수님께 결석 사유 메시지 보내줘") | `"$SNU" etl inbox [대화ID]` / `"$SNU" etl message "<내용>" --course "<과목>" --to teachers\|tas\|<이름> [--subject "<제목>"] [--execute]` |
+
+- 실행 명령은 모두 `--execute` 없이는 미리 보기만 한다. 퀴즈 `start`·`submit`, 강의평가 확정은 되돌릴 수 없다. 표절 검사 동의가 필요한 과제는 `--agree-eula`가 있어야 낸다. eTL은 학생이 제출을 지울 수 없어서 제출 취소는 없다(다시 내면 새 시도가 쌓인다).
 
 ## 5. 캠퍼스 생활 & 마이스누 포털 (`snu portal`) 핵심 명령 (비로그인)
 
@@ -118,7 +126,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 시흥캠퍼스 셔틀, 정류장을 지나는 시내·마을버스, 장애학생 지원 차량 | `"$SNU" campus shuttle 시흥` / `"$SNU" campus shuttle 5511` / `"$SNU" campus shuttle 장애` |
 | 건물 번호·강의실·이름·별명·편의시설로 건물 찾기 (예: "26-B101 어디야?", "학관이 몇 동이야?", "약국 어디 있어?") | `"$SNU" campus building "<301\|26-B101\|학관\|약국>"` |
 
-### 마이스누 내 성적·졸업요건·학적·등록금·증명서 (`snu mysnu`, 로그인 필요)
+### 마이스누 내 성적·졸업요건·학적·등록금·증명서·강의평가 (`snu mysnu`, 로그인 필요)
 
 | 작업 | 실행 명령 |
 |---|---|
@@ -129,6 +137,9 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 등록금 분납 신청·취소 (기본 미리 보기) | `"$SNU" mysnu installment apply --reason "<사유>" --guardian-consent [--execute]` / `"$SNU" mysnu installment cancel [--execute]` |
 | 뗄 수 있는 증명서·발급 내역·PDF 받기 (예: "재학증명서 뽑아줘") | `"$SNU" mysnu cert list` / `"$SNU" mysnu cert history` / `"$SNU" mysnu cert download <id>` |
 | 전자증명서 발급 신청 (무료, 기본 미리 보기) | `"$SNU" mysnu cert issue <코드[:국문부수[:영문부수]]> [--purpose <영문 사용처>] [--opt optVal4=<연도>] [--execute]` |
+| 강의평가·조교평가 대상·기간·문항 (예: "강의평가 남은 거 있어?") | `"$SNU" mysnu eval [과목] [--ta] [--year 2026 --term 2]` |
+| 강의평가 저장·확정 (기본 미리 보기, 확정은 되돌릴 수 없음) | `"$SNU" mysnu eval-submit "<과목>" --answer q1=5 --answer q14="<서술>" [--default-score 5] [--confirm] [--ta] [--execute]` |
+| 강좌 설문 목록·제출 | `"$SNU" mysnu survey [설문]` / `"$SNU" mysnu survey-submit "<설문>" --answers '<JSON>' [--execute]` |
 
 - 등록금은 학생이 본인 가상계좌로 은행 이체해서 낸다. 이 도구는 돈을 보내지 않고, 고지서 PDF는 마이스누 화면에서 직접 저장한다.
 - 증명서는 `cert list`의 코드로 `cert issue`(미리 보기) → `--execute` → `cert history`에서 id 확인 → `cert download <id>` 순서다. 전자증명서는 발급 후 30일 동안만 받을 수 있다.
