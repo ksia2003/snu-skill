@@ -113,14 +113,20 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 시흥캠퍼스 셔틀, 정류장을 지나는 시내·마을버스, 장애학생 지원 차량 | `"$SNU" campus shuttle 시흥` / `"$SNU" campus shuttle 5511` / `"$SNU" campus shuttle 장애` |
 | 건물 번호·강의실·이름·별명·편의시설로 건물 찾기 (예: "26-B101 어디야?", "학관이 몇 동이야?", "약국 어디 있어?") | `"$SNU" campus building "<301\|26-B101\|학관\|약국>"` |
 
-### 마이스누 내 성적·졸업요건·학적 (`snu mysnu`, 로그인 필요, 읽기만)
+### 마이스누 내 성적·졸업요건·학적·등록금·증명서 (`snu mysnu`, 로그인 필요)
 
 | 작업 | 실행 명령 |
 |---|---|
 | 평점·이수학점·학기별 과목 성적 (예: "내 평점 얼마야?", "지난 겨울학기 성적 보여줘") | `"$SNU" mysnu grades [--year 2025] [--term 1\|2\|여름\|겨울] [--course 과목명] [--summary]` |
 | 졸업까지 남은 학점·못 채운 졸업 조건 (예: "졸업하려면 뭐 더 들어야 돼?") | `"$SNU" mysnu graduation` |
 | 재학/휴학 상태·학년·등록 학기 수·전공·지도교수·휴학/복학 신청 내역·지금 열린 학적 신청·학사경고 | `"$SNU" mysnu record` |
+| 등록금 얼마·장학 감면·가상계좌·납부했는지·분납 되는지 (예: "이번 학기 등록금 얼마야?", "등록금 냈어?") | `"$SNU" mysnu tuition [--year 2026 --term 1\|2\|여름\|겨울]` |
+| 등록금 분납 신청·취소 (기본 미리 보기) | `"$SNU" mysnu installment apply --reason "<사유>" --guardian-consent [--execute]` / `"$SNU" mysnu installment cancel [--execute]` |
+| 뗄 수 있는 증명서·발급 내역·PDF 받기 (예: "재학증명서 뽑아줘") | `"$SNU" mysnu cert list` / `"$SNU" mysnu cert history` / `"$SNU" mysnu cert download <id>` |
+| 전자증명서 발급 신청 (무료, 기본 미리 보기) | `"$SNU" mysnu cert issue <코드[:국문부수[:영문부수]]> [--purpose <영문 사용처>] [--opt optVal4=<연도>] [--execute]` |
 
+- 등록금은 학생이 본인 가상계좌로 은행 이체해서 낸다. 이 도구는 돈을 보내지 않고, 고지서 PDF는 마이스누 화면에서 직접 저장한다.
+- 증명서는 `cert list`의 코드로 `cert issue`(미리 보기) → `--execute` → `cert history`에서 id 확인 → `cert download <id>` 순서다. 전자증명서는 발급 후 30일 동안만 받을 수 있다.
 - `graduation`은 학생이 마이스누에서 마지막으로 돌린 졸업 시뮬레이션 결과다. `stale`이 참이면 지금 성적과 다를 수 있다고 함께 말한다.
 - 종료 코드 3(`[재로그인 필요]`)이면 사용자에게 `snu auth login` 후 `snu auth save`를 부탁한다.
 

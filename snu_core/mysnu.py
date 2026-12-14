@@ -284,6 +284,45 @@ class ShineClient:
             raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
 
 
+    # -- file downloads ------------------------------------------------------
+    def _get_bytes(self, opener: Any, path: str, query: dict[str, str], max_bytes: int) -> tuple[bytes, str]:
+        url = f"{SHINE_ORIGIN}{path}?" + urllib.parse.urlencode(query)
+        req = urllib.request.Request(
+            url, headers={"Accept": "*/*", "Referer": SHINE_REFERER, "User-Agent": "Mozilla/5.0 (snu-skill)"}
+        )
+        try:
+            with opener.open(req, timeout=40) as resp:
+                final_host = (urllib.parse.urlparse(resp.geturl() or url).hostname or "").lower()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw = resp.read(max_bytes + 1)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise SessionExpired() from e
+            raise RuntimeError(f"마이스누 파일 서버가 HTTP {e.code}로 응답했어.") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"마이스누 파일 서버에 연결하지 못했어: {e.reason}") from e
+        if len(raw) > max_bytes:
+            raise RuntimeError("파일이 너무 커서 받지 않았어.")
+        head = raw[:512].lstrip().lower()
+        if final_host != "shine.snu.ac.kr" or (
+            ("text/html" in ctype or head.startswith((b"<!doctype html", b"<html"))) and SESSION_EXPIRED_MARK.encode() in raw
+        ):
+            raise SessionExpired()
+        return raw, ctype
+
+    def fetch(self, path: str, query: dict[str, str], *, max_bytes: int = 20 * 1024 * 1024) -> tuple[bytes, str]:
+        """GET a SHINE file (e.g. an issued e-certificate PDF); same one-time SSO re-open as `call`."""
+        try:
+            return self._get_bytes(self._get_opener(fresh=False), path, query, max_bytes)
+        except SessionExpired:
+            self._drop_cache()
+        try:
+            return self._get_bytes(self._get_opener(fresh=True), path, query, max_bytes)
+        except SessionExpired:
+            self._drop_cache()
+            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+
+
 def _client(client: Any = None) -> Any:
     return client if client is not None else ShineClient()
 

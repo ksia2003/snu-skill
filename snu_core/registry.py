@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, campus, dept_notices, etl, library, mysnu, portal, sugang, sugang_account, sugang_plan
+from . import auth, campus, certificates, dept_notices, etl, library, mysnu, portal, sugang, sugang_account, sugang_plan, tuition
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -1170,6 +1170,130 @@ TOOLS: list[ToolSpec] = [
         returns_images=True,
         read_only=False,
         destructive=True,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="mysnu_tuition",
+        summary="내 등록금 고지서: 학기별 등록금·장학금 감면·낼 돈, 본인 가상계좌, 납부 상태, 분납 가능 여부, 지난 학기 납부 내역 (마이스누, 본인 모드)",
+        description="마이스누 등록금고지서·등록내역조회·계절학기고지서 화면을 읽어 한 학기(기본: 지금 등록 학기)의 입학금·수업료·합계의 고지액, 장학금 감면액, 이미 낸 돈, 실제 낼 돈(`to_pay`), 선택 납부인 학생회비, 계약학과 여부, 본인 가상계좌(농협·신한·우리), 학교 화면 기준 고지서 출력 가능 여부(휴학 신청자·출력 기간), 납부 상태(등록/미등록, 수납일, 분납 회차), 분납 신청 가능 여부와 이유, 학기별 납부 내역을 돌려줍니다. 고지서가 없으면 `has_bill=false`와 이유를 줍니다. 납부는 학생이 은행 이체로 직접 하며 이 도구는 돈을 보내지 않습니다. 고지서 PDF는 내려받지 않습니다(학교 OZ 뷰어가 저장 사유를 기록해야 저장됨). 읽기만 합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "year": {"type": "integer", "minimum": 0, "maximum": 2100, "default": 0, "description": "학년도 (0이면 지금 등록 학기)"},
+                "term": {"type": "string", "enum": ["", "1", "2", "여름", "겨울"], "default": "", "description": "학기 (`여름`·`겨울`은 계절학기 고지서)"},
+                "include_history": {"type": "boolean", "default": True, "description": "학기별 납부 내역도 함께"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: tuition.tuition_bill(year=a.get("year", 0), term=a.get("term", ""), include_history=a.get("include_history", True)),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_tuition_installment",
+        summary="등록금 분납 신청·신청 취소 (지금 등록 학기, 기본은 미리 보기, 전체 모드)",
+        description="마이스누 분납신청 화면과 같은 요청을 만듭니다. `apply`는 학교가 정한 분납 횟수로 낼 돈을 나눈 회차별 금액(`plan`)을 보여 주고, 신청 사유(`reason`)와 학생의 보호자 동의 확인(`guardian_consent=true`)이 있어야 합니다. `cancel`은 이미 낸 분납 신청을 취소합니다. 전액 장학생·재입학생·휴학 신청자·등록 대상이 아닌 학생은 학교 규칙대로 막습니다. 기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 보낸 뒤 신청 내역에서 결과를 확인합니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 전송으로는 아직 확인하지 않았습니다(`request_verified=false`).",
+        schema={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["apply", "cancel"], "default": "apply"},
+                "reason": {"type": "string", "maxLength": 200, "default": "", "description": "분납 신청 사유"},
+                "guardian_consent": {"type": "boolean", "default": False, "description": "학생이 보호자 동의를 받았음 (학교 화면의 보호자 동의 확인)"},
+                "execute": {"type": "boolean", "default": False, "description": "true면 실제로 보냄 (기본 false = 미리 보기)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: tuition.tuition_installment(
+            a.get("action", "apply"), reason=a.get("reason", ""), guardian_consent=a.get("guardian_consent", False), execute=a.get("execute", False)
+        ),
+        read_only=False,
+        destructive=True,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="mysnu_cert_list",
+        summary="지금 발급할 수 있는 전자증명서 종류·국문/영문·수수료·발급 부서·출력 옵션, 발급 제한 여부 (마이스누, 본인 모드)",
+        description="마이스누 전자증명서 발급 화면을 읽어 학생의 신분(학적)별로 지금 전자 발급할 수 있는 증명서(코드, 이름, 영문 가능 여부, 국문·영문 수수료, 발급 부서, 석차 표시 같은 출력 옵션, 등록금납부확인서 같은 증명서의 연도 선택지)를 돌려주고, 도서 장기 미반납·대여장학금 미납 같은 발급 제한이 있으면 `blocked_reasons`로 알려 줍니다. 영문 증명서 사용처 코드 목록도 줍니다. 읽기만 합니다.",
+        schema={
+            "type": "object",
+            "properties": {"identity": {"type": "integer", "minimum": 0, "maximum": 9, "default": 0, "description": "신분 번호 (학적이 여럿일 때, 기본 0)"}},
+            "additionalProperties": False,
+        },
+        handler=lambda a: certificates.cert_list(identity=a.get("identity", 0)),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_cert_history",
+        summary="내 증명서 신청·발급 내역: 전자증명서 유효기간·내려받기 가능 여부, 인터넷 출력, 우편 신청 (마이스누, 본인 모드)",
+        description="마이스누 증명발급 신청내역 조회 화면을 읽어 `kind`(전자증명서 `electronic`, 인터넷 출력 `internet`, 우편 `postal`)별로 증명서 이름, 국문/영문, 신청일, 발급일, 처리 상태, 부수, 수수료를 최신순으로 돌려줍니다. 전자증명서는 유효기간과 지금 내려받을 수 있는지(`downloadable`), 내려받을 때 쓸 `id`를 함께 줍니다. 기간은 기본 최근 3년입니다. 읽기만 합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["electronic", "internet", "postal"], "default": "electronic"},
+                "since": {"type": "string", "maxLength": 10, "default": "", "description": "YYYY-MM-DD (기본 3년 전)"},
+                "until": {"type": "string", "maxLength": 10, "default": "", "description": "YYYY-MM-DD (기본 오늘)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: certificates.cert_history(kind=a.get("kind", "electronic"), since=a.get("since", ""), until=a.get("until", "")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_cert_download",
+        summary="발급된 전자증명서 PDF 내려받기 (유효기간 안, 마이스누, 본인 모드)",
+        description="`mysnu_cert_history`가 준 전자증명서 `id`로, 발급이 끝났고 유효기간(발급 후 30일) 안인 원본 전자증명서 PDF를 격리된 다운로드 폴더에 저장하고 경로를 돌려줍니다. 유효기간이 지난 증명서는 학교가 내려받기를 막아 두므로 받지 않습니다. 전자서명이 들어 있는 원본이라 내용을 고치면 진본 확인이 깨집니다.",
+        schema={
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string", "maxLength": 30, "description": "`mysnu_cert_history` 항목의 id"}},
+            "additionalProperties": False,
+        },
+        handler=lambda a: certificates.cert_download(a["id"]),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_cert_issue",
+        summary="전자증명서 발급 신청 (무료, 국문·영문 부수, 기본은 미리 보기, 전체 모드)",
+        description="마이스누 전자증명서 발급 화면과 같은 순서(신청 목록 비우기 → 담기 → 신청)로 전자증명서를 신청합니다. `certs`는 `[{\"code\": \"03\", \"korean\": 1, \"english\": 0}]`처럼 `mysnu_cert_list`의 코드와 국문·영문 부수(각 0~5부)입니다. 영문이 있으면 사용처 `purpose`(목록의 코드)가 필요하고, 등록금납부확인서처럼 연도를 고르는 증명서는 `options`에 해당 `optVal` 값을 줍니다(없으면 선택지를 돌려줌). 석차 표시 같은 출력 옵션도 `options`로 넘길 수 있습니다. 전자증명서는 무료이며, 수수료가 붙은 증명서는 신청하지 않습니다. 기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 신청한 뒤 발급 내역에서 새 항목을 확인합니다. 신청 뒤 `mysnu_cert_download`로 PDF를 받습니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 신청으로는 아직 확인하지 않았습니다(`request_verified=false`).",
+        schema={
+            "type": "object",
+            "required": ["certs"],
+            "properties": {
+                "certs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {
+                        "type": "object",
+                        "required": ["code"],
+                        "properties": {
+                            "code": {"type": "string", "maxLength": 4},
+                            "korean": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
+                            "english": {"type": "integer", "minimum": 0, "maximum": 5, "default": 0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "identity": {"type": "integer", "minimum": 0, "maximum": 9, "default": 0},
+                "purpose": {"type": "string", "enum": [""] + list(certificates.PURPOSES), "default": "", "description": "영문 증명서 사용처 코드"},
+                "options": {
+                    "type": "object",
+                    "maxProperties": 17,
+                    "additionalProperties": {"type": "string", "maxLength": 80},
+                    "description": "학교 화면 옵션 값 (`optVal1`~`optVal16`), 예: {\"optVal4\": \"2025\"}",
+                },
+                "execute": {"type": "boolean", "default": False, "description": "true면 실제로 신청 (기본 false = 미리 보기)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: certificates.cert_issue(
+            a["certs"], identity=a.get("identity", 0), purpose=a.get("purpose", ""), options=a.get("options") or {}, execute=a.get("execute", False)
+        ),
+        read_only=False,
+        destructive=False,
         access_tier="full",
     ),
 ]

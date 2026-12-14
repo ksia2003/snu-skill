@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, dept_notices, etl, library, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan
+from . import auth, campus, certificates, dept_notices, etl, library, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan, tuition
 
 
 def _ensure_utf8_streams() -> None:
@@ -1302,6 +1302,204 @@ def build_parser() -> argparse.ArgumentParser:
             print(f"※ {n}")
 
     sp_myr.set_defaults(func=lambda a: _emit(mysnu.mysnu_record(), a.json, _fmt_myr))
+
+    sp_myt = my_sub.add_parser("tuition", help="등록금 고지서: 낼 돈·장학금 감면·가상계좌·납부 상태·분납 가능 여부·학기별 납부 내역")
+    sp_myt.add_argument("--year", type=int, default=0, help="학년도 (없으면 지금 등록 학기)")
+    sp_myt.add_argument("--term", default="", choices=["", "1", "2", "여름", "겨울"])
+    sp_myt.add_argument("--no-history", action="store_true", help="학기별 납부 내역은 빼고")
+    sp_myt.add_argument("--json", action="store_true")
+
+    def _won(v: Any) -> str:
+        return f"{v:,}원" if isinstance(v, int) else "-"
+
+    def _fmt_myt(d: dict[str, Any]) -> None:
+        print(f"[등록금] {d.get('term', '')}" + (f" ({d['registration_kind']})" if d.get("registration_kind") else ""))
+        if not d.get("has_bill"):
+            print(d.get("message") or "고지서가 없어.")
+        else:
+            amts = d.get("amounts") or {}
+            tot = amts.get("total") or {}
+            print(f"- 낼 돈: {_won(d.get('to_pay'))} (고지 {_won(tot.get('charged'))}, 장학 감면 {_won(tot.get('scholarship'))}, 이미 낸 돈 {_won(tot.get('already_received'))})")
+            union = amts.get("student_union_fee_optional") or {}
+            if union.get("to_pay") or union.get("charged"):
+                print(f"- 학생회비(선택 납부): {_won(union.get('to_pay', union.get('charged')))}")
+            for va in d.get("virtual_accounts") or []:
+                print(f"- 가상계좌: {va.get('bank', '')} {va.get('account', '')}")
+        for c in d.get("seasonal_courses") or []:
+            print(f"- 계절학기 과목: {c}")
+        site = d.get("site") or {}
+        for k, label in (("payment_period", "납부 기간"), ("print_period", "고지서 출력 기간")):
+            if site.get(k):
+                print(f"- {label}: {site[k]}")
+        for n in site.get("notes") or []:
+            print(f"- 학교 화면: {n}")
+        ps = d.get("payment_status") or {}
+        if ps:
+            paid = f", {ps['paid_on']} 납부" if ps.get("paid_on") else ""
+            print(f"- 납부 상태: {ps.get('status', '-')}{paid}")
+        inst = d.get("installment") or {}
+        if inst:
+            if inst.get("applied"):
+                print(f"- 분납: 신청함 ({inst.get('parts') or '?'}회)")
+            elif inst.get("can_apply"):
+                print(f"- 분납: 신청할 수 있어 ({inst.get('parts') or '?'}회)")
+            elif inst.get("why_not"):
+                print(f"- 분납: 안 돼 ({inst['why_not']})")
+        hist = d.get("history") or []
+        if hist:
+            print("[학기별 납부 내역]")
+            for h in hist:
+                paid = f", {h['paid_on']} 납부" if h.get("paid_on") else ""
+                print(f"- {h.get('term', '')}: {h.get('status', '')} 낼 돈 {_won(h.get('to_pay'))}, 낸 돈 {_won(h.get('received'))}{paid}")
+        for n in d.get("notes") or []:
+            print(f"※ {n}")
+        for e in d.get("partial_errors") or []:
+            print(f"! 일부를 못 읽었어: {e}")
+
+    sp_myt.set_defaults(
+        func=lambda a: _emit(
+            tuition.tuition_bill(year=a.year, term=a.term, include_history=not a.no_history), a.json, _fmt_myt
+        )
+    )
+
+    sp_myi = my_sub.add_parser(
+        "installment", help="등록금 분납 신청·취소 (지금 등록 학기, 기본 미리 보기, --execute 로 실제 전송)"
+    )
+    sp_myi.add_argument("action", choices=["apply", "cancel"])
+    sp_myi.add_argument("--reason", default="", help="분납 신청 사유")
+    sp_myi.add_argument("--guardian-consent", action="store_true", help="보호자 동의를 받았음")
+    sp_myi.add_argument("--execute", action="store_true", help="실제로 보냄 (없으면 미리 보기)")
+    sp_myi.add_argument("--json", action="store_true")
+
+    def _fmt_myi(d: dict[str, Any]) -> None:
+        label = "분납 신청" if d.get("action") == "apply" else "분납 신청 취소"
+        print(f"[{label}] {d.get('term', '')}: {d.get('status', '')}")
+        for p_ in d.get("plan") or []:
+            print(f"- {p_['part']}회차: {_won(p_.get('amount'))}")
+        if d.get("message"):
+            print(d["message"])
+
+    sp_myi.set_defaults(
+        func=lambda a: _emit(
+            tuition.tuition_installment(a.action, reason=a.reason, guardian_consent=a.guardian_consent, execute=a.execute),
+            a.json,
+            _fmt_myi,
+        )
+    )
+
+    sp_myc = my_sub.add_parser("cert", help="전자증명서: 발급 가능 목록·발급 내역·PDF 받기·발급 신청")
+    cert_sub = sp_myc.add_subparsers(dest="cert_action", required=True)
+
+    sp_cl = cert_sub.add_parser("list", help="지금 전자 발급할 수 있는 증명서와 수수료·옵션")
+    sp_cl.add_argument("--identity", type=int, default=0, help="신분 번호 (학적이 여럿일 때)")
+    sp_cl.add_argument("--json", action="store_true")
+
+    def _fmt_cl(d: dict[str, Any]) -> None:
+        for i, ident in enumerate(d.get("identities") or []):
+            print(f"[신분 {i}] {ident.get('label', '')}")
+        print("발급 가능" if d.get("can_issue") else "지금은 발급이 막혀 있어")
+        for b in d.get("blocked_reasons") or []:
+            print(f"! {b}")
+        for c in d.get("certificates") or []:
+            lang = "국문" + ("·영문" if c.get("english") else "")
+            fee = "무료" if not (c.get("fee_korean") or c.get("fee_english")) else f"국문 {_won(c.get('fee_korean'))}, 영문 {_won(c.get('fee_english'))}"
+            extra = "" if c.get("issue_here", True) else " (이 도구로는 신청 안 됨)"
+            print(f"- {c.get('code')} {c.get('name')}: {lang}, {fee}{extra}")
+            if c.get("year_choices"):
+                print("  연도 선택지: " + ", ".join(f"{x['value']}({x['name']})" for x in c["year_choices"][:6]) + (" …" if len(c["year_choices"]) > 6 else ""))
+        for n in d.get("notes") or []:
+            print(f"※ {n}")
+
+    sp_cl.set_defaults(func=lambda a: _emit(certificates.cert_list(identity=a.identity), a.json, _fmt_cl))
+
+    sp_ch = cert_sub.add_parser("history", help="증명서 신청·발급 내역 (전자증명서는 유효기간·내려받기 가능 여부)")
+    sp_ch.add_argument("--kind", default="electronic", choices=["electronic", "internet", "postal"])
+    sp_ch.add_argument("--since", default="", help="YYYY-MM-DD (기본 3년 전)")
+    sp_ch.add_argument("--until", default="", help="YYYY-MM-DD (기본 오늘)")
+    sp_ch.add_argument("--json", action="store_true")
+
+    def _fmt_ch(d: dict[str, Any]) -> None:
+        print(f"[증명서 내역] {d.get('since')} ~ {d.get('until')}, {d.get('count', 0)}건")
+        for it in d.get("items") or []:
+            valid = ""
+            if "valid" in it:
+                valid = f", {it.get('valid_until', '')}까지 유효" if it.get("valid") else ", 유효기간 지남"
+            dl = " [받기 가능]" if it.get("downloadable") else ""
+            print(f"- {it.get('id')} {it.get('certificate', '')} {it.get('language', '')} {it.get('copies', '')}부, {it.get('applied_on', '')} 신청, {it.get('status', '')}{valid}{dl}")
+        for n in d.get("notes") or []:
+            print(f"※ {n}")
+
+    sp_ch.set_defaults(
+        func=lambda a: _emit(certificates.cert_history(kind=a.kind, since=a.since, until=a.until), a.json, _fmt_ch)
+    )
+
+    sp_cd = cert_sub.add_parser("download", help="발급된 전자증명서 PDF 받기 (유효기간 안)")
+    sp_cd.add_argument("id", help="history 의 id")
+    sp_cd.add_argument("--out", default="", help="저장할 .pdf 경로")
+    sp_cd.add_argument("--json", action="store_true")
+    sp_cd.set_defaults(
+        func=lambda a: _emit(
+            certificates.cert_download(a.id, out_path=a.out),
+            a.json,
+            lambda d: print(f"저장했어: {d.get('path')} ({d.get('certificate', '')}, {d.get('valid_until', '')}까지 유효)"),
+        )
+    )
+
+    sp_ci = cert_sub.add_parser(
+        "issue", help="전자증명서 발급 신청 (무료, 기본 미리 보기, --execute 로 실제 신청)"
+    )
+    sp_ci.add_argument("certs", nargs="+", help="코드[:국문부수[:영문부수]], 예: 03 또는 22:1:1")
+    sp_ci.add_argument("--identity", type=int, default=0)
+    sp_ci.add_argument("--purpose", default="", choices=[""] + list(certificates.PURPOSES), help="영문 증명서 사용처 코드")
+    sp_ci.add_argument("--opt", action="append", default=[], help="학교 화면 옵션, 예: optVal4=2025 (여러 번)")
+    sp_ci.add_argument("--execute", action="store_true", help="실제로 신청 (없으면 미리 보기)")
+    sp_ci.add_argument("--json", action="store_true")
+
+    def _parse_cert_args(items: list[str]) -> list[dict[str, Any]]:
+        out = []
+        for it in items:
+            parts = it.split(":")
+            if len(parts) > 3 or not all(x.strip() for x in parts):
+                raise security.InputValidationError(f"증명서는 코드[:국문부수[:영문부수]] 모양으로 줘: {it!r}")
+            try:
+                kor = int(parts[1]) if len(parts) > 1 else 1
+                eng = int(parts[2]) if len(parts) > 2 else 0
+            except ValueError as exc:
+                raise security.InputValidationError(f"부수는 숫자로 줘: {it!r}") from exc
+            out.append({"code": parts[0].strip(), "korean": kor, "english": eng})
+        return out
+
+    def _parse_opts(items: list[str]) -> dict[str, str]:
+        out = {}
+        for it in items:
+            k, sep, v = it.partition("=")
+            if not sep:
+                raise security.InputValidationError(f"옵션은 이름=값 모양으로 줘: {it!r}")
+            out[k.strip()] = v.strip()
+        return out
+
+    def _fmt_ci(d: dict[str, Any]) -> None:
+        for c in d.get("certificates") or []:
+            print(f"- {c.get('code')} {c.get('name')}: 국문 {c.get('korean')}부, 영문 {c.get('english')}부")
+        if d.get("purpose"):
+            print(f"- 영문 사용처: {d['purpose']}")
+        print(f"상태: {d.get('status', '')}")
+        for pr in d.get("problems") or []:
+            print(f"! {pr}")
+        for it in d.get("new_items") or []:
+            print(f"- 새 발급: {it.get('id')} {it.get('certificate', '')} ({it.get('status', '')})")
+        if d.get("message"):
+            print(d["message"])
+
+    sp_ci.set_defaults(
+        func=lambda a: _emit(
+            certificates.cert_issue(
+                _parse_cert_args(a.certs), identity=a.identity, purpose=a.purpose, options=_parse_opts(a.opt), execute=a.execute
+            ),
+            a.json,
+            _fmt_ci,
+        )
+    )
 
     # 7. snu sugang
     p_sug = top.add_parser("sugang", help="서울대 수강편람 강좌 검색·강의계획서·실시간 여석·첨부 계획서 열람")

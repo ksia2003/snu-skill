@@ -44,8 +44,19 @@ the screen structure first. Act features are on the same list.
    (read from the site's scripts, marked unverified), and a live send during
    the registration period. 계절학기 courses come from the same catalog
    search with `--semester summer|winter`.
-5. Electronic certificates, tuition bill, and enrollment-change
-   (leave/return/major) and scholarship applications.
+5. Electronic certificates and tuition bill: done (`snu mysnu tuition`,
+   `installment`, `cert list|history|download|issue`). Tuition amounts,
+   scholarship reductions, own virtual accounts, payment status and history,
+   installment plan apply/cancel (preview by default, full mode only);
+   certificate list with fees and options, history with validity, PDF
+   download of valid e-certificates, and free e-certificate applications
+   (preview by default, full mode only). Payment itself stays a bank
+   transfer. Still open: a live send of an installment application and of a
+   certificate application (request shapes read from the site's scripts),
+   the seasonal bill's field names, postal certificate applications, the
+   OZ-printed internet certificates and bill PDF, and the 교육비납입증명서
+   confirmation step.
+6. Enrollment-change (leave/return/major) and scholarship applications.
 
 Later: library seat and study room booking, eTL assignment submission and
 quizzes, course evaluations, career and extracurricular programs,

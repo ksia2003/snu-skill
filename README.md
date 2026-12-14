@@ -115,4 +115,4 @@ python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr pe
   python3 scripts/snu serve --show-token
   python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
   ```
-  - Access modes: `public` (19 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (38 read/download/view tools), `full` (all 44 tools). See [references/connectors.md](references/connectors.md) for details.
+  - Access modes: `public` (19 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (42 read/download/view tools), `full` (all 50 tools). See [references/connectors.md](references/connectors.md) for details.
