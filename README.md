@@ -80,3 +80,34 @@ python3 scripts/snu auth etl-token     # 선택: eTL(myetl.snu.ac.kr) 개인 액
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## 5. Quick Start (English)
+
+`snu-skill` is a zero-dependency (`Python >= 3.10` standard library only) Seoul National University CLI skill, local `stdio` MCP server, and remote Web AI Connector (Streamable HTTP MCP `/mcp` + OpenAPI 3.1 `/openapi.json`). All session cookies, tokens, and downloaded documents are isolated outside the repository in OS-native private user data directories (`~/.local/share/snu`, `~/Library/Application Support/snu`, `%LOCALAPPDATA%\snu`).
+
+### Install & Authenticate
+
+```bash
+git clone <REPO_URL> snu-skill
+cd snu-skill
+python3 install.py                     # Windows: python install.py
+python3 scripts/snu auth login         # Sign in via your local Chrome/Edge browser (SNU SSO)
+python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr personal access token
+```
+
+### Core Modules (32 Unified CLI / MCP / OpenAPI Tools)
+- **`snu library`**: Search SNU Central Library books, ebooks, articles, theses, course reserves, and Korean ebook platforms (`Bookcube`, `Yes24`, `Kyobo`); check live branch hours, loan status, renewals, holds, PDF downloads, TOC/keyword search (`pdf-toc`), page rendering (`pdf-view`), and web-reader batch capture (`web-view`).
+- **`snu etl`**: Browse public New eTL notices / SNUON / e-Class courses (`public`), or manage your enrolled courses (`courses`), upcoming assignment & quiz deadlines (`upcoming`, `assignments`), announcements (`notices`), weekly lecture materials (`materials`), downloads (`download`), and slide viewing (`view`).
+- **`snu portal`** *(no login required)*: Query the official SNU Academic Calendar (`calendar`), unified campus/mySNU/registration notices (`notices`), and daily menus/hours across all 14 campus cafeterias (`dining`).
+- **`snu sugang`** *(no login required for catalog/seats)*: Search SNU Course Catalog (`search`), inspect full syllabi, grading weights, AI policies, weekly schedules, and linked Central Library textbooks (`syllabus`), check real-time seat/quota/cart competition (`seats`), and download/view attached syllabus files (`download`, `view`).
+
+### Connect Desktop & Website AIs
+- **Claude Desktop / Cursor (`stdio` MCP)**: `python3 install.py --target claude-desktop` (or `--target cursor`)
+- **ChatGPT Actions / Remote MCP (`snu serve`)**:
+  ```bash
+  python3 scripts/snu serve --show-token
+  python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
+  ```
+  - Access modes: `public` (13 unauthenticated read-only tools, zero disk writes), `personal-read` (27 read/download/view tools), `full` (all 32 tools). See [references/connectors.md](references/connectors.md) for details.

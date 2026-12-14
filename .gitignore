@@ -19,11 +19,13 @@ venv/
 guest_jwt.json
 browser_state.json
 local_browser.json
-browser.lock
+local_login_browser.json
+*.lock
 connector_secret.json
 connector_token.txt
 downloads/
 views/
 chrome-profile/
+chrome-login-profile/
 .env
 .DS_Store

@@ -1,0 +1,43 @@
+# Changelog
+
+## [1.0.0] - 2026-12-14
+
+### Added
+- **Cross-Platform CI Workflow (`.github/workflows/ci.yml`)**: Automated test matrix across Ubuntu, macOS, and Windows on Python 3.10, 3.11, 3.12, and 3.13 with zero third-party packages, Python 3.10 AST syntax verification, version parity checks, and repository hygiene checks.
+- **Bilingual Quick Start (`README.md`)**: Added an English Quick Start section alongside the Korean documentation for international SNU students and researchers.
+
+## [0.4.8] - 2026-12-14
+
+### Added
+- **Campus Life & mySNU Portal (`snu portal` / `snu_core.portal`)**:
+  - `portal_calendar`: Official SNU Academic Calendar (`학년도` March–February rollover, month and keyword filters).
+  - `portal_notices`: Unified campus notices combining mySNU urgent/system notices (`my.snu.ac.kr`), SNU official general/job/bidding boards (`www.snu.ac.kr`), and course-registration notices (`sugang.snu.ac.kr`) with keyword search and full detail/attachment views.
+  - `portal_dining`: Daily breakfast/lunch/dinner menus, prices, operating hours, and peak hours across all 14 SNU Cooperative campus cafeterias (`snuco.snu.ac.kr`).
+- **Course Catalog & Real-Time Seats (`snu sugang` / `snu_core.sugang`)**:
+  - `sugang_search`: Course search by title, course code, professor, academic year, semester (`1`, `summer`, `2`, `winter`), degree (`undergrad`/`grad`), grade year, and seat availability, with automatic seasonal-to-regular semester fallback.
+  - `sugang_syllabus`: Full syllabus metadata, enrollment restrictions (`openLtRemk`), grading breakdown, generative AI policy, weekly lecture schedule, SNU Central Library textbook `record_id` linkage, and syllabus attachment links.
+  - `sugang_seats`: Real-time enrollment, quota, current-student quota, remaining seats, cart (`장바구니`) competition ratio, and section-level restrictions.
+  - `sugang_download` & `snu sugang view`: Safe streaming download of attached syllabus files (`shine.snu.ac.kr`) into `downloads/` (`0600`) with magic-byte validation and one-step PDF page rendering.
+
+### Security
+- Capped intermediate `30x` redirect response bodies (`64 KiB`) and enforced pre-connection redirect host allowlists (`SafeRedirectHandler`).
+- Added `csrftoken`, `_csrf`, `xsrf_token`, and `xsrftoken` redaction across all output channels.
+- Replaced regex HTML tag stripping with a strictly linear `O(n)` single-pass scanner (`_linear_strip_html_tags`).
+
+## [0.3.20] - 2026-12-14
+
+### Added
+- **SNU New eTL (`snu etl` / `snu_core.etl`)**:
+  - Public eTL system notices, SNUON open courses, and e-Class catalog search (`etl_public`).
+  - Enrolled courses (`etl_courses`), cross-course upcoming deadline dashboard (`etl_upcoming`), per-course assignment/quiz status (`etl_assignments`), course announcements (`etl_notices`), weekly modules & files (`etl_materials`), safe material download (`etl_download`), and one-step PDF lecture slide viewing (`snu etl view`).
+  - Optional Canvas personal access token registration via hidden prompt or stdin (`snu auth etl-token`).
+
+### Security
+- Hardened proxy-free DNS-pinned HTTPS transport, atomic dual-session commit/rollback across Primo and eTL accounts, allowlist-only HTTP request logging, and `O(n)` multi-encoding/quoted secret redaction.
+
+## [0.2.5] - 2026-12-13
+
+### Added
+- **Universal Architecture & SNU Central Library (`snu auth`, `snu library`, `snu mcp`, `snu serve`)**:
+  - CLI skill launcher (`scripts/snu`, `scripts/snu.cmd`), non-destructive multi-tool installer (`install.py`), UTF-8 `stdio` MCP server (`snu mcp`), and remote Web AI Connector (`snu serve`: Streamable HTTP `/mcp`, OpenAPI 3.1 `/openapi.json`, expiring HMAC-signed `/files/...`, and 3-tier `--access-mode public|personal-read|full`).
+  - Central Library catalog/ebook/article/thesis/course-reserve search, domestic ebook platform search (Bookcube, Yes24, Kyobo), live branch hours, facilities, loan status/renewal/holds/requests, off-campus proxy URL conversion, direct PDF download, TOC/keyword page finder (`pdf-toc`), page image/text renderer (`pdf-view`), and multi-page web-only reader capture (`web-view`).

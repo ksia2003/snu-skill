@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-and-hygiene:
+    name: Python 3.10 AST & Repository Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify Python 3.10 syntax, version parity, zero required dependencies, and clean tracked files
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -BS - <<'PY'
+          import ast, pathlib, re, subprocess, sys
+          root = pathlib.Path(".").resolve()
+          sys.path.insert(0, str(root))
+          import snu_core
+
+          pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+          m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
+          assert m_ver and m_ver.group(1) == snu_core.__version__, (
+              f"Version mismatch: pyproject={m_ver.group(1) if m_ver else None} vs __init__={snu_core.__version__}"
+          )
+          assert re.search(r"^dependencies\s*=\s*\[\s*\]", pyproject, re.M), "Required pip dependencies must remain empty"
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden_tracked = re.compile(
+              r"(?:^|/)(?:\.state|downloads|views|chrome-(?:login-)?profile|.*auth.*\.json|.*cookie.*\.json|guest_jwt\.json|browser_state\.json|local_.*browser\.json|.*\.lock|connector_secret\.json|connector_token\.txt|\.env)(?:$|/)",
+              re.I,
+          )
+          for rel in tracked:
+              if forbidden_tracked.search(rel):
+                  raise SystemExit(f"Forbidden state/secret file tracked in git: {rel}")
+
+          py_files = [root / p for p in tracked if p.endswith(".py") or p == "scripts/snu"]
+          for fp in py_files:
+              ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp), feature_version=(3, 10))
+          print(f"Verified {len(py_files)} Python files (v{snu_core.__version__})")
+          PY
+
+  test-matrix:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: syntax-and-hygiene
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run full security & protocol test suite (stdlib only)
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python -BS -m unittest discover -s tests -v
+      - name: Smoke-test CLI launcher
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python -BS scripts/snu --help
+      - name: Smoke-test Windows batch launcher
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: scripts\snu.cmd --help

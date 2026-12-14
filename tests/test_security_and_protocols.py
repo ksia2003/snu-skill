@@ -4590,6 +4590,60 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertFalse(sugang._professors_same_person("김철수 외 1명(공동강의)", "김철수 외 2명(공동강의)"))
         self.assertFalse(sugang._professors_same_person("김철수 외 1명[공동강의]", "김철수 외 2명[공동강의]"))
 
+    def test_s4_release_version_parity_ci_workflow_and_gitignore_hygiene(self) -> None:
+        """Stage 4: Verify `1.0.0` version parity, zero required pip deps, `.gitignore` secret rules, and safe CI workflow."""
+        import re as re_mod
+        import snu_core as core_pkg
+
+        pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        m_ver = re_mod.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, re_mod.M)
+        self.assertIsNotNone(m_ver)
+        assert m_ver is not None
+        self.assertEqual(m_ver.group(1), core_pkg.__version__)
+        self.assertEqual(core_pkg.__version__, "1.0.0")
+        self.assertRegex(pyproject_txt, re_mod.compile(r"^dependencies\s*=\s*\[\s*\]", re_mod.M))
+
+        gitignore_txt = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        for pat in (
+            "*auth*.json",
+            "browser_state.json",
+            "connector_secret.json",
+            "downloads/",
+            "views/",
+            "chrome-profile/",
+            "chrome-login-profile/",
+            "*.lock",
+        ):
+            self.assertIn(pat, gitignore_txt)
+
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_path.is_file())
+        ci_txt = ci_path.read_text(encoding="utf-8")
+        self.assertIn("contents: read", ci_txt)
+        for os_runner in ("ubuntu-latest", "macos-latest", "windows-latest"):
+            self.assertIn(os_runner, ci_txt)
+        for py_ver in ('"3.10"', '"3.11"', '"3.12"', '"3.13"'):
+            self.assertIn(py_ver, ci_txt)
+        # Ensure zero GitHub Actions expression interpolation (`${{ ... }}`) inside `run:` shell scripts
+        in_run_block = False
+        run_indent = 0
+        for ln in ci_txt.splitlines():
+            stripped = ln.lstrip()
+            indent = len(ln) - len(stripped)
+            if in_run_block:
+                if stripped and indent <= run_indent:
+                    in_run_block = False
+                else:
+                    self.assertNotIn("${{", ln)
+            if stripped.startswith("run:"):
+                rhs = stripped[4:].strip()
+                self.assertNotIn("${{", rhs)
+                if rhs in ("|", ">", "|-", ">-"):
+                    in_run_block = True
+                    run_indent = indent
+
+        self.assertTrue((REPO_ROOT / "CHANGELOG.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
