@@ -3,7 +3,8 @@ SNU Campus Life & Portal Module (`snu_core.portal`).
 
 Provides zero-dependency, unauthenticated public tools (`access_tier="public"`):
 1. `portal_calendar`: Official SNU Academic Calendar (`www.snu.ac.kr/academics/resources/calendar`).
-2. `portal_notices`: Unified SNU & mySNU Campus Notices (`my.snu.ac.kr` urgent/portal notices,
+2. `portal_notices`: Unified SNU & mySNU Campus Notices (`my.snu.ac.kr` urgent notices, plus a
+   title search over the whole mySNU 전체공지 board when a keyword is given,
    `www.snu.ac.kr` general/job/bidding notices with CSRFToken-backed search & detail views,
    and `sugang.snu.ac.kr` course-registration announcements).
 3. `portal_dining`: SNU Cooperative (`snuco.snu.ac.kr/foodmenu/`) daily breakfast/lunch/dinner
@@ -914,6 +915,121 @@ class _SugangNoticeDetailParser(HTMLParser):
             self.handle_data(html.unescape(f"&#{name};"))
 
 
+_MYSNU_BOARD_TOTAL_RE = re.compile(r'class="bc-s-sum"[^>]*>\s*([\d,]+)')
+MYSNU_BOARD_ID = "1"  # mySNU 전체공지 (all-campus notice board)
+
+
+class _MysnuBoardListParser(HTMLParser):
+    """Rows of the mySNU 전체공지 list (`/ctt/bb/bulletin?b=1&dm=l`).
+
+    Each post is `<ul data-name="post_list" data-url="...&p=<seq>">` with `<li class="bc-s-…">` cells.
+    Only the post number, prefix (board category), title and date are kept; the writer-name cell is
+    skipped on purpose so no staff names leave this module.
+    """
+
+    _WANTED = ("bc-s-post_seq", "bc-s-prefix", "bc-s-title", "bc-s-cre_dt")
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[dict[str, Any]] = []
+        self._row: dict[str, Any] | None = None
+        self._ul_depth = 0
+        self._cell: str = ""
+        self._li_depth = 0
+        self._buf: list[str] = []
+        self._title_attr = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "ul":
+            if self._row is not None:
+                self._ul_depth += 1
+            elif a.get("data-name") == "post_list" and a.get("data-url"):
+                seq_m = re.search(r"[?&]p=(\d+)", html.unescape(a["data-url"]))
+                if seq_m:
+                    self._row = {"seq": seq_m.group(1), "pinned": "bc-s-post-notice" in a.get("class", "")}
+                    self._ul_depth = 1
+            return
+        if self._row is None:
+            return
+        if tag == "li":
+            if self._cell:
+                self._li_depth += 1
+                return
+            cls = set(a.get("class", "").split())
+            for want in self._WANTED:
+                if want in cls:
+                    self._cell, self._li_depth, self._buf, self._title_attr = want, 1, [], ""
+                    break
+            return
+        if self._cell == "bc-s-title" and tag == "span" and a.get("title") and not self._title_attr:
+            self._title_attr = a["title"]
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._row is None:
+            return
+        if tag == "li" and self._cell:
+            self._li_depth -= 1
+            if self._li_depth <= 0:
+                text = _clean_line("".join(self._buf))
+                if self._cell == "bc-s-title":
+                    text = _clean_line(self._title_attr) or text
+                self._row[self._cell] = text
+                self._cell = ""
+            return
+        if tag == "ul":
+            self._ul_depth -= 1
+            if self._ul_depth <= 0:
+                row, self._row = self._row, None
+                title = str(row.get("bc-s-title") or "")
+                if not title:
+                    return
+                seq = row["seq"]
+                prefix = str(row.get("bc-s-prefix") or "")
+                self.items.append(
+                    {
+                        "notice_id": f"mysnu:{seq}",
+                        "raw_id": seq,
+                        "category": "mysnu",
+                        "category_label": "마이스누공지",
+                        "board_prefix": prefix,
+                        "title": title,
+                        "created_at": _normalize_notice_date(str(row.get("bc-s-cre_dt") or "")),
+                        "is_pinned": bool(row.get("pinned")),
+                        "url": f"{MYSNU_BASE}/ctt/bb/bulletin?b={MYSNU_BOARD_ID}&p={seq}&dm=pr",
+                    }
+                )
+
+    def handle_data(self, data: str) -> None:
+        if self._row is not None and self._cell:
+            self._buf.append(data)
+
+
+def _fetch_mysnu_board_notices(*, query: str, page: int = 1, page_size: int = 20) -> tuple[list[dict[str, Any]], int | None]:
+    """Title search on the mySNU 전체공지 board (no login). Returns (rows newest first, site-wide hit count)."""
+    params = {
+        "b": MYSNU_BOARD_ID,
+        "ls": str(page_size),
+        "ln": str(page),
+        "dm": "l",
+        "sc": "title",
+        "sw": query,
+    }
+    raw, _, _ = _http_fetch(
+        f"{MYSNU_BASE}/ctt/bb/bulletin?{urllib.parse.urlencode(params)}",
+        allowed_hosts={"my.snu.ac.kr"},
+    )
+    text = raw.decode("utf-8", "replace")
+    parser = _MysnuBoardListParser()
+    parser.feed(text)
+    parser.close()
+    total_m = _MYSNU_BOARD_TOTAL_RE.search(text)
+    total = int(total_m.group(1).replace(",", "")) if total_m else None
+    # A search result page lists pinned posts by their own number; show everything newest first.
+    rows = sorted(parser.items, key=lambda it: str(it.get("created_at") or ""), reverse=True)
+    return rows, total
+
+
 def _fetch_mysnu_notices(*, query: str = "") -> list[dict[str, Any]]:
     raw, _, _ = _http_fetch(
         f"{MYSNU_BASE}/sp/login/noti/view",
@@ -1184,10 +1300,20 @@ def portal_notices(
 
     items: list[dict[str, Any]] = []
     partial_errors: list[dict[str, str]] = []
+    board_total: list[int | None] = []
+
+    def _mysnu_source(page_size: int = 20) -> list[dict[str, Any]]:
+        # With a keyword, search the whole mySNU 전체공지 board (title search, newest first);
+        # without one, keep the short urgent/maintenance list from the login page.
+        if not q_clean:
+            return _fetch_mysnu_notices()
+        rows, total = _fetch_mysnu_board_notices(query=q_clean, page=page, page_size=page_size)
+        board_total.append(total)
+        return rows
 
     if cat == "all":
         sources: list[tuple[str, Any]] = [
-            ("mysnu", lambda: _fetch_mysnu_notices(query=q_clean)),
+            ("mysnu", _mysnu_source),
             ("general", lambda: _fetch_snunow_board_notices("general", query=q_clean, page=page)),
             ("sugang", lambda: _fetch_sugang_notices(query=q_clean, page=page)),
         ]
@@ -1210,7 +1336,7 @@ def portal_notices(
         if not items and partial_errors:
             raise RuntimeError(f"캠퍼스 공지 조회에 실패했어: {partial_errors[0]['error']}")
     elif cat == "mysnu":
-        items = _fetch_mysnu_notices(query=q_clean)
+        items = _mysnu_source(50 if limit > 20 else 20)
     elif cat in SNUNOW_BOARDS:
         items = _fetch_snunow_board_notices(cat, query=q_clean, page=page)
     elif cat == "sugang":
@@ -1227,6 +1353,9 @@ def portal_notices(
         "total_fetched": len(items),
         "notices": sliced,
     }
+    if board_total and board_total[0] is not None:
+        # How many titles on the whole mySNU 전체공지 board match (all pages), so callers can page on.
+        res["mysnu_board_total"] = board_total[0]
     if partial_errors:
         res["partial"] = True
         res["skipped_sources"] = partial_errors

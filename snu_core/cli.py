@@ -978,7 +978,11 @@ def build_parser() -> argparse.ArgumentParser:
         for idx, it in enumerate(d["notices"], 1):
             pin = "[공지] " if it.get("is_pinned") else ""
             dt_s = f" ({it['created_at']})" if it.get("created_at") else ""
-            print(f"{idx}. [{it['category_label']}] {pin}{it['title']}{dt_s} — ID: {it['notice_id']}")
+            label = it["category_label"] + (f"·{it['board_prefix']}" if it.get("board_prefix") else "")
+            print(f"{idx}. [{label}] {pin}{it['title']}{dt_s} — ID: {it['notice_id']}")
+        board_total = d.get("mysnu_board_total")
+        if isinstance(board_total, int) and d.get("query"):
+            print(f"(마이스누 전체공지에서 제목에 '{d['query']}'이(가) 들어간 글은 모두 {board_total}건이야.)")
 
     sp_pnot.set_defaults(
         func=lambda a: _emit(

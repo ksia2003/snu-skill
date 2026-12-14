@@ -677,7 +677,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="portal_notices",
         summary="서울대·마이스누 포털·수강신청 공지사항 통합 조회 및 본문 열람 (비로그인)",
-        description="마이스누 포털 긴급·작업 공지(`mysnu`), 학교 대표 일반·채용·입찰 공지(`general`·`jobs`·`bidding`), 수강신청 시스템 공지(`sugang`) 목록을 검색하거나 특정 `notice_id`(예: `general:179510`, `mysnu:27083`, `sugang:6551`)의 상세 본문과 첨부 링크를 조회합니다.",
+        description="마이스누 공지(`mysnu`: 검색어가 없으면 긴급·작업 공지, 검색어가 있으면 마이스누 전체공지 게시판 전체를 제목으로 검색해 최신순으로 주고 `mysnu_board_total`에 전체 건수를 담음), 학교 대표 일반·채용·입찰 공지(`general`·`jobs`·`bidding`), 수강신청 시스템 공지(`sugang`) 목록을 검색하거나 특정 `notice_id`(예: `general:179510`, `mysnu:27083`, `sugang:6551`)의 상세 본문과 첨부 링크를 조회합니다.",
         schema={
             "type": "object",
             "properties": {
