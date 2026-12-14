@@ -1046,19 +1046,30 @@ def sugang_syllabus(
         raise security.InputValidationError(
             f"{open_year}학년도 {sem_label}에서 `{sbjt_cd}({lt_no})` 강좌 상세 정보를 찾지 못했어."
         )
-    if (professor or "").strip():
-        actual_prof_01 = _clean_line(str(tab01.get("profNm") or (search_row or {}).get("professor") or ""))
-        if not _professor_matches(professor, actual_prof_01):
-            raise security.InputValidationError(
-                f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 강좌 담당교수('{actual_prof_01 or '미정'}')가 "
-                f"지정한 교수명('{professor.strip()}')과 일치하지 않아."
-            )
+    prof_req = (professor or "").strip()
+    tab01_prof = _clean_line(str(tab01.get("profNm") or ""))
+    if prof_req and tab01_prof and not _professor_matches(prof_req, tab01_prof):
+        raise security.InputValidationError(
+            f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 강좌 담당교수('{tab01_prof}')가 "
+            f"지정한 교수명('{prof_req}')과 일치하지 않아."
+        )
 
     j107 = _sugang_post_json("/sugang/cc/cc107ajax.action", ajax_form)
     tab02 = j107.get("LISTTAB02") if isinstance(j107.get("LISTTAB02"), dict) else {}
 
     j103 = _sugang_post_json("/sugang/cc/cc103ajax.action", ajax_form)
     tab03 = j103.get("LISTTAB03") if isinstance(j103.get("LISTTAB03"), dict) else {}
+    tab03_prof = _clean_line(str(tab03.get("profNm") or ""))
+    final_prof = tab01_prof or tab03_prof or _clean_line(str((search_row or {}).get("professor") or ""))
+    if prof_req:
+        if not _professor_matches(prof_req, final_prof) or (
+            tab03_prof and not _professor_matches(prof_req, tab03_prof)
+        ):
+            shown_prof = tab03_prof if (tab03_prof and not _professor_matches(prof_req, tab03_prof)) else final_prof
+            raise security.InputValidationError(
+                f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 강좌 담당교수('{shown_prof or '미정'}')가 "
+                f"지정한 교수명('{prof_req}')과 일치하지 않아."
+            )
     plan_list = j103.get("LISTTAB03_LIST_PLAN")
     plan0 = plan_list[0] if isinstance(plan_list, list) and plan_list and isinstance(plan_list[0], dict) else {}
     scor = j101.get("SCOR") if isinstance(j101.get("SCOR"), dict) else {}
@@ -1112,7 +1123,7 @@ def sugang_syllabus(
         "evaluation_method": _clean_line(str(tab03.get("mrksRelevalYnNm") or "")),
         "language": _clean_line(str(tab01.get("lsnProgLang") or "")),
         "lesson_type": _clean_line(str(tab01.get("lsnProgType") or "")),
-        "professor": _clean_line(str(tab01.get("profNm") or tab03.get("profNm") or "")),
+        "professor": final_prof,
         "professor_position": _clean_line(str(tab03.get("wkgdNm") or "")),
         "professor_emails": dedup_emails,
         "schedule": lt_times or ([search_row["schedule"]] if (search_row and search_row.get("schedule")) else []),
@@ -1213,6 +1224,9 @@ def sugang_seats(
         restrictions: str | None = None
         restrictions_available = False
         classrooms: list[str] = []
+        row_prof = _clean_line(str(r.get("professor") or ""))
+        effective_prof = row_prof
+        skip_section = False
         try:
             j101 = _sugang_post_json(
                 "/sugang/cc/cc101ajax.action",
@@ -1228,26 +1242,43 @@ def sugang_seats(
             )
             tab01 = j101.get("LISTTAB01") if isinstance(j101.get("LISTTAB01"), dict) else {}
             if tab01:
-                restrictions = _clean_multiline(tab01.get("openLtRemk"))
-                restrictions_available = True
-                classrooms = list(
-                    dict.fromkeys(
-                        _clean_line(str(x))
-                        for x in (j101.get("ltRoom") if isinstance(j101.get("ltRoom"), list) else [])
-                        if str(x).strip()
+                detail_prof = _clean_line(str(tab01.get("profNm") or ""))
+                if prof_filter and detail_prof and not _professor_matches(prof_filter, detail_prof):
+                    skip_section = True
+                elif (
+                    row_prof
+                    and detail_prof
+                    and not _professor_matches(row_prof, detail_prof)
+                    and not _professor_matches(detail_prof, row_prof)
+                ):
+                    # Refuse to merge enrollment restrictions from a conflicting instructor record.
+                    detail_errors += 1
+                else:
+                    if not effective_prof and detail_prof:
+                        effective_prof = detail_prof
+                    restrictions = _clean_multiline(tab01.get("openLtRemk"))
+                    restrictions_available = True
+                    classrooms = list(
+                        dict.fromkeys(
+                            _clean_line(str(x))
+                            for x in (j101.get("ltRoom") if isinstance(j101.get("ltRoom"), list) else [])
+                            if str(x).strip()
+                        )
                     )
-                )
             else:
                 detail_errors += 1
         except Exception:
             detail_errors += 1
+
+        if skip_section:
+            continue
 
         sections_out.append(
             {
                 "course_code": r["course_code"],
                 "section": r["section"],
                 "title": r["title"],
-                "professor": r["professor"],
+                "professor": effective_prof,
                 "department": r["department"],
                 "degree": r["degree"],
                 "classification": r["classification"],
@@ -1266,6 +1297,13 @@ def sugang_seats(
                 "restrictions": restrictions,
                 "restrictions_available": restrictions_available,
             }
+        )
+
+    if not sections_out:
+        raise security.InputValidationError(
+            f"{open_year}학년도 {srch['semester_label']}에서 '{raw}'"
+            + (f" (교수명: '{prof_filter}')" if prof_filter else "")
+            + " 조건과 일치하는 개설 분반을 찾지 못했어."
         )
 
     res_out: dict[str, Any] = {

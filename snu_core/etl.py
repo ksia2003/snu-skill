@@ -143,9 +143,12 @@ def _linear_strip_html_tags(s: str) -> str:
         is_close = nxt == "/"
         name_start = lt + 2 if is_close else lt + 1
         name_end = name_start
-        while name_end < tag_end and s[name_end].isascii() and s[name_end].isalnum():
+        while name_end < tag_end and s[name_end].isascii() and (
+            s[name_end].isalnum() or s[name_end] in ("-", ":", "_")
+        ):
             name_end += 1
-        tag_name = s[name_start:name_end].lower()
+        has_tag_boundary = name_end == tag_end or s[name_end].isspace() or s[name_end] == "/"
+        tag_name = s[name_start:name_end].lower() if has_tag_boundary else ""
 
         # In HTML5, `<script>` and `<style>` are raw-text elements (never self-closing via trailing `/`,
         # e.g. `<style data-path=/assets/>...</style>`).

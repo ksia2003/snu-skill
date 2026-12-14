@@ -4019,6 +4019,80 @@ class SecurityAndProtocolTests(unittest.TestCase):
             "앞\n뒤",
         )
 
+    def test_s3_r3_m07_final_professor_consistency_across_tab01_tab03_and_seats(self) -> None:
+        """Stage 3 Round 3 M-07: Validate final `course['professor']` (`LISTTAB03`) and prevent cross-instructor `sugang_seats` merge."""
+        srch_row = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "인공지능",
+                    "professor": "테스트교수",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "화(15:30~16:45)",
+                    "enrolled": 63,
+                    "quota": 80,
+                    "current_student_quota": 80,
+                    "remaining_seats": 17,
+                    "total_enrolled": 70,
+                    "cart_count": 111,
+                    "competition_ratio": 1.39,
+                    "is_full": False,
+                    "flags": [],
+                }
+            ],
+        }
+
+        def _tab01_blank_tab03_other(path: str, form: dict):
+            if "cc101ajax" in path:
+                return {"LISTTAB01": {"sbjtCd": "4190.408", "ltNo": "001", "sbjtNm": "인공지능", "profNm": ""}}
+            if "cc107ajax" in path:
+                return {"LISTTAB02": {}}
+            return {"LISTTAB03": {"profNm": "다른교수"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=srch_row),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_tab01_blank_tab03_other),
+        ):
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_syllabus("4190.408", professor="테스트교수")
+
+        # In `sugang_seats`: detail professor mismatch excludes section when `professor` filter is set,
+        # and marks `partial=True` / `restrictions_available=False` instead of merging when no filter is set.
+        def _tab01_conflicting_prof(path: str, form: dict):
+            return {"ltRoom": ["999-101"], "LISTTAB01": {"profNm": "다른교수", "openLtRemk": "다른교수 제한"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=srch_row),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_tab01_conflicting_prof),
+        ):
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_seats("4190.408", professor="테스트교수")
+
+            st_conflict = sugang.sugang_seats("4190.408")
+            self.assertTrue(st_conflict["partial"])
+            self.assertFalse(st_conflict["sections"][0]["restrictions_available"])
+            self.assertIsNone(st_conflict["sections"][0]["restrictions"])
+
+    def test_s3_r3_l01_custom_hyphenated_html_tags_preserve_body(self) -> None:
+        """Stage 3 Round 3 R3-L-01: Custom tags like `<style-card>` and `<script-card>` never eat body up to `</style>`."""
+        self.assertEqual(
+            etl.strip_html("<style-card data-path=/assets/>본문</style-card><style>숨김</style>뒤"),
+            "본문 뒤",
+        )
+        self.assertEqual(
+            etl.strip_html("<script-card data-path=/js/>앞본문</script-card><script>숨김()</script>끝"),
+            "앞본문 끝",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
