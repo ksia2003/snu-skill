@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.1] - 2026-12-14
+
+### Fixed
+- **Academic Calendar Month Headings (`snu portal calendar`)**: January and February headings no longer repeat the year (`2027년 2027년 1월` → `2027년 1월`); the SNU site already includes the year in those month labels.
+- **Course Catalog Single-Line Fields (`snu sugang syllabus` / `sugang_syllabus`)**: HTML line breaks (`<br>`, including escaped `&lt;br&gt;`) in fields such as the grading scale are now turned into spaces instead of being shown raw in text and JSON output.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

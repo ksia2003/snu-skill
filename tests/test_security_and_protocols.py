@@ -4627,7 +4627,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertIsNotNone(m_ver)
         assert m_ver is not None
         self.assertEqual(m_ver.group(1), core_pkg.__version__)
-        self.assertEqual(core_pkg.__version__, "1.0.0")
+        self.assertEqual(core_pkg.__version__, "1.0.1")
         self.assertRegex(pyproject_txt, re_mod.compile(r"^dependencies\s*=\s*\[\s*\]", re_mod.M))
 
         gitignore_txt = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
