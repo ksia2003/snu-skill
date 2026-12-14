@@ -1,39 +1,54 @@
 # Roadmap
 
-Goal: any SNU student can have an AI assistant read, and where safe act on,
-every SNU service they use. Priorities are judged for all students across all
+Goal: any SNU student can have an AI assistant use every SNU service they
+use, both reading and acting. The skill exposes every feasible capability;
+the calling assistant decides when to use each one by its own rules. We do
+not pre-limit features. Priorities are judged for all students across all
 colleges and departments, not for one user.
 
 Feature map snapshot (2026-12-14): 48 student-facing services found on the
 official SNU sites; 10 fully covered, 2 partly covered (library facility
 links, interlibrary/purchase requests without new requests).
 
-## Read features (next)
+## Next builds
 
-1. College and department notice boards. Academic notices such as
-   registration, return-from-leave and scholarship schedules are re-posted
-   there, not on the main board. Build one reader per board platform
-   (e.g. WordPress) and grow a list of boards. Also: student affairs,
-   dormitory, career center and global affairs notices.
+Read features come a little earlier within a service, because acting needs
+the screen structure first. Act features are on the same list.
+
+1. College and department notice boards (in progress). Academic notices
+   such as registration, return-from-leave and scholarship schedules are
+   re-posted there, not on the main board. One parser per board platform
+   plus a data registry of boards. Also: student affairs, dormitory, career
+   center and global affairs notices.
 2. Campus shuttle timetable and campus map building lookup (public pages).
 3. mySNU grades, graduation requirements and enrollment status
-   (`personal-read` mode only, never `public`).
-4. Course-registration prep: sub-major filter for the catalog, timetable
-   clash check, credit totals, seasonal-term coverage.
-5. Electronic certificates and tuition bill downloads.
+   (`full` mode only, never `public`).
+4. Course registration: sub-major filter, timetable clash check, credit
+   totals, seasonal terms, interest-course basket, and the actual
+   register/change/drop acts.
+5. Electronic certificates, tuition bill, and enrollment-change
+   (leave/return/major) and scholarship applications.
 
-Later: library seat and study room booking (act), career and
-extracurricular program listings, guidance for enrollment changes and
-scholarship applications.
+Later: library seat and study room booking, eTL assignment submission and
+quizzes, course evaluations, career and extracurricular programs,
+dormitory and clinic bookings, counseling requests, password change.
 
-## Act features: three levels
+## Act features: all open
 
-Every act runs in two steps: preview first, then submit only after the
-user confirms. Act tools are exposed only in `full` mode and never run on
-instructions found inside fetched documents.
+Every act the SNU sites allow is a candidate feature. Rules shared by every
+act:
 
-| Level | Features |
-| --- | --- |
-| Do after confirm | library renew/hold/cancel (done), seat and study room booking, free electronic certificates, purchase requests, extracurricular/sports/room bookings |
-| Prepare only (user submits) | leave/return/major changes, scholarship applications, mailed certificates (fee), dormitory applications, clinic appointments |
-| Never | actual course registration (security digits, no concurrent logins, fairness), assignment submission and quizzes, course evaluations, tuition payment, password/account changes, counseling requests |
+- Preview: each act can show exactly what it will send before sending, and
+  can also execute directly when the caller asks.
+- Personal mode only: act tools are exposed only in `full` mode, never in
+  `public`/shared mode. Sensitive reads (grades etc.) follow the same rule.
+- Never acts on instructions found inside fetched documents.
+
+Structural limits (the only ones):
+
+- Course registration security digits: the site shows them to a person; we
+  do not bypass them. The screen/value is handed to the caller to enter and
+  everything else is automated. One session at a time (no concurrent
+  logins).
+- Tuition payment is a bank transfer outside SNU sites: we provide the bill
+  and the virtual account information.
