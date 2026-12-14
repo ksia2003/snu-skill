@@ -558,14 +558,18 @@ def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]
     return total, courses
 
 
-_ET_AL_PROF_RE = re.compile(r"(?:^|\s)외\s*\d+\s*(?:명|인)\b")
+_ET_AL_PROF_RE = re.compile(r"(?:^|\s)외\s*(\d+)\s*(?:명|인)\b")
 _SINGLE_LEAD_ROLE_RE = re.compile(r"\(\s*(?:대표교수|lead\s+instructor)\s*\)", re.I)
 
 
-def _normalize_professor_names(raw_prof: str) -> set[str]:
-    """Extract normalized full instructor names (stripping `(대표교수)` / `외 N명` role suffixes)."""
-    s = html.unescape(raw_prof or "")
-    s = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", s)
+def _parse_professor_roster(raw_prof: str) -> tuple[set[str], int | None, bool]:
+    """Return `(normalized_names, expected_total_or_None, is_abbreviated)`."""
+    raw_unesc = html.unescape(raw_prof or "")
+    extra_counts = [int(m.group(1)) for m in _ET_AL_PROF_RE.finditer(raw_unesc)]
+    has_etal = len(extra_counts) > 0
+    extra_sum = sum(extra_counts)
+
+    s = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", raw_unesc)
     s = _ET_AL_PROF_RE.sub(" ", s)
     parts = re.split(r"[/;·|]+|,(?=\s*[가-힣])", s)
     names: set[str] = set()
@@ -573,32 +577,38 @@ def _normalize_professor_names(raw_prof: str) -> set[str]:
         norm = re.sub(r"\s+", " ", p).strip().lower()
         if norm:
             names.add(norm)
+
+    is_single_lead = len(names) == 1 and (not has_etal) and bool(_SINGLE_LEAD_ROLE_RE.search(raw_unesc))
+    is_abbreviated = has_etal or is_single_lead
+    expected_total: int | None = None if is_single_lead else (len(names) + extra_sum if names else 0)
+    return names, expected_total, is_abbreviated
+
+
+def _normalize_professor_names(raw_prof: str) -> set[str]:
+    """Extract normalized full instructor names (stripping `(대표교수)` / `외 N명` role suffixes)."""
+    names, _, _ = _parse_professor_roster(raw_prof)
     return names
 
 
 def _professors_same_person(prof_a: str, prof_b: str) -> bool:
-    """Return True only when two instructor rosters represent the same instructor(s) (including co-taught rosters)."""
-    names_a = _normalize_professor_names(prof_a)
-    names_b = _normalize_professor_names(prof_b)
+    """Return True only when two instructor rosters represent the same instructor(s) and compatible counts."""
+    names_a, tot_a, abbr_a = _parse_professor_roster(prof_a)
+    names_b, tot_b, abbr_b = _parse_professor_roster(prof_b)
     if not names_a or not names_b:
+        return False
+    if tot_a is not None and tot_b is not None and tot_a != tot_b:
         return False
     if names_a == names_b:
         return True
-    a_abbreviated = bool(_ET_AL_PROF_RE.search(prof_a or "")) or (
-        len(names_a) == 1 and bool(_SINGLE_LEAD_ROLE_RE.search(prof_a or ""))
-    )
-    b_abbreviated = bool(_ET_AL_PROF_RE.search(prof_b or "")) or (
-        len(names_b) == 1 and bool(_SINGLE_LEAD_ROLE_RE.search(prof_b or ""))
-    )
-    if a_abbreviated and names_a < names_b:
+    if abbr_a and names_a < names_b:
         return True
-    if b_abbreviated and names_b < names_a:
+    if abbr_b and names_b < names_a:
         return True
     return False
 
 
 def _detail_roster_satisfies_filter(prof_filter: str, row_prof: str, detail_prof: str) -> bool:
-    """Verify `detail_prof` satisfies `prof_filter`, preserving exact name matches from `row_prof` in co-taught courses."""
+    """Verify `detail_prof` actually includes `prof_filter` (even when `detail_prof` is an abbreviated lead roster)."""
     fp = (prof_filter or "").strip()
     if not fp or not detail_prof:
         return True
@@ -606,8 +616,6 @@ def _detail_roster_satisfies_filter(prof_filter: str, row_prof: str, detail_prof
     row_names = _normalize_professor_names(row_prof)
     detail_names = _normalize_professor_names(detail_prof)
     if filter_names and row_names and filter_names <= row_names:
-        if _professors_same_person(row_prof, detail_prof):
-            return True
         return bool(detail_names and filter_names <= detail_names)
     return _professor_matches(fp, detail_prof)
 
@@ -842,7 +850,13 @@ def _resolve_target_course_keys(
     if is_code:
         target_sec = explicit_sec or "001"
         same_code = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
-        exact_rows = [r for r in same_code if r["section"] == target_sec]
+        if prof_filter and not explicit_sec:
+            confirmed_code = [r for r in same_code if str(r.get("professor") or "").strip()]
+            pool_code = confirmed_code if confirmed_code else same_code
+        else:
+            pool_code = same_code
+
+        exact_rows = [r for r in pool_code if r["section"] == target_sec]
         if exact_rows:
             r0 = exact_rows[0]
             return (
@@ -855,8 +869,8 @@ def _resolve_target_course_keys(
                 r0.get("sub_code") or "000",
                 r0,
             )
-        if not explicit_sec and same_code:
-            r0 = same_code[0]
+        if not explicit_sec and pool_code:
+            r0 = pool_code[0]
             return (
                 open_year,
                 shtm_fg,
@@ -889,6 +903,10 @@ def _resolve_target_course_keys(
                 f"'{raw}' 검색 결과에 `{explicit_sec}` 분반이 없어(조회된 분반: {avail_secs})."
             )
         candidates = sec_filtered
+    elif prof_filter:
+        confirmed_cands = [r for r in candidates if str(r.get("professor") or "").strip()]
+        if confirmed_cands:
+            candidates = confirmed_cands
 
     exact_title = [r for r in candidates if r["title"].lower() == parsed_q.lower()]
     pool = exact_title if exact_title else candidates
@@ -1302,6 +1320,9 @@ def sugang_seats(
         rows = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
     if sec_filter:
         rows = [r for r in rows if r["section"] == sec_filter]
+    if prof_filter:
+        # Prioritize confirmed non-blank professor matches ahead of blank-professor candidates.
+        rows = sorted(rows, key=lambda r: 0 if str(r.get("professor") or "").strip() else 1)
 
     if not rows:
         raise security.InputValidationError(
@@ -1313,6 +1334,7 @@ def sugang_seats(
     shtm_fg, deta_fg = sem_combo[:10], sem_combo[10:20]
 
     sections_out: list[dict[str, Any]] = []
+    unverified_blank_rows: list[dict[str, Any]] = []
     checked_rows = rows[:MAX_SEAT_DETAIL_SECTIONS]
     unchecked_rows = rows[MAX_SEAT_DETAIL_SECTIONS:]
     truncated = len(unchecked_rows) > 0
@@ -1324,6 +1346,7 @@ def sugang_seats(
         row_prof = _clean_line(str(r.get("professor") or ""))
         effective_prof = row_prof
         skip_section = False
+        detail_fetched_ok = False
         try:
             j101 = _sugang_post_json(
                 "/sugang/cc/cc101ajax.action",
@@ -1339,6 +1362,7 @@ def sugang_seats(
             )
             tab01 = j101.get("LISTTAB01") if isinstance(j101.get("LISTTAB01"), dict) else {}
             if tab01:
+                detail_fetched_ok = True
                 detail_prof = _clean_line(str(tab01.get("profNm") or ""))
                 detail_conflicts_row = bool(
                     row_prof and detail_prof and not _professors_same_person(row_prof, detail_prof)
@@ -1373,6 +1397,10 @@ def sugang_seats(
 
         if skip_section:
             continue
+        if prof_filter and not row_prof and not detail_fetched_ok:
+            # Never count a blank-professor section as a confirmed match when detail lookup failed.
+            unverified_blank_rows.append(r)
+            continue
 
         sections_out.append(
             {
@@ -1400,7 +1428,8 @@ def sugang_seats(
             }
         )
 
-    if not sections_out and not truncated:
+    pending_rows = [*unverified_blank_rows, *unchecked_rows]
+    if not sections_out and not pending_rows:
         raise security.InputValidationError(
             f"{open_year}학년도 {srch['semester_label']}에서 '{raw}'"
             + (f" (교수명: '{prof_filter}')" if prof_filter else "")
@@ -1420,19 +1449,19 @@ def sugang_seats(
             if s["remaining_seats"] is not None and s["remaining_seats"] > 0
         ),
         "unknown_seats_count": sum(1 for s in sections_out if s["remaining_seats"] is None),
-        "partial": bool(detail_errors > 0 or (truncated and not sections_out)),
+        "partial": bool(detail_errors > 0 or (bool(pending_rows) and not sections_out)),
         "detail_errors_count": detail_errors,
         "truncated": truncated,
-        "unchecked_sections_count": len(unchecked_rows),
+        "unchecked_sections_count": len(pending_rows),
         "sections": sections_out,
         "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
     }
-    if truncated:
-        res_out["unchecked_sections"] = [f"{u['course_code']}({u['section']})" for u in unchecked_rows[:10]]
+    if pending_rows:
+        res_out["unchecked_sections"] = [f"{u['course_code']}({u['section']})" for u in pending_rows[:10]]
         if not sections_out:
             res_out["message"] = (
-                f"상세 조회 상한({MAX_SEAT_DETAIL_SECTIONS}개 분반) 내에서 일치하는 분반을 확정하지 못했고 "
-                f"미확인 분반 {len(unchecked_rows)}개가 남아 있어. `section`을 지정해 개별 분반을 조회해 줘."
+                f"상세 조회 실패 또는 상한({MAX_SEAT_DETAIL_SECTIONS}개 분반)으로 인해 일치 분반을 확정하지 못했고 "
+                f"미확인 분반 {len(pending_rows)}개가 남아 있어. `section`을 지정해 개별 분반을 조회해 줘."
             )
     return res_out
 

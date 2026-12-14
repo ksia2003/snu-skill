@@ -4357,6 +4357,157 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(res["unchecked_sections_count"], 1)
             self.assertEqual(res["unchecked_sections"], ["L0440.000600(011)"])
 
+    def test_s3_r6_m01_and_m02_abbreviated_roster_filter_inclusion_and_count_conflicts(self) -> None:
+        """Stage 3 Round 6 R6-M-01 & R6-M-02: Require filtered prof in abbreviated detail roster and reject `외 1명` vs `외 2명`."""
+        # R6-M-02: Conflicting headcounts (`외 1명` = 2 vs `외 2명` = 3 vs `김철수` = 1) must NEVER match
+        self.assertFalse(sugang._professors_same_person("김철수 외 1명", "김철수 외 2명"))
+        self.assertFalse(sugang._professors_same_person("김철수 외 1명", "김철수"))
+        self.assertTrue(sugang._professors_same_person("김철수 외 1명", "김철수 / 이진"))
+
+        # R6-M-01: Search="이진 / 김철수", filter="이진", detail="김철수 (대표교수)" (missing 이진!) -> reject
+        cotaught_srch = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "공동강의",
+                    "professor": "이진 / 김철수",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "화(15:30~16:45)",
+                    "enrolled": 40,
+                    "quota": 60,
+                    "current_student_quota": 60,
+                    "remaining_seats": 20,
+                    "total_enrolled": 40,
+                    "cart_count": 50,
+                    "competition_ratio": 0.83,
+                    "is_full": False,
+                    "flags": [],
+                }
+            ],
+        }
+
+        def _lead_only_without_ijin(path: str, form: dict):
+            if "cc101ajax" in path:
+                return {"ltRoom": ["302-208"], "LISTTAB01": {"sbjtCd": "4190.408", "ltNo": "001", "sbjtNm": "공동강의", "profNm": "김철수 (대표교수)", "openLtRemk": "제한"}}
+            return {"LISTTAB02": {}, "LISTTAB03": {}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=cotaught_srch),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_lead_only_without_ijin),
+        ):
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_seats("4190.408", professor="이진")
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_syllabus("4190.408", professor="이진")
+
+        # R6-M-02 end-to-end on `sugang_syllabus`: `김철수 외 1명` vs `김철수 외 2명` vs `김철수`
+        srch_etal1 = dict(cotaught_srch, courses=[dict(cotaught_srch["courses"][0], professor="김철수 외 1명")])
+
+        def _conflicting_counts_ajax(path: str, form: dict):
+            if "cc101ajax" in path:
+                return {"LISTTAB01": {"sbjtCd": "4190.408", "ltNo": "001", "sbjtNm": "공동강의", "profNm": "김철수 외 2명"}}
+            if "cc107ajax" in path:
+                return {"LISTTAB02": {}}
+            return {"LISTTAB03": {"profNm": "김철수", "profEmail": "wrong.example@test.invalid"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=srch_etal1),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_conflicting_counts_ajax),
+        ):
+            with self.assertRaises(RuntimeError):
+                sugang.sugang_syllabus("4190.408")
+
+    def test_s3_r6_m03_and_l01_blank_prof_detail_timeout_and_confirmed_section_priority(self) -> None:
+        """Stage 3 Round 6 R6-M-03 & R6-L-01: Failed blank-prof detail never inflates `open_sections_count`; confirmed section wins."""
+        blank_and_confirmed = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "인공지능",
+                    "professor": "",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "화(10:00~11:15)",
+                    "enrolled": 10,
+                    "quota": 40,
+                    "current_student_quota": 40,
+                    "remaining_seats": 30,
+                    "total_enrolled": 10,
+                    "cart_count": 5,
+                    "competition_ratio": 0.13,
+                    "is_full": False,
+                    "flags": [],
+                },
+                {
+                    "course_code": "4190.408",
+                    "section": "002",
+                    "sub_code": "000",
+                    "title": "인공지능",
+                    "professor": "이진",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "목(10:00~11:15)",
+                    "enrolled": 20,
+                    "quota": 40,
+                    "current_student_quota": 40,
+                    "remaining_seats": 20,
+                    "total_enrolled": 20,
+                    "cart_count": 10,
+                    "competition_ratio": 0.25,
+                    "is_full": False,
+                    "flags": [],
+                },
+            ],
+        }
+
+        # R6-M-03: Only blank section 001 exists, `professor="이진"` specified, and `cc101ajax` times out
+        only_blank = dict(blank_and_confirmed, courses=[blank_and_confirmed["courses"][0]])
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=only_blank),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=TimeoutError("cc101 timeout")),
+        ):
+            st_timeout = sugang.sugang_seats("4190.408", professor="이진")
+            self.assertTrue(st_timeout["partial"])
+            self.assertEqual(st_timeout["count"], 0)
+            self.assertEqual(st_timeout["open_sections_count"], 0)
+            self.assertEqual(st_timeout["unchecked_sections_count"], 1)
+            self.assertEqual(st_timeout["unchecked_sections"], ["4190.408(001)"])
+
+        # R6-L-01: Section 001 is blank (taught by 김철수 in detail), section 002 has confirmed `professor="이진"`
+        def _sec_ajax(path: str, form: dict):
+            lt = form.get("ltNo")
+            p_nm = "김철수" if lt == "001" else "이진"
+            if "cc101ajax" in path:
+                return {"LISTTAB01": {"sbjtCd": "4190.408", "ltNo": lt, "sbjtNm": "인공지능", "profNm": p_nm}}
+            return {"LISTTAB02": {}, "LISTTAB03": {"profNm": p_nm}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=blank_and_confirmed),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_sec_ajax),
+        ):
+            syl_002 = sugang.sugang_syllabus("4190.408", professor="이진")
+            self.assertEqual(syl_002["course"]["section"], "002")
+            self.assertEqual(syl_002["course"]["professor"], "이진")
+
 
 if __name__ == "__main__":
     unittest.main()
