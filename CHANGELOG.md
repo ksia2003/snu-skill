@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.2] - 2026-12-14
+
+### Fixed
+- **Python 3.10 Permanent Redirects (`snu_core/security.py`)**: `SafeRedirectHandler` now follows HTTP `308` redirects on Python 3.10, whose standard redirect handler predates `308` support and raised `HTTPError` instead.
+- **CI Timing Stability (`tests/`)**: The `strip_html` linear-scaling test now takes best-of-7 samples with a 12x bound (still well under the ~16x a quadratic scanner would show), so shared CI runners no longer fail it by jitter.
+
 ## [1.0.1] - 2026-12-14
 
 ### Fixed
