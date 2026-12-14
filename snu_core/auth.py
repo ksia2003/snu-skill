@@ -182,6 +182,30 @@ def _extract_jwt_from_adapter(browser: Any) -> str | None:
     return raw if isinstance(raw, str) and "." in raw else None
 
 
+def _is_interactive_nsso_login_page(browser: Any, cur_url: str, *, nsso_ticks: int) -> bool:
+    """Return True only when `nsso.snu.ac.kr` has settled on an interactive login prompt rather than an auto-POST SSO relay."""
+    parsed = urllib.parse.urlparse(cur_url or "")
+    host = (parsed.hostname or "").lower()
+    if host != "nsso.snu.ac.kr" and not host.endswith(".nsso.snu.ac.kr"):
+        return False
+    path = (parsed.path or "").lower()
+    if "/login/view" in path:
+        return True
+    # `/sso/usr/login/link` (and similar Pass-Ni auto-POST relays) execute `frmSSO.submit()` during
+    # valid silent SSO refreshes. Give transient relays up to 3 checks unless login inputs are present.
+    if nsso_ticks < 3:
+        try:
+            has_prompt = browser.eval_js(
+                'Boolean(document.querySelector("input[name=\\"login_id\\"], input[name=\\"push_login_id\\"], input[name=\\"fido2_login_id\\"], input[type=\\"password\\"]"))'
+            )
+            if has_prompt is True:
+                return True
+        except Exception:
+            pass
+        return False
+    return True
+
+
 def refresh_user_jwt(*, state_file: Path | None = None) -> str:
     source_state = state_file if state_file is not None else paths.browser_state_file()
     if state_file is not None and not state_file.exists():
@@ -196,23 +220,46 @@ def refresh_user_jwt(*, state_file: Path | None = None) -> str:
             browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
 
             clicked_sso = False
-            for _ in range(12):
+            post_click_login_stays = 0
+            nsso_ticks = 0
+            for _ in range(16):
                 cur_url = browser.get_url()
-                if "lib.snu.ac.kr/login" in cur_url and not clicked_sso:
-                    clicked_sso = True
-                    browser.eval_js(
-                        '(() => { const a = document.querySelector("a[href*=\\"spLogin.php\\"]"); if (a) { a.click(); return true; } return false; })()',
-                        mutating=True,
-                    )
-                    wait_fn(2.5)
+                parsed_cur = urllib.parse.urlparse(cur_url)
+                cur_host = (parsed_cur.hostname or "").lower()
+
+                if "lib.snu.ac.kr/login" in cur_url:
+                    if not clicked_sso:
+                        clicked = browser.eval_js(
+                            '(() => { const a = document.querySelector("a[href*=\\"spLogin.php\\"][href*=\\"returl=\\"]") || document.querySelector("a[href*=\\"spLogin.php\\"]"); if (a) { a.click(); return true; } return false; })()',
+                            mutating=True,
+                        )
+                        if clicked:
+                            clicked_sso = True
+                            post_click_login_stays = 0
+                            wait_fn(2.5)
+                            continue
+                        wait_fn(1.0)
+                        continue
+                    post_click_login_stays += 1
+                    if post_click_login_stays >= 2:
+                        raise AuthRequiredError(
+                            "서울대 통합 로그인 세션이 없거나 만료됐어. "
+                            "`snu auth login` 명령(또는 `auth_login` 도구)으로 브라우저 로그인을 진행해 줘."
+                        )
+                    wait_fn(1.2)
                     continue
 
-                if "nsso.snu.ac.kr" in cur_url or ("lib.snu.ac.kr/login" in cur_url and clicked_sso):
-                    raise AuthRequiredError(
-                        "서울대 통합 로그인 세션이 없거나 만료됐어. "
-                        "`snu auth login` 명령(또는 `auth_login` 도구)으로 브라우저 로그인을 진행해 줘."
-                    )
+                if cur_host == "nsso.snu.ac.kr" or cur_host.endswith(".nsso.snu.ac.kr"):
+                    nsso_ticks += 1
+                    if _is_interactive_nsso_login_page(browser, cur_url, nsso_ticks=nsso_ticks):
+                        raise AuthRequiredError(
+                            "서울대 통합 로그인 세션이 없거나 만료됐어. "
+                            "`snu auth login` 명령(또는 `auth_login` 도구)으로 브라우저 로그인을 진행해 줘."
+                        )
+                    wait_fn(1.2)
+                    continue
 
+                nsso_ticks = 0
                 token = _extract_jwt_from_adapter(browser)
                 if token and verify_candidate_user_jwt(token) is not None:
                     if not paths.commit_primo_session_pair(browser, token):
@@ -550,22 +597,36 @@ def refresh_etl_session() -> dict[str, Any]:
         try:
             browser.load_state(paths.browser_state_file())
             browser.open_url(f"{MYETL_HOST}/", wait_sec=3.0)
-            for _ in range(10):
+            nsso_ticks = 0
+            for _ in range(12):
                 cur_url = browser.get_url()
                 parsed_cur = urllib.parse.urlparse(cur_url)
                 cur_host = (parsed_cur.hostname or "").lower()
-                if "nsso.snu.ac.kr" in cur_host or (cur_host == "etl.snu.ac.kr" and "/login" in (parsed_cur.path or "")):
+                if cur_host == "etl.snu.ac.kr" and "/login" in (parsed_cur.path or ""):
                     raise AuthRequiredError(
                         "서울대 통합 로그인(SSO) 세션이 없거나 만료됐어. "
                         "`snu auth login --url https://myetl.snu.ac.kr` 명령으로 로그인하거나 "
                         "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
                     )
+                if cur_host == "nsso.snu.ac.kr" or cur_host.endswith(".nsso.snu.ac.kr"):
+                    nsso_ticks += 1
+                    if _is_interactive_nsso_login_page(browser, cur_url, nsso_ticks=nsso_ticks):
+                        raise AuthRequiredError(
+                            "서울대 통합 로그인(SSO) 세션이 없거나 만료됐어. "
+                            "`snu auth login --url https://myetl.snu.ac.kr` 명령으로 로그인하거나 "
+                            "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
+                        )
+                    wait_fn(1.2)
+                    continue
+                nsso_ticks = 0
                 if (
                     parsed_cur.scheme.lower() == "https"
                     and cur_host == "myetl.snu.ac.kr"
                     and not (parsed_cur.path or "").startswith("/login")
                 ):
-                    verified = _verify_and_persist_browser_etl_session(browser)
+                    verified = _verify_and_persist_browser_etl_session(
+                        browser, invalidate_primo_jwt=False
+                    )
                     if verified is not None:
                         return verified
                 wait_fn(1.2)

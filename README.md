@@ -30,7 +30,7 @@ python3 scripts/snu serve --port 8765 --public-url https://내-터널-주소.exa
 ```
 
 - **권한 모드 분리 (`--access-mode`)**:
-  - `--access-mode public`: 비로그인 공개 도서관·eTL 공개강좌·학사일정·공지·학식·수강편람·실시간 여석 조회만 노출 (개인 대출·계정 정보 및 로컬 파일 쓰기 완전 차단)
+  - `--access-mode public`: 비로그인 공개 도서관·eTL 공개강좌·학사일정·공지·학식·수강편람·실시간 여석 조회만 노출 (개인 대출·계정 정보, 문서 다운로드·계정 상태 변경 및 임의 로컬 파일 쓰기 차단)
   - `--access-mode personal-read` (또는 `--read-only`): 본인 전용 대출 조회 및 원문 열람만 허용 (예약·연장·취소 차단)
   - `--access-mode full` (기본값): 본인 전용 전체 기능
 - **ChatGPT Custom GPT Actions**: 스키마 URL에 `https://내-터널-주소.example.com/openapi.json`, 인증은 `API Key (Bearer)` 선택 후 토큰 입력
@@ -110,4 +110,4 @@ python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr pe
   python3 scripts/snu serve --show-token
   python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
   ```
-  - Access modes: `public` (13 unauthenticated read-only tools, zero disk writes), `personal-read` (27 read/download/view tools), `full` (all 32 tools). See [references/connectors.md](references/connectors.md) for details.
+  - Access modes: `public` (13 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (27 read/download/view tools), `full` (all 32 tools). See [references/connectors.md](references/connectors.md) for details.

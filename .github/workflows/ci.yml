@@ -36,7 +36,7 @@ jobs:
           )
           assert re.search(r"^dependencies\s*=\s*\[\s*\]", pyproject, re.M), "Required pip dependencies must remain empty"
 
-          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          tracked = subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0")[:-1]
           forbidden_tracked = re.compile(
               r"(?:^|/)(?:\.state|downloads|views|chrome-(?:login-)?profile|.*auth.*\.json|.*cookie.*\.json|guest_jwt\.json|browser_state\.json|local_.*browser\.json|.*\.lock|connector_secret\.json|connector_token\.txt|\.env)(?:$|/)",
               re.I,

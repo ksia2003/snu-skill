@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -41,6 +43,28 @@ _BROWSER_LOCK = threading.RLock()
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_WS_HANDSHAKE_BYTES = 16_384
 MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024
+_COOKIE_HOST_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+
+
+def _is_safe_cookie_host(host: str) -> bool:
+    h = (host or "").strip().lstrip(".").lower()
+    if not h or h == "localhost" or h.endswith(".localhost") or not _COOKIE_HOST_RE.fullmatch(h):
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        return True
+
+
+def _is_core_snu_cookie_domain(domain: str) -> bool:
+    h = (domain or "").strip().lstrip(".").lower()
+    return (
+        h == "snu.ac.kr"
+        or h.endswith(".snu.ac.kr")
+        or h == "exlibrisgroup.com"
+        or h.endswith(".exlibrisgroup.com")
+    )
 
 _CDP_BLOCKED_URL_PATTERNS = [
     "file://*",
@@ -832,33 +856,83 @@ class LocalCDPBrowserAdapter:
             raise RuntimeError(f"CDP {method} failed")
 
     def load_state(self, state_path: Path) -> bool:
-        if not state_path.exists():
+        if not state_path.exists() or paths._is_link_or_junction(state_path):
             return False
         try:
             data = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False
             raw_cookies = data.get("cookies") or []
+            if not isinstance(raw_cookies, list):
+                return False
+            now_ts = time.time()
             clean_cookies: list[dict[str, Any]] = []
-            allowed_keys = {
-                "name",
-                "value",
-                "domain",
-                "path",
-                "secure",
-                "httpOnly",
-                "sameSite",
-                "expires",
-            }
             for c in raw_cookies:
-                if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
+                if not isinstance(c, dict):
                     continue
-                item = {k: v for k, v in c.items() if k in allowed_keys and v is not None}
-                exp = item.get("expires")
-                if not isinstance(exp, (int, float)) or exp <= 0:
-                    item.pop("expires", None)
+                name = str(c.get("name") or "").strip()
+                dom = str(c.get("domain") or "").strip()
+                val = c.get("value")
+                if (
+                    not name
+                    or not dom
+                    or not isinstance(val, str)
+                    or any(ch in name or ch in dom for ch in ("\r", "\n", "\x00"))
+                    or "\x00" in val
+                    or not _is_safe_cookie_host(dom)
+                ):
+                    continue
+                exp = c.get("expires")
+                if isinstance(exp, (int, float)) and exp > 0:
+                    if exp <= now_ts:
+                        continue
+                    exp_num: float | None = float(exp)
+                else:
+                    exp_num = None
+
+                path_val = str(c.get("path") or "/").strip() or "/"
+                if not path_val.startswith("/"):
+                    path_val = "/" + path_val
+                secure = bool(c.get("secure")) or name.startswith(("__Secure-", "__Host-"))
+                item: dict[str, Any] = {
+                    "name": name,
+                    "value": val,
+                    "secure": secure,
+                    "httpOnly": bool(c.get("httpOnly")),
+                }
+                if dom.startswith(".") and not name.startswith("__Host-"):
+                    item["domain"] = dom
+                    item["path"] = path_val
+                else:
+                    scheme = "https" if secure else "http"
+                    item["url"] = f"{scheme}://{dom.lstrip('.')}{path_val}"
+                    if not name.startswith("__Host-"):
+                        item["path"] = path_val
+                same_site = str(c.get("sameSite") or "").strip()
+                if same_site in ("Strict", "Lax") or (same_site == "None" and secure):
+                    item["sameSite"] = same_site
+                if exp_num is not None:
+                    item["expires"] = exp_num
                 clean_cookies.append(item)
+
             if clean_cookies:
                 self._cdp_call("Network.enable")
-                self._cdp_call("Network.setCookies", {"cookies": clean_cookies})
+                try:
+                    self._cdp_call("Network.setCookies", {"cookies": clean_cookies})
+                except security.SecurityPolicyError:
+                    raise
+                except Exception:
+                    loaded_any = False
+                    for single in clean_cookies:
+                        try:
+                            self._cdp_call("Network.setCookies", {"cookies": [single]})
+                            loaded_any = True
+                        except security.SecurityPolicyError:
+                            raise
+                        except Exception:
+                            continue
+                    if not loaded_any:
+                        return False
             return True
         except security.SecurityPolicyError:
             raise
@@ -869,7 +943,9 @@ class LocalCDPBrowserAdapter:
         try:
             self._cdp_call("Network.enable")
             res = self._cdp_call("Network.getAllCookies")
-            paths.write_private_json(state_path, {"cookies": res.get("cookies") or []})
+            paths.write_private_json(
+                state_path, {"cookies": res.get("cookies") or [], "origins": []}
+            )
             return True
         except security.SecurityPolicyError:
             raise
@@ -1126,9 +1202,87 @@ class ServerBrowserAdapter:
             time.sleep(min(seconds, 15.0))
 
     def load_state(self, state_path: Path) -> bool:
-        if not state_path.exists():
+        if not state_path.exists() or paths._is_link_or_junction(state_path):
             return False
-        return self._run(["state", "load", str(state_path)], timeout=20).returncode == 0
+        if not paths.is_valid_browser_state_file(state_path):
+            return False
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            raw_cookies = data.get("cookies") or []
+            now_ts = time.time()
+            all_cmds: list[list[str]] = []
+            core_cmds: list[list[str]] = []
+            for c in raw_cookies:
+                if not isinstance(c, dict):
+                    continue
+                name = str(c.get("name") or "").strip()
+                dom = str(c.get("domain") or "").strip()
+                val = c.get("value")
+                if (
+                    not name
+                    or not dom
+                    or not isinstance(val, str)
+                    or any(ch in name or ch in dom for ch in ("\r", "\n", "\x00"))
+                    or "\x00" in val
+                    or not _is_safe_cookie_host(dom)
+                ):
+                    continue
+                exp = c.get("expires")
+                if isinstance(exp, (int, float)) and exp > 0:
+                    if exp <= now_ts:
+                        continue
+                    exp_arg: str | None = str(int(exp))
+                else:
+                    exp_arg = None
+
+                path_val = str(c.get("path") or "/").strip() or "/"
+                if not path_val.startswith("/"):
+                    path_val = "/" + path_val
+                secure = bool(c.get("secure")) or name.startswith(("__Secure-", "__Host-"))
+                cmd = ["cookies", "set", name, val]
+                if dom.startswith(".") and not name.startswith("__Host-"):
+                    cmd.extend(["--domain", dom, "--path", path_val])
+                else:
+                    scheme = "https" if secure else "http"
+                    cmd.extend(["--url", f"{scheme}://{dom.lstrip('.')}{path_val}"])
+                    if not name.startswith("__Host-"):
+                        cmd.extend(["--path", path_val])
+                if bool(c.get("httpOnly")):
+                    cmd.append("--http-only")
+                if secure:
+                    cmd.append("--secure")
+                same_site = str(c.get("sameSite") or "").strip()
+                if same_site in ("Strict", "Lax") or (same_site == "None" and secure):
+                    cmd.extend(["--same-site", same_site])
+                if exp_arg is not None:
+                    cmd.extend(["--expires", exp_arg])
+                all_cmds.append(cmd)
+                if _is_core_snu_cookie_domain(dom):
+                    core_cmds.append(cmd)
+
+            if not all_cmds:
+                return True
+            proc = self._run(
+                ["batch"], timeout=25, stdin_text=json.dumps(all_cmds, ensure_ascii=False)
+            )
+            if (
+                proc.returncode == 0
+                and "✗" not in (proc.stdout or "")
+                and "✗" not in (proc.stderr or "")
+            ):
+                return True
+            if core_cmds:
+                proc_core = self._run(
+                    ["batch"], timeout=25, stdin_text=json.dumps(core_cmds, ensure_ascii=False)
+                )
+                return (
+                    proc_core.returncode == 0
+                    and "✗" not in (proc_core.stdout or "")
+                    and "✗" not in (proc_core.stderr or "")
+                )
+            return False
+        except Exception:
+            return False
 
     def save_state(self, state_path: Path) -> bool:
         proc = self._run(["state", "save", str(state_path)], timeout=20)

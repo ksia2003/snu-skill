@@ -1718,7 +1718,7 @@ def _redact_local_paths_in_string(text: str) -> str:
         if len(kp) > 3 and kp in s:
             s = s.replace(kp, "<local-path>")
     s = re.sub(
-        r"(?:[A-Za-z]:[/\\]|\\\\)[A-Za-z0-9가-힣._\-\\/\[\]()]+(?: [A-Za-z0-9가-힣._\-\\/\[\]()]+)*",
+        r"(?:(?<![A-Za-z0-9+.-])[A-Za-z]:(?:\\|/(?!/))|\\\\)[A-Za-z0-9가-힣._\-\\/\[\]()]+(?: [A-Za-z0-9가-힣._\-\\/\[\]()]+)*",
         "<local-path>",
         s,
     )

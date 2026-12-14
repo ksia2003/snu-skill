@@ -3,8 +3,14 @@
 ## [1.0.0] - 2026-12-14
 
 ### Added
-- **Cross-Platform CI Workflow (`.github/workflows/ci.yml`)**: Automated test matrix across Ubuntu, macOS, and Windows on Python 3.10, 3.11, 3.12, and 3.13 with zero third-party packages, Python 3.10 AST syntax verification, version parity checks, and repository hygiene checks.
+- **Cross-Platform CI Workflow (`.github/workflows/ci.yml`)**: Automated test matrix across Ubuntu, macOS, and Windows on Python 3.10, 3.11, 3.12, and 3.13 with zero third-party packages, Python 3.10 AST syntax verification, version parity checks, and `git ls-files -z` repository hygiene checks.
 - **Bilingual Quick Start (`README.md`)**: Added an English Quick Start section alongside the Korean documentation for international SNU students and researchers.
+
+### Fixed
+- **Central Library Silent JWT Renewal & Session Cookie Persistence (`snu_core/auth.py`, `snu_core/adapters/browser.py`)**:
+  - Restored live session cookies (`PHPSESSID`, `JSESSIONID`) directly into `--profile` `server-browser` instances via stdin `batch` `cookies set` (preserving RFC 6265 host-only vs domain scope without CLI argument exposure) instead of no-op `state load` after browser idle shutdowns.
+  - Allowed intermediate `nsso.snu.ac.kr/sso/usr/login/link` Pass-Ni auto-POST relays to complete silent SSO handoffs instead of aborting on first sight of `nsso.snu.ac.kr`, and retried `spLogin.php` button discovery until DOM render completes.
+  - Preserved valid Central Library Primo JWT (`auth.json`) during background `refresh_etl_session()` renewals while keeping strict account-switch invalidation on interactive logins.
 
 ## [0.4.8] - 2026-12-14
 

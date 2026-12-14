@@ -3673,15 +3673,22 @@ class SecurityAndProtocolTests(unittest.TestCase):
             lambda k: "<script>" + ("</script " * k),
             lambda k: "<div class='a'" * k,
         ):
-            # Warmup (~1.5k..16k chars matching 4k -> 8k -> 16k scaling check)
-            etl.strip_html(builder(100))
-            t_4k_0 = time.perf_counter()
-            etl.strip_html(builder(300))
-            t_4k = max(0.0002, time.perf_counter() - t_4k_0)
-
-            t_16k_0 = time.perf_counter()
-            etl.strip_html(builder(1200))
-            t_16k = time.perf_counter() - t_16k_0
+            # Warmup (~1.5k..16k chars matching 4k -> 8k -> 16k scaling check); use best-of-5 samples to avoid CI VM quantum jitter
+            s_warm = builder(100)
+            s_4k = builder(300)
+            s_16k = builder(1200)
+            etl.strip_html(s_warm)
+            t_4k = max(
+                0.0002,
+                min(
+                    (lambda t0: (etl.strip_html(s_4k), time.perf_counter() - t0)[1])(time.perf_counter())
+                    for _ in range(5)
+                ),
+            )
+            t_16k = min(
+                (lambda t0: (etl.strip_html(s_16k), time.perf_counter() - t0)[1])(time.perf_counter())
+                for _ in range(5)
+            )
 
             self.assertLess(t_16k * 1000.0, 50.0)
             self.assertLess(t_16k / t_4k, 8.0)
@@ -4620,6 +4627,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertTrue(ci_path.is_file())
         ci_txt = ci_path.read_text(encoding="utf-8")
         self.assertIn("contents: read", ci_txt)
+        self.assertIn('"git", "ls-files", "-z"', ci_txt)
         for os_runner in ("ubuntu-latest", "macos-latest", "windows-latest"):
             self.assertIn(os_runner, ci_txt)
         for py_ver in ('"3.10"', '"3.11"', '"3.12"', '"3.13"'):
@@ -4643,6 +4651,139 @@ class SecurityAndProtocolTests(unittest.TestCase):
                     run_indent = indent
 
         self.assertTrue((REPO_ROOT / "CHANGELOG.md").is_file())
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("zero disk writes", readme_txt)
+        self.assertNotIn("로컬 파일 쓰기 완전 차단", readme_txt)
+
+        # Ensure Windows drive-path redaction never mangles `https://` or `http://` schemes in error text
+        err_out = security.deep_sanitize_output(
+            {
+                "ok": False,
+                "error": "로그인 필요: `snu auth login --url https://myetl.snu.ac.kr` (C:\\Users\\Student\\auth.json, D:/secret/token.json)",
+            },
+            redact_error_paths=True,
+        )
+        self.assertIn("https://myetl.snu.ac.kr", err_out["error"])
+        self.assertNotIn("Student", err_out["error"])
+        self.assertNotIn("token.json", err_out["error"])
+
+    def test_s4_library_silent_sso_refresh_and_server_browser_cookie_injection(self) -> None:
+        """Stage 4: Central Library silent refresh survives `nsso.snu.ac.kr/sso/usr/login/link`, preserves `auth.json` on background eTL refresh, and injects session cookies via stdin `batch`."""
+        # 1) `refresh_user_jwt` must retry `spLogin.php` until rendered AND allow transient `nsso.snu.ac.kr/sso/usr/login/link` relay
+        fake_browser = mock.MagicMock()
+        urls = [
+            "https://lib.snu.ac.kr/login/?calling_system=primo",  # DOM not ready yet -> click returns False
+            "https://lib.snu.ac.kr/login/?calling_system=primo",  # DOM ready -> click returns True
+            "https://nsso.snu.ac.kr/sso/usr/login/link",          # Pass-Ni silent auto-POST relay -> no login inputs
+            "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account?vid=82SNU",
+        ]
+        fake_browser.get_url.side_effect = lambda: urls.pop(0) if len(urls) > 1 else urls[0]
+        fake_payload = base64.urlsafe_b64encode(
+            json.dumps({"user": "2026-10000", "userName": "테스트학생", "exp": int(time.time()) + 3600}).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        fake_jwt = f"eyJhbGciOiJIUzI1NiJ9.{fake_payload}.sig"
+
+        click_calls = {"n": 0}
+
+        def _fake_eval(expr: str, await_promise: bool = True, *, mutating: bool = False):
+            if "spLogin.php" in expr:
+                click_calls["n"] += 1
+                return click_calls["n"] >= 2
+            if "login_id" in expr:
+                return False
+            if "primoExploreJwt" in expr:
+                return fake_jwt
+            return None
+
+        fake_browser.eval_js.side_effect = _fake_eval
+        fake_browser.save_state.side_effect = lambda p: (
+            paths.write_private_json(
+                p,
+                {
+                    "cookies": [
+                        {"name": "PHPSESSID", "value": "lib_sess", "domain": "lib.snu.ac.kr", "path": "/", "secure": True, "httpOnly": True},
+                        {"name": "SSO_SESS", "value": "sso_sess", "domain": ".snu.ac.kr", "path": "/", "secure": True, "httpOnly": True},
+                    ],
+                    "origins": [],
+                },
+            )
+            or True
+        )
+
+        with (
+            mock.patch.object(auth, "get_browser_adapter", return_value=fake_browser),
+            mock.patch.object(auth, "verify_candidate_user_jwt", return_value={"userName": "테스트학생"}),
+        ):
+            tok = auth.refresh_user_jwt()
+            self.assertEqual(tok, fake_jwt)
+            self.assertEqual(click_calls["n"], 2)
+            self.assertTrue(paths.auth_file().is_file())
+
+        # 2) Interactive MFA login view `/sso/usr/snu/mfa/login/view` MUST still fail immediately with `AuthRequiredError`
+        fake_mfa_browser = mock.MagicMock()
+        fake_mfa_browser.get_url.return_value = "https://nsso.snu.ac.kr/sso/usr/snu/mfa/login/view"
+        with mock.patch.object(auth, "get_browser_adapter", return_value=fake_mfa_browser):
+            with self.assertRaises(auth.AuthRequiredError):
+                auth.refresh_user_jwt()
+
+        # 3) Background `refresh_etl_session()` MUST NOT delete an existing valid Central Library `auth.json`
+        self.assertTrue(paths.auth_file().is_file())
+        fake_etl_browser = mock.MagicMock()
+        etl_urls = [
+            "https://nsso.snu.ac.kr/sso/usr/login/link",
+            "https://myetl.snu.ac.kr/courses",
+        ]
+        fake_etl_browser.get_url.side_effect = lambda: etl_urls.pop(0) if len(etl_urls) > 1 else etl_urls[0]
+        fake_etl_browser.eval_js.return_value = False
+        fake_etl_browser.save_state.side_effect = lambda p: (
+            paths.write_private_json(
+                p,
+                {"cookies": [{"name": "_normandy_session", "value": "etl_ok", "domain": "myetl.snu.ac.kr", "path": "/", "secure": True}]},
+            )
+            or True
+        )
+        with (
+            mock.patch.object(auth, "get_browser_adapter", return_value=fake_etl_browser),
+            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 77, "name": "테스트학생"}),
+        ):
+            res_etl = auth.refresh_etl_session()
+            self.assertEqual(res_etl["userName"], "테스트학생")
+            self.assertTrue(paths.auth_file().is_file())
+
+        # 4) `ServerBrowserAdapter.load_state` injects host-only (`--url`) and wildcard (`--domain`) cookies via `batch` stdin (never argv!)
+        sb = browser_mod.ServerBrowserAdapter(profile="snu_unit")
+        paths.write_private_json(
+            paths.browser_state_file(),
+            {
+                "cookies": [
+                    {"name": "PHPSESSID", "value": "-secret_host_cookie", "domain": "lib.snu.ac.kr", "path": "/", "secure": True, "httpOnly": True},
+                    {"name": "SSO_ID", "value": "secret_dom_cookie", "domain": ".snu.ac.kr", "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax"},
+                    {"name": "EXPIRED", "value": "old", "domain": ".snu.ac.kr", "path": "/", "expires": 1000},
+                    {"name": "BAD_IP", "value": "bad", "domain": "127.0.0.1", "path": "/"},
+                ],
+                "origins": [],
+            },
+        )
+        captured_runs: list[tuple[list[str], str | None]] = []
+
+        def _fake_sb_run(args: list[str], timeout: int = 45, stdin_text: str | None = None):
+            captured_runs.append((args, stdin_text))
+            return subprocess.CompletedProcess(["server-browser", *args], 0, stdout="✓ Done\n", stderr="")
+
+        with mock.patch.object(sb, "_run", side_effect=_fake_sb_run):
+            self.assertTrue(sb.load_state(paths.browser_state_file()))
+        self.assertEqual(len(captured_runs), 1)
+        cmd_argv, cmd_stdin = captured_runs[0]
+        self.assertEqual(cmd_argv, ["batch"])
+        assert cmd_stdin is not None
+        self.assertNotIn("-secret_host_cookie", " ".join(cmd_argv))
+        batch_parsed = json.loads(cmd_stdin)
+        self.assertEqual(len(batch_parsed), 2)
+        self.assertIn("--url", batch_parsed[0])
+        self.assertIn("https://lib.snu.ac.kr/", batch_parsed[0])
+        self.assertNotIn("--domain", batch_parsed[0])
+        self.assertIn("--domain", batch_parsed[1])
+        self.assertIn(".snu.ac.kr", batch_parsed[1])
 
 
 if __name__ == "__main__":
