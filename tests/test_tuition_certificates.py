@@ -390,7 +390,8 @@ class CertDownloadTest(unittest.TestCase):
         c = FakeClient(_cert_data())
         r = certificates.cert_download("1000002", client=c)
         self.assertTrue(r["ok"])
-        self.assertTrue(r["path"].startswith(self._tmp.name))
+        saved = os.path.normcase(os.path.realpath(r["path"]))
+        self.assertTrue(saved.startswith(os.path.normcase(os.path.realpath(self._tmp.name))), saved)
         self.assertTrue(r["path"].endswith(".pdf"))
         self.assertIn("재적증명서", r["path"])
         with open(r["path"], "rb") as fh:
