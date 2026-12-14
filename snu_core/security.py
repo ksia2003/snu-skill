@@ -1706,22 +1706,83 @@ def sanitize_urls_in_text(text: str) -> str:
     return san
 
 
-_HTTP_URL_PATH_PREFIX_RE = re.compile(r"https?://(?:<redacted>|[^\s\"'<>`?#])+", re.I)
+_HTTP_SCHEME_RE = re.compile(r"(?:https?|ftp)://", re.I)
 
 
-def _trim_url_path_span(span: str) -> str:
-    end = len(span)
-    while end > 0:
-        ch = span[end - 1]
-        if ch in ".,;:":
-            end -= 1
-        elif ch == ")" and span[:end].count(")") > span[:end].count("("):
-            end -= 1
-        elif ch == "]" and span[:end].count("]") > span[:end].count("["):
-            end -= 1
-        else:
+def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
+    """Scan an HTTP(S)/FTP URL authority+path span in strictly O(n) time without consuming outer delimiters or adjacent local paths."""
+    n = len(s)
+    i = scheme_end
+    close_on_single_quote = url_start > 0 and s[url_start - 1] == "'"
+    paren_depth = 0
+    bracket_depth = 0
+    seen_path_slash = False
+
+    while i < n:
+        ch = s[i]
+        if ch.isspace() or ch in ('"', "`", ">", "?", "#"):
             break
-    return span[:end]
+        if ch == "/":
+            seen_path_slash = True
+            i += 1
+            continue
+        if ch == "<":
+            if s[i : i + 10].lower() == "<redacted>":
+                i += 10
+                continue
+            break
+        if ch == "'":
+            if close_on_single_quote:
+                break
+            if (
+                i + 1 >= n
+                or s[i + 1].isspace()
+                or s[i + 1] in ('"', "`", "<", ">", "?", "#", ",", ";", ")", "]")
+            ):
+                break
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            if paren_depth == 0:
+                break
+            paren_depth -= 1
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            if bracket_depth == 0:
+                break
+            bracket_depth -= 1
+            i += 1
+            continue
+        if ch in (",", ";") or (ch == ":" and seen_path_slash):
+            nxt = i + 1
+            is_single_slash = nxt < n and s[nxt] == "/" and (nxt + 1 >= n or s[nxt + 1] != "/")
+            if nxt < n and (
+                s[nxt] == "\\"
+                or (s[nxt] == "/" and (ch != ":" or is_single_slash))
+                or (
+                    nxt + 2 < n
+                    and s[nxt].isalpha()
+                    and s[nxt + 1] == ":"
+                    and s[nxt + 2] in ("/", "\\")
+                )
+            ):
+                break
+            i += 1
+            continue
+        i += 1
+
+    while i > scheme_end and s[i - 1] in ".,;:'":
+        i -= 1
+    return i
 
 
 def _redact_local_paths_segment(seg: str) -> str:
@@ -1731,7 +1792,7 @@ def _redact_local_paths_segment(seg: str) -> str:
         seg,
     )
     seg = re.sub(
-        r"(?<!:)(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
+        r"(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
         "<local-path>",
         seg,
     )
@@ -1751,12 +1812,15 @@ def _redact_local_paths_in_string(text: str) -> str:
             s = s.replace(kp, "<local-path>")
     out_parts: list[str] = []
     pos = 0
-    for m in _HTTP_URL_PATH_PREFIX_RE.finditer(s):
+    while True:
+        m = _HTTP_SCHEME_RE.search(s, pos)
+        if m is None:
+            break
         if m.start() > pos:
             out_parts.append(_redact_local_paths_segment(s[pos : m.start()]))
-        trimmed = _trim_url_path_span(m.group(0))
-        out_parts.append(trimmed)
-        pos = m.start() + len(trimmed)
+        end_idx = _scan_http_url_path_end(s, m.start(), m.end())
+        out_parts.append(s[m.start() : end_idx])
+        pos = end_idx
     if pos < len(s):
         out_parts.append(_redact_local_paths_segment(s[pos:]))
     s = "".join(out_parts)

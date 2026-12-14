@@ -4673,13 +4673,17 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("zero disk writes", readme_txt)
         self.assertNotIn("로컬 파일 쓰기 완전 차단", readme_txt)
 
-        # Ensure Windows & Unix path redaction never mangles `https://` URLs (including RFC 3986 `;`, `,`, `()` path segments)
+        # Ensure Windows & Unix path redaction never mangles `https://` URLs (including RFC 3986 `;`, `,`, `'`, `()` path segments)
+        # while STILL redacting adjacent unspaced local paths like `(https://lib.snu.ac.kr/a),/Users/Student/auth.json` in O(n) time.
         err_out = security.deep_sanitize_output(
             {
                 "ok": False,
                 "error": (
                     "로그인 필요: `snu auth login --url https://myetl.snu.ac.kr`, "
-                    "`https://lib.snu.ac.kr/login/`, (https://lib.snu.ac.kr/a;b/c,d/e?path=/Users/Student/file), "
+                    "`https://lib.snu.ac.kr/login/`, https://lib.snu.ac.kr/a'b/c/d, "
+                    "(https://lib.snu.ac.kr/a),/Users/Student/auth.json, "
+                    "(https://lib.snu.ac.kr/a),C:\\Users\\Student\\win.json, "
+                    "(https://lib.snu.ac.kr/a;b/c,d/e?path=/Users/Student/file), "
                     "https://example.org/files/3;jsessionid=SECRET_JSESS/home/sub "
                     "(C:\\Users\\Student\\auth.json, /Users/Student/secret/token.json)"
                 ),
@@ -4688,12 +4692,30 @@ class SecurityAndProtocolTests(unittest.TestCase):
         )
         self.assertIn("https://myetl.snu.ac.kr", err_out["error"])
         self.assertIn("https://lib.snu.ac.kr/login/", err_out["error"])
+        self.assertIn("https://lib.snu.ac.kr/a'b/c/d", err_out["error"])
+        self.assertIn("(https://lib.snu.ac.kr/a),<local-path>", err_out["error"])
+        self.assertIn(
+            "https://libproxy.snu.ac.kr/_Lib_Proxy_Url/https://ieeexplore.ieee.org/document/123",
+            security.sanitize_error_text(
+                "https://libproxy.snu.ac.kr/_Lib_Proxy_Url/https://ieeexplore.ieee.org/document/123"
+            ),
+        )
         self.assertIn("https://lib.snu.ac.kr/a;b/c,d/e?path=<local-path>", err_out["error"])
         self.assertIn("https://example.org/files/3;jsessionid=<redacted>/home/sub", err_out["error"])
         self.assertNotIn("SECRET_JSESS", err_out["error"])
         self.assertNotIn("https:/<local-path>", err_out["error"])
         self.assertNotIn("Student", err_out["error"])
+        self.assertNotIn("win.json", err_out["error"])
         self.assertNotIn("token.json", err_out["error"])
+
+        heavy_parens = "https://lib.snu.ac.kr/a" + (")" * 16000)
+        best_paren_ms = float("inf")
+        for _ in range(3):
+            t0_p = time.perf_counter()
+            out_p = security._redact_local_paths_in_string(heavy_parens)
+            best_paren_ms = min(best_paren_ms, (time.perf_counter() - t0_p) * 1000.0)
+        self.assertEqual(out_p, heavy_parens)
+        self.assertLess(best_paren_ms, 20.0)
 
     def test_s4_library_silent_sso_refresh_and_server_browser_cookie_injection(self) -> None:
         """Stage 4: Central Library silent refresh survives `nsso.snu.ac.kr/sso/usr/login/link`, enforces same-account parity & fail-closed `load_state`, and injects session cookies via stdin `batch`."""
