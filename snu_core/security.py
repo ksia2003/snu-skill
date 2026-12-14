@@ -1712,23 +1712,40 @@ _LOCAL_FILE_EXT_PAT = (
     r"toml|yaml|yml|bak|tmp|part|pdf|png|jpg|jpeg|docx|doc|hwp|hwpx|pptx|ppt|xlsx|xls|csv|"
     r"zip|tar|gz|py|sh|cmd|bat)"
 )
-_PATH_WORD_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]{1,64}"
-_PATH_SEG_PAT = _PATH_WORD_PAT + r"(?: " + _PATH_WORD_PAT + r"){0,3}"
-_ADJACENT_POSIX_LOCAL_PATH_RE = re.compile(
-    r"/(?!/)(?:"
-    r"(?:Users|home|var|tmp|etc|opt|private|Volumes|mnt|root|srv|proc|sys|dev|run|usr|"
-    r"Library|System|Applications|ProgramData|Windows|AppData|Program Files(?: \(x86\))?)/[A-Za-z0-9가-힣._\-\[\]()]"
-    r"|(?:" + _PATH_SEG_PAT + r"/){0,6}\.[A-Za-z0-9_-][A-Za-z0-9._-]*"
-    r"|(?:" + _PATH_SEG_PAT + r"/){0,6}(?!openapi\.json\b)" + _PATH_SEG_PAT + r"\."
-    + _LOCAL_FILE_EXT_PAT
-    + r"(?:$|[^A-Za-z0-9가-힣_-])"
-    r"|(?:" + _PATH_WORD_PAT + r"/){0,4}" + _PATH_WORD_PAT + r"(?: " + _PATH_WORD_PAT + r")+/[A-Za-z0-9가-힣._\-\[\]()]"
-    r")",
-    re.I,
+_LOCAL_FILE_EXT_SET = frozenset(_LOCAL_FILE_EXT_PAT.strip("(?:)").split("|"))
+_OS_ROOT_DIRS = frozenset(
+    {
+        "users",
+        "home",
+        "var",
+        "tmp",
+        "etc",
+        "opt",
+        "private",
+        "volumes",
+        "mnt",
+        "root",
+        "srv",
+        "proc",
+        "sys",
+        "dev",
+        "run",
+        "usr",
+        "library",
+        "system",
+        "applications",
+        "programdata",
+        "windows",
+        "appdata",
+        "program files",
+        "program files (x86)",
+    }
 )
+_POSIX_SEG_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*"
+_POSIX_SEG_RE = re.compile(_POSIX_SEG_PAT)
 _SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
     r"(?:(?<![A-Za-z0-9._-])/|\\)(?:\.[A-Za-z0-9_-][A-Za-z0-9._-]*|"
-    r"(?!openapi\.json\b)" + _PATH_SEG_PAT + r"\."
+    r"(?!openapi\.json\b)" + _POSIX_SEG_PAT + r"\."
     + _LOCAL_FILE_EXT_PAT
     + r")(?=$|[^A-Za-z0-9가-힣_-])",
     re.I,
@@ -1746,8 +1763,45 @@ def _looks_like_adjacent_local_path(s: str, idx: int) -> bool:
         return True
     if s[idx : idx + 12] == "<local-path>":
         return True
-    if c0 == "/":
-        return _ADJACENT_POSIX_LOCAL_PATH_RE.match(s, idx) is not None
+    if c0 != "/" or (idx + 1 < n and s[idx + 1] == "/"):
+        return False
+
+    pos = idx
+    seg_index = 0
+    while pos < n and s[pos] == "/":
+        if pos + 1 < n and s[pos + 1] == "/":
+            break
+        m_seg = _POSIX_SEG_RE.match(s, pos + 1)
+        if m_seg is None:
+            break
+        seg_str = m_seg.group(0)
+        seg_end = m_seg.end()
+        has_next_slash = (
+            seg_end < n and s[seg_end] == "/" and (seg_end + 1 >= n or s[seg_end + 1] != "/")
+        )
+
+        if seg_index == 0 and has_next_slash and seg_str.lower() in _OS_ROOT_DIRS:
+            if _POSIX_SEG_RE.match(s, seg_end + 1) is not None:
+                return True
+        if has_next_slash and " " in seg_str:
+            if _POSIX_SEG_RE.match(s, seg_end + 1) is not None:
+                return True
+        if (
+            seg_str.startswith(".")
+            and len(seg_str) >= 2
+            and (seg_str[1].isalnum() or seg_str[1] in ("_", "-"))
+        ):
+            return True
+        if not has_next_slash:
+            cand = seg_str.rstrip(".")
+            if "." in cand and not (seg_index == 0 and cand.lower() == "openapi.json"):
+                ext = cand.rsplit(".", 1)[-1].lower()
+                if ext in _LOCAL_FILE_EXT_SET:
+                    return True
+            break
+
+        pos = seg_end
+        seg_index += 1
     return False
 
 
@@ -1839,17 +1893,17 @@ def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
 
 def _redact_local_paths_segment(seg: str) -> str:
     seg = re.sub(
-        r"(?:(?<![A-Za-z0-9+.-])[A-Za-z]:(?:\\|/(?!/))|\\\\)[A-Za-z0-9가-힣._\-\\/\[\]()]+(?: [A-Za-z0-9가-힣._\-\\/\[\]()]+)*",
+        r"(?:(?<![A-Za-z0-9+.-])[A-Za-z]:(?:\\|/(?!/))|\\\\)[A-Za-z0-9가-힣._\-\\/\[\]()]+(?: +[A-Za-z0-9가-힣._\-\\/\[\]()]+)*",
         "<local-path>",
         seg,
     )
     seg = re.sub(
-        r"(?:\\[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
+        r"(?:\\[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
         "<local-path>",
         seg,
     )
     seg = re.sub(
-        r"(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
+        r"(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
         "<local-path>",
         seg,
     )
