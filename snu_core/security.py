@@ -1743,13 +1743,27 @@ _OS_ROOT_DIRS = frozenset(
 )
 _POSIX_SEG_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*"
 _POSIX_SEG_RE = re.compile(_POSIX_SEG_PAT)
-_SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9._-])/|\\)(?:\.[A-Za-z0-9_-][A-Za-z0-9._-]*|"
-    r"(?!openapi\.json\b)" + _POSIX_SEG_PAT + r"\."
-    + _LOCAL_FILE_EXT_PAT
-    + r")(?=$|[^A-Za-z0-9가-힣_-])",
+_SEG_LOCAL_EXT_BOUNDARY_RE = re.compile(
+    r"\." + _LOCAL_FILE_EXT_PAT + r"(?=$|[^A-Za-z0-9_-])",
     re.I,
 )
+_SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9._-])/|\\)(?:\.[A-Za-z0-9_-][A-Za-z0-9._-]*|"
+    r"(?!openapi\.json(?=$|[^A-Za-z0-9_-]))" + _POSIX_SEG_PAT + r"\."
+    + _LOCAL_FILE_EXT_PAT
+    + r")(?=$|[^A-Za-z0-9_-])",
+    re.I,
+)
+
+
+def _segment_has_local_file_ext(seg_str: str, *, allow_openapi_root: bool) -> bool:
+    for m_ext in _SEG_LOCAL_EXT_BOUNDARY_RE.finditer(seg_str):
+        prefix = seg_str[: m_ext.end()]
+        if allow_openapi_root and prefix.lower() == "openapi.json":
+            continue
+        if len(prefix) > (m_ext.end() - m_ext.start()):
+            return True
+    return False
 
 
 def _looks_like_adjacent_local_path(s: str, idx: int) -> bool:
@@ -1792,12 +1806,12 @@ def _looks_like_adjacent_local_path(s: str, idx: int) -> bool:
             and (seg_str[1].isalnum() or seg_str[1] in ("_", "-"))
         ):
             return True
+        if (not has_next_slash) or (" " in seg_str):
+            if _segment_has_local_file_ext(
+                seg_str, allow_openapi_root=(seg_index == 0 and not has_next_slash)
+            ):
+                return True
         if not has_next_slash:
-            cand = seg_str.rstrip(".")
-            if "." in cand and not (seg_index == 0 and cand.lower() == "openapi.json"):
-                ext = cand.rsplit(".", 1)[-1].lower()
-                if ext in _LOCAL_FILE_EXT_SET:
-                    return True
             break
 
         pos = seg_end
