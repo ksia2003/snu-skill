@@ -103,6 +103,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 작업 | 실행 명령 |
 |---|---|
 | 개설 강좌 검색 (과목명·교과목번호·교수·여석 유무) | `"$SNU" sugang search "<과목명 또는 교과목번호>" [--prof "<교수명>"] [--semester 1\|summer\|2\|winter] [--available]` |
+| 학과·단과대학 개설 강좌 목록 (예: "화생공 전공 뭐 열려?") | `"$SNU" sugang search --dept "<학과·단과대학·줄임말>" [--class 전공\|전필\|전선\|교양] [--limit 30]` |
 | 강의계획서·수강제한·성적비중·주차계획·교재·AI 방침 | `"$SNU" sugang syllabus "<교과목번호 또는 과목명>" [--section 001] [--semester 2]` |
 | 분반별 실시간 수강여석·정원·장바구니 경쟁률·제한 규정 | `"$SNU" sugang seats "<교과목번호 또는 과목명>" [--section 001] [--semester 2]` |
 | 첨부 강의계획서 파일 다운로드 / PDF 즉시 열람 | `"$SNU" sugang download "<교과목번호 또는 과목명>"` / `"$SNU" sugang view "<교과목번호 또는 과목명>" --pages 1-3` |

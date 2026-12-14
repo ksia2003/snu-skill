@@ -753,7 +753,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="sugang_search",
         summary="서울대 수강편람 강좌 검색 및 신청인원·정원·장바구니 인원 조회 (비로그인)",
-        description="서울대 수강신청 시스템(`sugang.snu.ac.kr`)에서 과목명·교과목번호(예: `4190.408`)·교수명·학년도·학기(`1`, `summer`, `2`, `winter`)·과정(`undergrad`/`grad`)·여석 유무로 개설 강좌를 검색합니다.",
+        description="서울대 수강신청 시스템(`sugang.snu.ac.kr`)에서 과목명·교과목번호(예: `4190.408`)·교수명·학년도·학기(`1`, `summer`, `2`, `winter`)·과정(`undergrad`/`grad`)·개설 학과/단과대학(`department`, 예: `화학생물공학부`, `화생공`)·교과구분(`classification`, 예: `전공`, `전필`, `교양`)·여석 유무로 개설 강좌를 검색합니다. `department`나 `classification`을 주면 `query`는 비워도 됩니다 (예: 학과 전공 강좌 전체 목록). 학과 이름이 여러 곳에 맞으면 후보 목록과 함께 오류를 돌려주니 그중 하나로 다시 호출하세요. 겨울·여름 계절학기에 결과가 없으면 다음 정규학기로 자동 전환합니다(`auto_fallback_from_seasonal`).",
         schema={
             "type": "object",
             "properties": {
@@ -768,6 +768,18 @@ TOOLS: list[ToolSpec] = [
                     "maxLength": 100,
                     "default": "",
                     "description": "담당 교수명 필터",
+                },
+                "department": {
+                    "type": "string",
+                    "maxLength": 60,
+                    "default": "",
+                    "description": "개설 학과(부) 또는 단과대학 이름·줄임말·코드 (예: `화학생물공학부`, `화생공`, `컴공`, `공과대학`, `458`)",
+                },
+                "classification": {
+                    "type": "string",
+                    "maxLength": 60,
+                    "default": "",
+                    "description": "교과구분, 쉼표로 여러 개 (`교양`, `전필`, `전선`, `전공`(=전필+전선), `일선`, `교직`, `논문`, `대학원`, `공통`, `학사`)",
                 },
                 "year": {
                     "type": "integer",
@@ -813,6 +825,8 @@ TOOLS: list[ToolSpec] = [
             available_only=a.get("available_only", False),
             page=a.get("page", 1),
             limit=a.get("limit", 10),
+            department=a.get("department", ""),
+            classification=a.get("classification", ""),
         ),
         read_only=True,
         access_tier="public",

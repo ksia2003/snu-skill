@@ -1047,6 +1047,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ssrc = sug_sub.add_parser("search", help="수강편람 개설 강좌 검색 (비로그인)")
     sp_ssrc.add_argument("query", nargs="?", default="", help="과목명 키워드 또는 교과목번호 (예: 인공지능, 4190.408)")
     sp_ssrc.add_argument("--prof", default="", help="담당 교수명")
+    sp_ssrc.add_argument(
+        "--dept", default="", help="개설 학과·단과대학 (예: 화학생물공학부, 화생공, 공과대학, 458). 주면 검색어 생략 가능"
+    )
+    sp_ssrc.add_argument(
+        "--class", dest="classification", default="",
+        help="교과구분 (교양 / 전필 / 전선 / 전공(=전필+전선) / 일선 / 교직 / 논문 / 대학원 / 공통 / 학사, 쉼표로 여러 개)",
+    )
     sp_ssrc.add_argument("--year", type=int, default=None, help="학년도 (예: 2026)")
     sp_ssrc.add_argument("--semester", default="", help="학기 (1 / summer / 2 / winter)")
     sp_ssrc.add_argument("--course-type", default="", help="과정 구분 (all / undergrad·학사 / grad·대학원)")
@@ -1062,8 +1069,15 @@ def build_parser() -> argparse.ArgumentParser:
             if d.get("auto_fallback_from_seasonal")
             else ""
         )
+        filt = []
+        if d.get("department"):
+            dep = d["department"]
+            filt.append(dep["name"] if dep["kind"] == "college" else f"{dep['college']} {dep['name']}")
+        if d.get("classification"):
+            filt.append("+".join(d["classification"]))
+        filt_s = f" ({' / '.join(filt)})" if filt else ""
         print(
-            f"[서울대 수강편람 — {d['year']}학년도 {d['semester_label']}]{fb} "
+            f"[서울대 수강편람 — {d['year']}학년도 {d['semester_label']}{filt_s}]{fb} "
             f"검색 총 {d['total']:,}건 중 {d['count']}건 표시"
         )
         for idx, c in enumerate(d["courses"], 1):
@@ -1083,6 +1097,13 @@ def build_parser() -> argparse.ArgumentParser:
             print(f"   담당/소속: {prof_dept}")
             print(f"   수업시간: {c['schedule'] or '미정 (수강편람에 아직 없음)'}")
             print(f"   인원/여석: {seat_line}")
+        shown_to = (d["page"] - 1) * 10 + d["count"]
+        if d["count"] and d["total"] > shown_to:
+            if d["count"] % 10:
+                print("\n(더 있어: --limit 30 으로 한 번에 30건까지 볼 수 있어)")
+            else:
+                nxt = d["page"] + d["count"] // 10
+                print(f"\n(더 있어: --page {nxt} 로 다음 강좌를 볼 수 있어)")
 
     sp_ssrc.set_defaults(
         func=lambda a: _emit(
@@ -1096,6 +1117,8 @@ def build_parser() -> argparse.ArgumentParser:
                 available_only=a.available,
                 page=a.page,
                 limit=a.limit,
+                department=a.dept,
+                classification=a.classification,
             ),
             a.json,
             _fmt_ssrc,

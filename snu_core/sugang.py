@@ -2,7 +2,8 @@
 SNU Course Catalog, Syllabus & Real-Time Seat Availability Module (`snu_core.sugang`).
 
 Provides zero-dependency tools against `sugang.snu.ac.kr` and `shine.snu.ac.kr`:
-1. `sugang_search` (`access_tier="public"`): Search courses by title, course code, professor,
+1. `sugang_search` (`access_tier="public"`): Search courses by title, course code, professor, offering
+   department or college (`resolve_department`), 교과구분 (classification),
    academic year, semester (`1`, `summer`, `2`, `winter`), degree (`undergrad`/`grad`), grade year,
    and seat availability (`available_only`), returning live enrollment/quota/cart counts.
 2. `sugang_syllabus` (`access_tier="public"`): Fetch full structured syllabus (`cc101ajax`,
@@ -43,7 +44,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from . import etl, library, paths, security
+from . import etl, library, paths, security, sugang_depts
 from .adapters import delivery, pdf
 
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -106,6 +107,34 @@ COURSE_TYPE_CODES: dict[str, str] = {
     "grad": "U040800002",
     "graduate": "U040800002",
     "대학원": "U040800002",
+}
+
+# 교과구분 (`SUBMATT` common codes, in the site's own checkbox order). The search form sends each
+# picked code in its own `srchOpenSubmattFgCd{slot}` field, slot = 1-based position in this list.
+CLASSIFICATION_CODES: tuple[tuple[str, str], ...] = (
+    ("A", "교양"),
+    ("B", "전필"),
+    ("C", "전선"),
+    ("D", "일선"),
+    ("E", "교직"),
+    ("F", "논문"),
+    ("G", "대학원"),
+    ("I", "공통"),
+    ("K", "학사"),
+)
+
+CLASSIFICATION_ALIASES: dict[str, str] = {
+    "a": "A", "교양": "A", "liberal": "A", "general": "A", "ge": "A",
+    "b": "B", "전필": "B", "전공필수": "B", "major_required": "B", "required": "B",
+    "c": "C", "전선": "C", "전공선택": "C", "major_elective": "C", "elective": "C",
+    "d": "D", "일선": "D", "일반선택": "D", "free_elective": "D",
+    "e": "E", "교직": "E", "teaching": "E",
+    "f": "F", "논문": "F", "thesis": "F",
+    "g": "G", "대학원": "G", "graduate": "G",
+    "i": "I", "공통": "I", "common": "I",
+    "k": "K", "학사": "K", "bachelor": "K",
+    # "전공" alone means both major tracks (전필 + 전선).
+    "전공": "B,C", "major": "B,C",
 }
 
 # SNU course codes: e.g. `4190.408`, `M1522.000800`, `L0440.000600`, `F21.100`, `053.003`,
@@ -286,6 +315,228 @@ def _resolve_year_and_semester(
 
     shtm_fg, deta_fg, label = SEMESTER_SPECS[fallback_sem_key]
     return fallback_year, shtm_fg, deta_fg, label, explicit_sem
+
+
+# ==============================================================================
+# 0. Department (개설학과) and 교과구분 filters
+# ==============================================================================
+
+_DEPT_NORM_DROP_RE = re.compile(r"[\s·・.\-_/(),]+")
+_DEPT_SUFFIXES = ("대학원", "학부", "학과", "대학", "전공", "부", "과")
+_DEPT_CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
+_LIVE_DEPT_CACHE: dict[tuple[int, str], list[dict[str, str]]] = {}
+
+# Everyday names that don't match the official name by spelling (normalized key -> department code).
+_DEPT_ALIASES: dict[str, str] = {
+    "수학": "3341", "수학과": "3341", "수리과학": "3341",
+    "화공": "458", "화학공학": "458", "화학공학과": "458",
+    "전기전자": "430", "전자공학": "430", "전기공학": "430", "전전": "430",
+    "컴퓨터과학": "4190", "컴퓨터공학과": "4190", "cs": "4190",
+    "자전": "856A", "자유전공": "856A",
+}
+
+
+def _norm_dept_name(raw: str) -> str:
+    return _DEPT_NORM_DROP_RE.sub("", (raw or "").lower())
+
+
+def _dept_name_variants(name: str) -> set[str]:
+    base = _norm_dept_name(name)
+    if base.startswith("협동과정"):
+        base_wo = base[len("협동과정"):]
+    else:
+        base_wo = base
+    out = {base, base_wo}
+    for b in (base, base_wo):
+        for suf in _DEPT_SUFFIXES:
+            if b.endswith(suf) and len(b) - len(suf) >= 2:
+                out.add(b[: -len(suf)])
+    return {v for v in out if v}
+
+
+def _is_subsequence(needle: str, hay: str) -> bool:
+    it = iter(hay)
+    return all(ch in it for ch in needle)
+
+
+def _snapshot_department_rows() -> list[dict[str, str]]:
+    colleges = {c[0]: c[1] for c in sugang_depts.COLLEGES}
+    rows = [
+        {"kind": "college", "college_code": cd, "dept_code": "", "name": _clean_line(nm),
+         "name_en": en, "college": _clean_line(nm)}
+        for cd, nm, en in sugang_depts.COLLEGES
+    ]
+    rows.extend(
+        {"kind": "department", "college_code": up, "dept_code": cd, "name": _clean_line(nm), "name_en": en,
+         "college": _clean_line(colleges.get(up, ""))}
+        for up, cd, nm, en in sugang_depts.DEPARTMENTS
+    )
+    return rows
+
+
+def _live_department_rows(open_year: int, shtm: str) -> list[dict[str, str]]:
+    """Ask the site for every college and its departments (one request per college); cached per process."""
+    key = (open_year, shtm)
+    if key in _LIVE_DEPT_CACHE:
+        return _LIVE_DEPT_CACHE[key]
+    meta = _sugang_post_json(
+        "/sugang/cc/cc100ajax.action", {"srchOpenSchyy": str(open_year), "srchOpenShtm": shtm}
+    )
+    rows: list[dict[str, str]] = []
+    for up in meta.get("UP_DEPT") or []:
+        if not isinstance(up, dict):
+            continue
+        up_cd = str(up.get("deptCd") or "").strip()
+        up_nm = _clean_line(str(up.get("deptKorNm") or ""))
+        if not up_cd or not _DEPT_CODE_RE.fullmatch(up_cd):
+            continue
+        rows.append({"kind": "college", "college_code": up_cd, "dept_code": "", "name": up_nm,
+                     "name_en": _clean_line(str(up.get("deptEngNm") or "")), "college": up_nm})
+        data = _sugang_post_json(
+            "/sugang/cc/cc100DeptAjax.action",
+            {"openUpDeptCd": up_cd, "srchOpenSchyy": str(open_year), "srchOpenShtm": shtm},
+        )
+        for d in data.get("DEPT") or []:
+            if not isinstance(d, dict):
+                continue
+            d_cd = str(d.get("deptCd") or "").strip()
+            if not d_cd or not _DEPT_CODE_RE.fullmatch(d_cd):
+                continue
+            rows.append({"kind": "department", "college_code": up_cd, "dept_code": d_cd,
+                         "name": _clean_line(str(d.get("deptKorNm") or "")),
+                         "name_en": _clean_line(str(d.get("deptEngNm") or "")), "college": up_nm})
+    _LIVE_DEPT_CACHE[key] = rows
+    return rows
+
+
+def _match_department_rows(query: str, rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Best-tier matches: code, exact name (suffix-insensitive), substring, then abbreviation (화생공)."""
+    raw = (query or "").strip()
+    q = _norm_dept_name(raw)
+    if not q:
+        return []
+    code_hits = [r for r in rows if raw in (r["dept_code"], r["college_code"]) and
+                 (r["dept_code"] == raw or (r["kind"] == "college" and r["college_code"] == raw))]
+    if code_hits:
+        return code_hits
+    alias_cd = _DEPT_ALIASES.get(q)
+    if alias_cd:
+        alias_hits = [r for r in rows if r["dept_code"] == alias_cd]
+        if alias_hits:
+            return alias_hits
+    q_vars = _dept_name_variants(raw)
+    tiers: list[list[dict[str, str]]] = [[], [], [], []]
+    for r in rows:
+        name_n = _norm_dept_name(r["name"])
+        en_n = _norm_dept_name(r["name_en"])
+        if q_vars & _dept_name_variants(r["name"]) or (en_n and q == en_n):
+            tiers[0].append(r)
+        elif q in name_n or (len(q) >= 3 and en_n and q in en_n):
+            tiers[1].append(r)
+        elif len(q) >= 2 and any(v and _is_subsequence(v, name_n) for v in q_vars if len(v) >= 2) \
+                and name_n[:1] == q[:1]:
+            tiers[2].append(r)
+    for tier in tiers:
+        if tier:
+            return tier
+    return []
+
+
+def _collapse_department_matches(hits: list[dict[str, str]]) -> list[dict[str, str]]:
+    # A college plus only its own departments (e.g. "경영" -> 경영대학 + 경영학과) -> the college.
+    colleges = [h for h in hits if h["kind"] == "college"]
+    if len(colleges) == 1:
+        up = colleges[0]["college_code"]
+        if all(h["kind"] == "college" or h["college_code"] == up for h in hits):
+            return colleges
+    seen: set[tuple[str, str]] = set()
+    out = []
+    for h in hits:
+        k = (h["college_code"], h["dept_code"])
+        if k not in seen:
+            seen.add(k)
+            out.append(h)
+    return out
+
+
+def _dept_label(row: dict[str, str]) -> str:
+    if row["kind"] == "college":
+        return f"{row['name']} (단과대학 전체, 코드 {row['college_code']})"
+    return f"{row['name']} ({row['college']}, 코드 {row['dept_code']})"
+
+
+def resolve_department(
+    name: str, *, open_year: int | None = None, shtm: str = ""
+) -> dict[str, str]:
+    """
+    Map a Korean/English department or college name (or code) to the catalog's filter codes.
+
+    Returns `{"kind", "college_code", "dept_code", "name", "college"}`. Raises `InputValidationError`
+    listing candidates when the name is ambiguous or unknown. Uses the built-in snapshot first and the
+    live site only when the snapshot has no match.
+    """
+    raw = (name or "").strip()
+    if not raw:
+        raise security.InputValidationError("학과·단과대학 이름(`dept`)이 비어 있어.")
+    if len(raw) > 60:
+        raise security.InputValidationError("학과·단과대학 이름(`dept`)은 60자 이하여야 해.")
+    hits = _collapse_department_matches(_match_department_rows(raw, _snapshot_department_rows()))
+    if not hits and open_year is not None and shtm:
+        try:
+            live = _live_department_rows(open_year, shtm)
+        except Exception:
+            live = []
+        hits = _collapse_department_matches(_match_department_rows(raw, live))
+    if len(hits) == 1:
+        h = hits[0]
+        return {k: h[k] for k in ("kind", "college_code", "dept_code", "name", "college")}
+    if not hits:
+        raise security.InputValidationError(
+            f"'{raw}'에 맞는 학과·단과대학을 수강편람에서 못 찾았어. 정식 이름(예: 화학생물공학부, 공과대학)으로 다시 해 줘."
+        )
+    shown = hits[:12]
+    more = f" 외 {len(hits) - len(shown)}곳" if len(hits) > len(shown) else ""
+    cand = "; ".join(_dept_label(h) for h in shown)
+    raise security.InputValidationError(
+        f"'{raw}'에 맞는 곳이 여러 개야: {cand}{more}. 이 중 하나의 이름이나 코드로 다시 해 줘."
+    )
+
+
+def _parse_classifications(raw: Any) -> list[str]:
+    """`'전필,전선'`, `['전공']`, `'major_required'` -> ordered unique 교과구분 codes (`['B', 'C']`)."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = re.split(r"[,\s/]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        parts = []
+        for x in raw:
+            if not isinstance(x, str):
+                raise security.InputValidationError("교과구분(`classification`)은 문자열이어야 해.")
+            parts.extend(re.split(r"[,\s/]+", x))
+    else:
+        raise security.InputValidationError("교과구분(`classification`)은 문자열이어야 해.")
+    picked: list[str] = []
+    for p in parts:
+        key = p.strip().lower()
+        if not key or key in ("all", "전체"):
+            continue
+        codes = CLASSIFICATION_ALIASES.get(key)
+        if not codes:
+            allowed = ", ".join(nm for _cd, nm in CLASSIFICATION_CODES)
+            raise security.InputValidationError(
+                f"교과구분 '{p.strip()[:20]}'은 몰라. {allowed}, 전공(전필+전선) 중에서 골라 줘."
+            )
+        for c in codes.split(","):
+            if c not in picked:
+                picked.append(c)
+    order = [cd for cd, _nm in CLASSIFICATION_CODES]
+    return sorted(picked, key=order.index)
+
+
+def _classification_form_fields(codes: list[str]) -> dict[str, str]:
+    order = [cd for cd, _nm in CLASSIFICATION_CODES]
+    return {f"srchOpenSubmattFgCd{order.index(c) + 1}": c for c in codes}
 
 
 # ==============================================================================
@@ -644,6 +895,7 @@ def _execute_sugang_search_once(
     page: int,
     limit: int,
     include_blank_professor: bool = False,
+    extra_form: dict[str, str] | None = None,
 ) -> tuple[int, int, bool, list[dict[str, Any]]]:
     pages_needed = max(1, min(3, (limit + 9) // 10))
     collected: list[dict[str, Any]] = []
@@ -668,6 +920,8 @@ def _execute_sugang_search_once(
             form["srchOpenShyr"] = str(grade_year)
         if available_only:
             form["srchIsAplyAvailable"] = "Y"
+        if extra_form:
+            form.update(extra_form)
 
         raw = _sugang_fetch("/sugang/cc/cc100InterfaceSrch.action", form=form)
         tot, explicit_tot, batch = _parse_sugang_search_html_with_meta(raw.decode("utf-8", "replace"))
@@ -707,9 +961,17 @@ def sugang_search(
     available_only: bool = False,
     page: int = 1,
     limit: int = 10,
+    department: str = "",
+    classification: Any = "",
     _include_blank_professor: bool = False,
 ) -> dict[str, Any]:
-    """Search SNU Course Catalog (`sugang.snu.ac.kr`) with live enrollment, quota, and cart counts."""
+    """
+    Search SNU Course Catalog (`sugang.snu.ac.kr`) with live enrollment, quota, and cart counts.
+
+    `department` filters by the offering department or college (name, abbreviation like `화생공`,
+    or code); `classification` by 교과구분 (`교양`, `전필`, `전선`, `전공` = 전필+전선, ...). With
+    either filter the keyword `query` may be empty.
+    """
     if isinstance(page, bool) or not isinstance(page, int) or not (1 <= page <= 500):
         raise security.InputValidationError("페이지(`page`)는 1~500 사이의 정수여야 해.")
     if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 30):
@@ -734,7 +996,21 @@ def sugang_search(
     code_filter = parsed_q if is_code else ""
     name_filter = "" if is_code else parsed_q
 
+    class_codes = _parse_classifications(classification)
+    dept_raw = (department or "").strip() if isinstance(department, str) else ""
+    if department and not isinstance(department, str):
+        raise security.InputValidationError("학과·단과대학(`department`)은 문자열이어야 해.")
+
     open_year, shtm_fg, deta_fg, sem_label, explicit_sem = _resolve_year_and_semester(year, semester)
+
+    dept_row: dict[str, str] | None = None
+    extra_form: dict[str, str] = {}
+    if dept_raw:
+        dept_row = resolve_department(dept_raw, open_year=open_year, shtm=f"{shtm_fg}{deta_fg}")
+        extra_form["srchOpenUpDeptCd"] = dept_row["college_code"]
+        if dept_row["kind"] == "department":
+            extra_form["srchOpenDeptCd"] = dept_row["dept_code"]
+    extra_form.update(_classification_form_fields(class_codes))
 
     total, raw_seen, explicit_zero, courses = _execute_sugang_search_once(
         open_year=open_year,
@@ -750,6 +1026,7 @@ def sugang_search(
         page=page,
         limit=limit,
         include_blank_professor=_include_blank_professor,
+        extra_form=extra_form,
     )
 
     auto_fallback_from = ""
@@ -758,11 +1035,10 @@ def sugang_search(
         and explicit_zero
         and total == 0
         and raw_seen == 0
-        and page == 1
         and not available_only
         and not explicit_sem
         and deta_fg == "U000300002"
-        and (parsed_q or prof_clean)
+        and (parsed_q or prof_clean or dept_row or class_codes)
     ):
         # During summer/winter seasonal periods, automatically fall back to a regular semester
         # ONLY when the seasonal search page explicitly confirmed 0 matching courses (`fc-orange == 0`).
@@ -788,6 +1064,7 @@ def sugang_search(
                 page=page,
                 limit=limit,
                 include_blank_professor=_include_blank_professor,
+                extra_form=extra_form,
             )
             open_year, shtm_fg, deta_fg = cand_year, cand_shtm, "U000300001"
             total, raw_seen, explicit_zero, courses = res_c
@@ -809,6 +1086,11 @@ def sugang_search(
         "courses": courses,
         "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
     }
+    if dept_row:
+        out["department"] = dept_row
+    if class_codes:
+        names = dict(CLASSIFICATION_CODES)
+        out["classification"] = [names[c] for c in class_codes]
     if auto_fallback_from:
         out["auto_fallback_from_seasonal"] = auto_fallback_from
     return out
