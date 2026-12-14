@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, certificates, dept_notices, etl, library, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, certificates, dept_notices, etl, library, library_seats, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan, tuition
 
 
 def _ensure_utf8_streams() -> None:
@@ -389,6 +389,163 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
     )
+
+    # --- 열람실 좌석·스터디룸 (관정관·본관 좌석 예약 사이트) + 모든 도서관 시설 안내 ---
+    def _fmt_spaces(d: dict[str, Any]) -> None:
+        print(f"[서울대 도서관 시설] {d['count']}곳")
+        for s in d["spaces"]:
+            where = " ".join(x for x in (s.get("library"), s.get("floor")) if x)
+            print(f"- {s['name']} ({where})" + (f" | {s['hours']}" if s.get("hours") else ""))
+            if s.get("booking"):
+                print(f"    예약: {s['booking']}" + (f" ({s['booking_url']})" if s.get("booking_url") else ""))
+
+    sp_sp = lib_sub.add_parser("spaces", help="모든 도서관의 열람실·스터디룸·캐럴 안내 (위치·시간·규칙·예약 방법)")
+    sp_sp.add_argument("query", nargs="?", default="")
+    sp_sp.add_argument("--library", default="")
+    sp_sp.add_argument("--json", action="store_true")
+    sp_sp.set_defaults(func=lambda a: _emit(library_seats.library_spaces(a.query, library=a.library), a.json, _fmt_spaces))
+
+    def _fmt_seat_status(d: dict[str, Any]) -> None:
+        print(f"[관정관·본관 좌석 현황] {d['as_of']}")
+        kinds = {"seat": "좌석 예약", "room": "방 예약", "onsite": "현장", "not_online": "온라인 불가", "closed": "이용 제한"}
+        for s in d["sectors"]:
+            cnt = f" {s['free']}/{s['total']} 남음" if s.get("total") is not None else ""
+            print(f"- {s['sector']} {s['library']} {s['floor']} {s['name']} [{kinds.get(s['kind'], s['kind'])}]{cnt}")
+
+    def _fmt_seats_free(d: dict[str, Any]) -> None:
+        s = d["sector"]
+        print(f"[{s['name']}] {d['date']} {d['time']} 빈 좌석 {d['free_count']}/{d['total']}")
+        if d["free_seats"]:
+            print("  " + ", ".join(d["free_seats"]))
+        if d.get("free_accessible_seats"):
+            print("  장애인석: " + ", ".join(d["free_accessible_seats"]))
+
+    def _fmt_rooms_free(d: dict[str, Any]) -> None:
+        print(f"[스터디룸 빈 시간] {d['date']}")
+        for g in d["sectors"]:
+            ppl = f"{g['min_people']}~{g['max_people']}명" if g.get("max_people") else f"{g['min_people']}명 이상"
+            print(f"- {g['sector']} {g['library']} {g['floor']} {g['name']} ({ppl})")
+            for r in g["rooms"]:
+                print(f"    {r['room']}: {', '.join(r['free']) or '빈 시간 없음'}")
+
+    def _fmt_my_bookings(d: dict[str, Any]) -> None:
+        print(f"[내 좌석·스터디룸 예약] {d['since']}~{d['until']} (진행 중 {len(d['active'])}건)")
+        for b in d["bookings"]:
+            acts = [n for n, k in (("취소", "can_cancel"), ("반납", "can_return"), ("연장", "can_extend"), ("이동", "can_move")) if b.get(k)]
+            print(f"- #{b['id']} {b['status']} | {b['place']} {b['seat']} | {b['start']}~{b['end']}" + (f" | 가능: {','.join(acts)}" if acts else ""))
+
+    def _fmt_lib_act(d: dict[str, Any]) -> None:
+        head = {"preview": "[미리 보기, 아직 안 보냄]", "not_ready": "[아직 못 보냄]", "booked": "[예약됨]", "done": "[완료]", "refused": "[거절됨]"}.get(d.get("status", ""), "")
+        b = d.get("booking") or {}
+        what = (
+            f"{d['sector']['name']} {d.get('seat') or d.get('room')} {d['date']} {d['time']}"
+            if "sector" in d
+            else f"#{b.get('id')} {b.get('place', '')} {b.get('seat', '')} ({d['action']})"
+        )
+        print(f"{head} {what}")
+        if d.get("people"):
+            print(f"  인원 {d['people']}명 (최소 {d['min_people']}) | 용도 {d.get('purpose')} | 연락처: {d.get('contact')}")
+        for p in d.get("problems") or []:
+            print(f"  - {p}")
+        if d.get("pledge"):
+            print(f"  서약서: {d['pledge']}")
+        if d.get("existing_booking"):
+            e = d["existing_booking"]
+            print(f"  이미 있는 예약: #{e['id']} {e['place']} {e['seat']} {e['start']}~{e['end']}")
+        if d.get("message"):
+            print(f"  {d['message']}")
+
+    sp_seat = lib_sub.add_parser("seat", help="관정관·본관 열람실 좌석·스터디룸 조회와 예약·취소·반납·연장·이동")
+    seat_sub = sp_seat.add_subparsers(dest="seat_action", required=True)
+
+    s_st = seat_sub.add_parser("status", help="모든 구역의 지금 좌석 현황과 구역 번호")
+    s_st.add_argument("--json", action="store_true")
+    s_st.set_defaults(func=lambda a: _emit(library_seats.library_seat_status(), a.json, _fmt_seat_status))
+
+    s_fr = seat_sub.add_parser("free", help="열람실 한 구역의 빈 좌석")
+    s_fr.add_argument("sector")
+    s_fr.add_argument("--date", default="")
+    s_fr.add_argument("--start", default="")
+    s_fr.add_argument("--hours", type=float, default=None)
+    s_fr.add_argument("--limit", type=int, default=80)
+    s_fr.add_argument("--json", action="store_true")
+    s_fr.set_defaults(
+        func=lambda a: _emit(
+            library_seats.library_seats_free(a.sector, date=a.date, start=a.start, hours=a.hours, limit=a.limit), a.json, _fmt_seats_free
+        )
+    )
+
+    s_rm = seat_sub.add_parser("rooms", help="그룹스터디룸·미디어 공간의 빈 시간대")
+    s_rm.add_argument("--date", default="")
+    s_rm.add_argument("--sector", default="")
+    s_rm.add_argument("--people", type=int, default=0)
+    s_rm.add_argument("--json", action="store_true")
+    s_rm.set_defaults(
+        func=lambda a: _emit(library_seats.library_rooms_free(date=a.date, sector=a.sector, people=a.people), a.json, _fmt_rooms_free)
+    )
+
+    s_my = seat_sub.add_parser("my", help="내 좌석·스터디룸 예약")
+    s_my.add_argument("--since", default="")
+    s_my.add_argument("--until", default="")
+    s_my.add_argument("--json", action="store_true")
+    s_my.set_defaults(func=lambda a: _emit(library_seats.library_my_bookings(since=a.since, until=a.until), a.json, _fmt_my_bookings))
+
+    s_bk = seat_sub.add_parser("book", help="열람실 좌석 예약 (기본 미리 보기)")
+    s_bk.add_argument("sector")
+    s_bk.add_argument("seat")
+    s_bk.add_argument("--date", default="")
+    s_bk.add_argument("--start", default="")
+    s_bk.add_argument("--hours", type=float, default=None)
+    s_bk.add_argument("--execute", action="store_true", help="실제로 예약")
+    s_bk.add_argument("--json", action="store_true")
+    s_bk.set_defaults(
+        func=lambda a: _emit(
+            library_seats.library_seat_book(a.sector, a.seat, date=a.date, start=a.start, hours=a.hours, execute=a.execute), a.json, _fmt_lib_act
+        )
+    )
+
+    s_rb = seat_sub.add_parser("room-book", help="그룹스터디룸 예약 (기본 미리 보기)")
+    s_rb.add_argument("sector")
+    s_rb.add_argument("room")
+    s_rb.add_argument("--date", default="")
+    s_rb.add_argument("--start", required=True)
+    s_rb.add_argument("--hours", type=float, default=2)
+    s_rb.add_argument("--purpose", default="과제", choices=list(library_seats.PURPOSES))
+    s_rb.add_argument("--member", action="append", default=[], help="동반 이용자 '이름:학번' (여러 번)")
+    s_rb.add_argument("--phone", default="")
+    s_rb.add_argument("--email", default="")
+    s_rb.add_argument("--agree-pledge", action="store_true")
+    s_rb.add_argument("--execute", action="store_true", help="실제로 예약")
+    s_rb.add_argument("--json", action="store_true")
+    s_rb.set_defaults(
+        func=lambda a: _emit(
+            library_seats.library_room_book(
+                a.sector, a.room, date=a.date, start=a.start, hours=a.hours, purpose=a.purpose, members=a.member,
+                phone=a.phone, email=a.email, agree_pledge=a.agree_pledge, execute=a.execute,
+            ),
+            a.json,
+            _fmt_lib_act,
+        )
+    )
+
+    for _act, _help in (("cancel", "사용 전 예약 취소"), ("return", "사용 중 좌석 반납"), ("extend", "사용 중 좌석 연장"), ("move", "사용 중 다른 좌석으로 이동")):
+        s_ac = seat_sub.add_parser(_act, help=f"{_help} (기본 미리 보기)")
+        s_ac.add_argument("id", type=int)
+        if _act == "extend":
+            s_ac.add_argument("--hours", type=float, default=None)
+        if _act == "move":
+            s_ac.add_argument("seat")
+        s_ac.add_argument("--execute", action="store_true", help="실제로 보냄")
+        s_ac.add_argument("--json", action="store_true")
+        s_ac.set_defaults(
+            func=lambda a, _act=_act: _emit(
+                library_seats.library_booking_act(
+                    _act, a.id, hours=getattr(a, "hours", None), seat=getattr(a, "seat", ""), execute=a.execute
+                ),
+                a.json,
+                _fmt_lib_act,
+            )
+        )
 
     sp_st = lib_sub.add_parser("status", help="내 도서관 이용 현황 요약")
     sp_st.add_argument("--json", action="store_true")

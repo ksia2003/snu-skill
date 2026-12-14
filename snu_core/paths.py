@@ -135,6 +135,11 @@ def mysnu_state_file() -> Path:
     return get_data_dir() / "mysnu_state.json"
 
 
+def library_seat_state_file() -> Path:
+    """Cached library seat-booking site (k-rsv) session cookies (`0600`), tied to the SSO session they came from."""
+    return get_data_dir() / "library_seat_state.json"
+
+
 def local_browser_session_file() -> Path:
     return get_data_dir() / "local_browser.json"
 

@@ -49,6 +49,11 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 국내 전자책(북큐브·예스24·교보) 검색 | `"$SNU" library domestic "<검색어>"` |
 | 오늘 도서관·열람실 실시간 운영시간 | `"$SNU" library hours [--branch 중앙]` |
 | 스터디룸·관정관 등 시설 예약 경로 | `"$SNU" library facilities` |
+| 모든 도서관 열람실·스터디룸·캐럴 안내 (시간·규칙·예약 방법) | `"$SNU" library spaces ["스터디룸"] [--library 경영]` |
+| 관정관·본관 실시간 좌석 현황 / 빈 좌석 / 스터디룸 빈 시간 | `"$SNU" library seat status` / `seat free "7A 2구역" --start 14:00 --hours 3` / `seat rooms --date tomorrow --people 4` |
+| 열람실 좌석 예약 (미리 보기 → `--execute`) | `"$SNU" library seat book 17202 7193 --start 14:00 --hours 3` |
+| 스터디룸 예약 (동반자 이름:학번, 미리 보기 → `--execute`) | `"$SNU" library seat room-book 14103 G405 --date tomorrow --start 13:00 --hours 2 --member 이름:학번 ...` |
+| 내 좌석 예약 / 취소·반납·연장·좌석 이동 | `"$SNU" library seat my` / `seat cancel\|return <ID>` / `seat extend <ID> --hours 1` / `seat move <ID> <좌석>` |
 | 자료 ID → 실제 원문·교외접속 URL 해석 | `"$SNU" library resolve "<record_id 또는 URL>"` |
 | 내 현황 요약 / 대출 목록 / 과거 이력 | `"$SNU" library status` / `"$SNU" library loans [--history]` |
 | 반납 기한 연장 (전체 / 번호 지정) | `"$SNU" library renew --all` / `"$SNU" library renew 1` |

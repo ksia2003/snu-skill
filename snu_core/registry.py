@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, campus, certificates, dept_notices, etl, library, mysnu, portal, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, certificates, dept_notices, etl, library, library_seats, mysnu, portal, sugang, sugang_account, sugang_plan, tuition
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -201,6 +201,175 @@ TOOLS: list[ToolSpec] = [
         handler=lambda _a: library.library_facilities(),
         read_only=True,
         access_tier="public",
+    ),
+    ToolSpec(
+        name="library_spaces",
+        summary="서울대 모든 도서관의 열람실·스터디룸·캐럴·라운지 안내 (이용 시간·규칙·예약 방법)",
+        description="서울대 도서관 시설 안내 목록(중앙도서관 본관·관정관과 사회과학·경영·농학·수의학·음악·의학·국제학·치의학·법학 등 분관)에서 열람실, 그룹스터디룸, 1인 학습실, 노트북존, 캐럴, 라운지 등 39곳 남짓의 위치·층·이용 시간·연락처·이용 규칙·예약 방법(현장, 앱, 신청서, 예약 사이트 링크)을 돌려줍니다. `query`로 이름·규칙 검색, `library`로 도서관을 거릅니다. 로그인 없이 됩니다. 관정관·본관의 실시간 좌석과 예약은 `library_seat_status`·`library_seats_free`·`library_rooms_free`를 쓰세요.",
+        schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "maxLength": 100, "default": "", "description": "시설 이름·규칙 검색어 (예: 스터디룸, 24시간, 노트북)"},
+                "library": {"type": "string", "maxLength": 60, "default": "", "description": "도서관 이름 일부 (예: 관정관, 경영, 법학)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: library_seats.library_spaces(a.get("query", ""), library=a.get("library", "")),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="library_seat_status",
+        summary="관정관·본관 열람실·스터디룸 실시간 좌석 현황과 구역 번호 (본인 로그인)",
+        description="중앙도서관 좌석 예약 사이트에서 관정관·본관 모든 구역의 지금 남은 좌석/전체 좌석과 구역 번호(`sector`), 예약 방식(`kind`: seat=좌석 예약, room=그룹스터디룸 등 방 단위 시간 예약, onsite=현장 배정만, not_online=온라인 예약 불가, closed=이용 제한)을 돌려줍니다. 학교 사이트가 로그인한 사람에게만 보여 주므로 본인 로그인이 필요합니다. 다른 분관 시설은 `library_spaces`를 쓰세요.",
+        schema={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=lambda _a: library_seats.library_seat_status(),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="library_seats_free",
+        summary="열람실 한 구역의 빈 좌석 번호 (시간대 지정)",
+        description="열람실 좌석 구역(`library_seat_status`의 kind=seat) 하나에서 주어진 시간대에 예약할 수 있는 좌석 번호를 돌려줍니다. `sector`는 구역 번호나 이름(예: `17202`, `7A 2구역`, `3B`)입니다. 시작 시각을 생략하면 다음 30분 단위 시각부터, 시간을 생략하면 3시간(마감까지)입니다. 열람실은 당일만, 07:00~23:00, 1~6시간 예약입니다.",
+        schema={
+            "type": "object",
+            "required": ["sector"],
+            "properties": {
+                "sector": {"type": "string", "maxLength": 60, "description": "구역 번호 또는 이름"},
+                "date": {"type": "string", "maxLength": 12, "default": "", "description": "YYYY-MM-DD, today, tomorrow, +2 (생략 시 오늘)"},
+                "start": {"type": "string", "maxLength": 8, "default": "", "description": "시작 시각 HH:MM (30분 단위)"},
+                "hours": {"type": "number", "minimum": 0.5, "maximum": 6, "description": "이용 시간(시간, 0.5 단위)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 600, "default": 80},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: library_seats.library_seats_free(
+            a["sector"], date=a.get("date", ""), start=a.get("start", ""), hours=a.get("hours"), limit=a.get("limit", 80)
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="library_rooms_free",
+        summary="그룹스터디룸·미디어 공간의 날짜별 빈 시간대와 인원 조건",
+        description="관정관·본관의 방 단위 예약 공간(그룹스터디룸 20·10·8·6인실, 창의미디어스페이스, 미디어캐럴, XR Experience Center, Creative Media Studio, 본관 미디어 랩) 각 방의 그 날 빈 시간대(30분 단위)와 최소·최대 인원을 돌려줍니다. 오늘부터 3일 뒤까지 조회·예약할 수 있습니다. `people`을 주면 그 인원으로 쓸 수 있는 구역만, `sector`를 주면 그 구역만 봅니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "maxLength": 12, "default": "", "description": "YYYY-MM-DD, today, tomorrow, +2 (생략 시 오늘)"},
+                "sector": {"type": "string", "maxLength": 60, "default": "", "description": "구역 번호 또는 이름 (생략 시 전체)"},
+                "people": {"type": "integer", "minimum": 0, "maximum": 30, "default": 0, "description": "본인 포함 인원"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: library_seats.library_rooms_free(date=a.get("date", ""), sector=a.get("sector", ""), people=a.get("people", 0)),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="library_my_bookings",
+        summary="내 열람실 좌석·스터디룸 예약 내역과 진행 중인 예약",
+        description="좌석 예약 사이트의 내 예약(예약번호 `id`, 상태, 장소, 좌석·방, 시작·종료, 반납 시각)과 지금 취소·반납·연장·좌석 이동이 가능한지(`can_cancel` 등)를 돌려줍니다. 기본 기간은 30일 전부터 7일 뒤까지입니다. `id`로 `library_booking_act`를 부릅니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "since": {"type": "string", "maxLength": 12, "default": "", "description": "YYYY-MM-DD"},
+                "until": {"type": "string", "maxLength": 12, "default": "", "description": "YYYY-MM-DD"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: library_seats.library_my_bookings(since=a.get("since", ""), until=a.get("until", "")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="library_seat_book",
+        summary="열람실 좌석 예약 (기본은 미리 보기, 전체 모드)",
+        description="열람실 좌석 하나를 예약합니다. `sector`(구역 번호·이름), `seat`(좌석 번호, `library_seats_free`에서 확인), 시작 시각과 이용 시간(1~6시간)을 줍니다. 기본은 미리 보기로 좌석이 그 시간에 비어 있는지 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 예약합니다. 예약 뒤 30분 안에 열람실 키오스크에서 배정을 확인해야 하며, 안 하면 자동 반납되고 예약 부도로 쌓입니다(5회면 10일간 배정 불가). 이미 다른 예약이 있으면 사이트가 거절하고 그 예약 정보를 돌려줍니다.",
+        schema={
+            "type": "object",
+            "required": ["sector", "seat"],
+            "properties": {
+                "sector": {"type": "string", "maxLength": 60, "description": "구역 번호 또는 이름"},
+                "seat": {"type": "string", "maxLength": 40, "description": "좌석 번호 (예: 3501)"},
+                "date": {"type": "string", "maxLength": 12, "default": "", "description": "YYYY-MM-DD, today, tomorrow, +2 (생략 시 오늘)"},
+                "start": {"type": "string", "maxLength": 8, "default": "", "description": "시작 시각 HH:MM (생략 시 다음 30분 단위)"},
+                "hours": {"type": "number", "minimum": 1, "maximum": 6, "description": "이용 시간(시간, 0.5 단위, 기본 3)"},
+                "execute": {"type": "boolean", "default": False, "description": "true면 실제로 예약 (기본 false = 미리 보기)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: library_seats.library_seat_book(
+            a["sector"], a["seat"], date=a.get("date", ""), start=a.get("start", ""), hours=a.get("hours"), execute=a.get("execute", False)
+        ),
+        read_only=False,
+        destructive=False,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="library_room_book",
+        summary="그룹스터디룸·미디어 공간 예약 (기본은 미리 보기, 전체 모드)",
+        description="방 단위 공간(그룹스터디룸 등)을 날짜·시각·시간(30분~3시간)으로 예약합니다. 본인은 자동으로 들어가고, 최소 인원을 채울 동반 이용자를 `members`에 `{\"name\": \"이름\", \"student_id\": \"학번\"}`로 줍니다(학교가 이름·학번을 확인). 사용 용도 `purpose`(강의·과제·동아리활동·연구·취업·기타)가 필요하고, 연락처·이메일은 학교에 등록된 값을 그대로 씁니다(출력하지 않음, 바꾸려면 `phone`·`email`). 서약서 동의가 필요한 방이면 미리 보기에 서약 내용(`pledge`)을 돌려주니, 학생이 동의하면 `agree_pledge=true`로 부릅니다. 기본은 미리 보기로 빈 시간·인원·동반자 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 예약합니다. 연장은 안 되고, 시작 전에 `library_booking_act`로 취소할 수 있습니다.",
+        schema={
+            "type": "object",
+            "required": ["sector", "room", "start"],
+            "properties": {
+                "sector": {"type": "string", "maxLength": 60, "description": "구역 번호 또는 이름 (예: 14103, 4층 6인실)"},
+                "room": {"type": "string", "maxLength": 40, "description": "방 이름 (예: G405, STUDIO A)"},
+                "date": {"type": "string", "maxLength": 12, "default": "", "description": "YYYY-MM-DD, today, tomorrow, +2 (생략 시 오늘)"},
+                "start": {"type": "string", "maxLength": 8, "description": "시작 시각 HH:MM (30분 단위)"},
+                "hours": {"type": "number", "minimum": 0.5, "maximum": 3, "default": 2, "description": "이용 시간(시간, 0.5 단위)"},
+                "purpose": {"type": "string", "enum": list(library_seats.PURPOSES), "default": "과제"},
+                "members": {
+                    "type": "array",
+                    "maxItems": 30,
+                    "items": {
+                        "type": "object",
+                        "required": ["name", "student_id"],
+                        "properties": {"name": {"type": "string", "maxLength": 40}, "student_id": {"type": "string", "maxLength": 20}},
+                        "additionalProperties": False,
+                    },
+                    "default": [],
+                    "description": "본인 외 동반 이용자",
+                },
+                "phone": {"type": "string", "maxLength": 20, "default": "", "description": "연락처 (생략 시 학교 등록값)"},
+                "email": {"type": "string", "maxLength": 254, "default": "", "description": "이메일 (생략 시 학교 등록값)"},
+                "agree_pledge": {"type": "boolean", "default": False, "description": "방의 서약서 내용에 학생이 동의함"},
+                "execute": {"type": "boolean", "default": False, "description": "true면 실제로 예약 (기본 false = 미리 보기)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: library_seats.library_room_book(
+            a["sector"], a["room"], date=a.get("date", ""), start=a["start"], hours=a.get("hours", 2), purpose=a.get("purpose", "과제"),
+            members=a.get("members") or [], phone=a.get("phone", ""), email=a.get("email", ""),
+            agree_pledge=a.get("agree_pledge", False), execute=a.get("execute", False),
+        ),
+        read_only=False,
+        destructive=False,
+        access_tier="full",
+    ),
+    ToolSpec(
+        name="library_booking_act",
+        summary="내 좌석·스터디룸 예약 취소·반납·연장·좌석 이동 (기본은 미리 보기, 전체 모드)",
+        description="`library_my_bookings`의 예약 `id` 하나에 대해: `cancel`(사용 시작 전 예약 취소), `return`(사용 중인 좌석 반납), `extend`(사용 중인 열람실 좌석 연장, `hours`, 기본 1시간, 뒤 예약·운영 종료 시각까지), `move`(사용 중 같은 구역의 다른 빈 좌석 `seat`로 이동). 기본은 미리 보기로 상태와 가능 여부만 확인하고 아무것도 보내지 않습니다. `execute=true`면 실제로 보내고 바뀐 예약 상태를 다시 읽어 돌려줍니다.",
+        schema={
+            "type": "object",
+            "required": ["action", "id"],
+            "properties": {
+                "action": {"type": "string", "enum": list(library_seats.ACTIONS)},
+                "id": {"type": "integer", "minimum": 1, "description": "예약 번호"},
+                "hours": {"type": "number", "minimum": 0.5, "maximum": 6, "description": "연장 시간 (extend)"},
+                "seat": {"type": "string", "maxLength": 40, "default": "", "description": "옮길 좌석 번호 (move)"},
+                "execute": {"type": "boolean", "default": False, "description": "true면 실제로 보냄 (기본 false = 미리 보기)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: library_seats.library_booking_act(
+            a["action"], a["id"], hours=a.get("hours"), seat=a.get("seat", ""), execute=a.get("execute", False)
+        ),
+        read_only=False,
+        destructive=True,
+        access_tier="full",
     ),
     ToolSpec(
         name="library_status",

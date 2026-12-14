@@ -56,9 +56,18 @@ the screen structure first. Act features are on the same list.
    the seasonal bill's field names, postal certificate applications, the
    OZ-printed internet certificates and bill PDF, and the 교육비납입증명서
    confirmation step.
+   Library seats and study rooms: done (`snu library spaces`, `snu library
+   seat status|free|rooms|my|book|room-book|cancel|return|extend|move`).
+   Every SNU library's facility directory (public), live seat counts of every
+   관정관/본관 zone, free seats and study-room time slots with group sizes,
+   my bookings, and seat booking, study-room booking with companions checked
+   by the school, cancel, return, extend and seat move (preview by default,
+   full mode only). Still open: a live send of each act (request shapes read
+   from the site's scripts), and the branch libraries' own booking systems
+   (forms and apps outside the central booking site).
 6. Enrollment-change (leave/return/major) and scholarship applications.
 
-Later: library seat and study room booking, eTL assignment submission and
+Later: eTL assignment submission and
 quizzes, course evaluations, career and extracurricular programs,
 dormitory and clinic bookings, counseling requests, password change.
 
