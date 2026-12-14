@@ -1742,9 +1742,12 @@ _OS_ROOT_DIRS = frozenset(
 )
 _POSIX_SEG_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*"
 _POSIX_SEG_RE = re.compile(_POSIX_SEG_PAT)
-_LOCAL_EXT_END_LOOKAHEAD = r"(?=$|(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))"
+_WEB_ENDPOINT_SUFFIX_PAT = (
+    r"\.(?:html?|xhtml|shtml|php|jsp|jspx|asp|aspx|do|action)(?=$|[^A-Za-z0-9_-])"
+)
+_URL_LOCAL_EXT_END_LOOKAHEAD = rf"(?=$|(?!{_WEB_ENDPOINT_SUFFIX_PAT})[^A-Za-z0-9_-])"
 _SEG_LOCAL_EXT_BOUNDARY_RE = re.compile(
-    r"\." + _LOCAL_FILE_EXT_PAT + _LOCAL_EXT_END_LOOKAHEAD,
+    r"\." + _LOCAL_FILE_EXT_PAT + _URL_LOCAL_EXT_END_LOOKAHEAD,
     re.I,
 )
 _SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
@@ -1752,8 +1755,8 @@ _SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
     + _POSIX_SEG_PAT
     + r"\."
     + _LOCAL_FILE_EXT_PAT
-    + r")"
-    + _LOCAL_EXT_END_LOOKAHEAD,
+    + r"(?:\.[A-Za-z0-9]{1,12})*)"
+    + r"(?=$|[^A-Za-z0-9_-])",
     re.I,
 )
 
