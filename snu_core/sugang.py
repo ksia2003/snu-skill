@@ -558,6 +558,29 @@ def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]
     return total, courses
 
 
+def _normalize_professor_names(raw_prof: str) -> set[str]:
+    """Extract normalized full instructor names (stripping `(대표교수)` / `외 N명` role suffixes)."""
+    s = html.unescape(raw_prof or "")
+    s = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", s)
+    s = re.sub(r"(?:^|\s)외\s*\d+\s*(?:명|인)\b", " ", s)
+    parts = re.split(r"[/;·|]+|,(?=\s*[가-힣])", s)
+    names: set[str] = set()
+    for p in parts:
+        norm = re.sub(r"\s+", " ", p).strip().lower()
+        if norm:
+            names.add(norm)
+    return names
+
+
+def _professors_same_person(prof_a: str, prof_b: str) -> bool:
+    """Return True only when two instructor fields share at least one normalized full name (`이진` != `이진우`)."""
+    names_a = _normalize_professor_names(prof_a)
+    names_b = _normalize_professor_names(prof_b)
+    if not names_a or not names_b:
+        return False
+    return bool(names_a & names_b)
+
+
 def _professor_matches(filter_prof: str, actual_prof: str) -> bool:
     fp = (filter_prof or "").strip().lower()
     if not fp:
@@ -1047,12 +1070,19 @@ def sugang_syllabus(
             f"{open_year}학년도 {sem_label}에서 `{sbjt_cd}({lt_no})` 강좌 상세 정보를 찾지 못했어."
         )
     prof_req = (professor or "").strip()
+    search_prof = _clean_line(str((search_row or {}).get("professor") or ""))
     tab01_prof = _clean_line(str(tab01.get("profNm") or ""))
     if prof_req and tab01_prof and not _professor_matches(prof_req, tab01_prof):
         raise security.InputValidationError(
             f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 강좌 담당교수('{tab01_prof}')가 "
             f"지정한 교수명('{prof_req}')과 일치하지 않아."
         )
+    if prof_req and search_prof and tab01_prof and not _professors_same_person(search_prof, tab01_prof):
+        if _professors_same_person(prof_req, search_prof) and not _professors_same_person(prof_req, tab01_prof):
+            raise security.InputValidationError(
+                f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 상세 담당교수('{tab01_prof}')가 "
+                f"검색된 교수명('{search_prof}')과 일치하지 않아."
+            )
 
     j107 = _sugang_post_json("/sugang/cc/cc107ajax.action", ajax_form)
     tab02 = j107.get("LISTTAB02") if isinstance(j107.get("LISTTAB02"), dict) else {}
@@ -1060,7 +1090,7 @@ def sugang_syllabus(
     j103 = _sugang_post_json("/sugang/cc/cc103ajax.action", ajax_form)
     tab03 = j103.get("LISTTAB03") if isinstance(j103.get("LISTTAB03"), dict) else {}
     tab03_prof = _clean_line(str(tab03.get("profNm") or ""))
-    final_prof = tab01_prof or tab03_prof or _clean_line(str((search_row or {}).get("professor") or ""))
+    final_prof = tab01_prof or tab03_prof or search_prof
     if prof_req:
         if not _professor_matches(prof_req, final_prof) or (
             tab03_prof and not _professor_matches(prof_req, tab03_prof)
@@ -1070,6 +1100,12 @@ def sugang_syllabus(
                 f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 강좌 담당교수('{shown_prof or '미정'}')가 "
                 f"지정한 교수명('{prof_req}')과 일치하지 않아."
             )
+        if search_prof and final_prof and not _professors_same_person(search_prof, final_prof):
+            if _professors_same_person(prof_req, search_prof) and not _professors_same_person(prof_req, final_prof):
+                raise security.InputValidationError(
+                    f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 상세 담당교수('{final_prof}')가 "
+                    f"검색된 교수명('{search_prof}')과 일치하지 않아."
+                )
     plan_list = j103.get("LISTTAB03_LIST_PLAN")
     plan0 = plan_list[0] if isinstance(plan_list, list) and plan_list and isinstance(plan_list[0], dict) else {}
     scor = j101.get("SCOR") if isinstance(j101.get("SCOR"), dict) else {}
@@ -1201,7 +1237,10 @@ def sugang_seats(
     )
     prof_filter = (professor or "").strip()
     rows: list[dict[str, Any]] = [
-        r for r in srch["courses"] if _professor_matches(prof_filter, str(r.get("professor") or ""))
+        r
+        for r in srch["courses"]
+        if (not str(r.get("professor") or "").strip())
+        or _professor_matches(prof_filter, str(r.get("professor") or ""))
     ]
     if is_code:
         rows = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
@@ -1218,9 +1257,11 @@ def sugang_seats(
     shtm_fg, deta_fg = sem_combo[:10], sem_combo[10:20]
 
     sections_out: list[dict[str, Any]] = []
-    truncated = len(rows) > MAX_SEAT_DETAIL_SECTIONS
+    checked_rows = rows[:MAX_SEAT_DETAIL_SECTIONS]
+    unchecked_rows = rows[MAX_SEAT_DETAIL_SECTIONS:]
+    truncated = len(unchecked_rows) > 0
     detail_errors = 0
-    for r in rows[:MAX_SEAT_DETAIL_SECTIONS]:
+    for r in checked_rows:
         restrictions: str | None = None
         restrictions_available = False
         classrooms: list[str] = []
@@ -1243,15 +1284,20 @@ def sugang_seats(
             tab01 = j101.get("LISTTAB01") if isinstance(j101.get("LISTTAB01"), dict) else {}
             if tab01:
                 detail_prof = _clean_line(str(tab01.get("profNm") or ""))
-                if prof_filter and detail_prof and not _professor_matches(prof_filter, detail_prof):
-                    skip_section = True
-                elif (
-                    row_prof
+                detail_conflicts_row = bool(
+                    row_prof and detail_prof and not _professors_same_person(row_prof, detail_prof)
+                )
+                detail_fails_filter = bool(
+                    prof_filter
                     and detail_prof
-                    and not _professor_matches(row_prof, detail_prof)
-                    and not _professor_matches(detail_prof, row_prof)
-                ):
-                    # Refuse to merge enrollment restrictions from a conflicting instructor record.
+                    and (
+                        not _professor_matches(prof_filter, detail_prof)
+                        or (detail_conflicts_row and not _professors_same_person(prof_filter, detail_prof))
+                    )
+                )
+                if detail_fails_filter:
+                    skip_section = True
+                elif detail_conflicts_row:
                     detail_errors += 1
                 else:
                     if not effective_prof and detail_prof:
@@ -1299,7 +1345,7 @@ def sugang_seats(
             }
         )
 
-    if not sections_out:
+    if not sections_out and not truncated:
         raise security.InputValidationError(
             f"{open_year}학년도 {srch['semester_label']}에서 '{raw}'"
             + (f" (교수명: '{prof_filter}')" if prof_filter else "")
@@ -1319,12 +1365,20 @@ def sugang_seats(
             if s["remaining_seats"] is not None and s["remaining_seats"] > 0
         ),
         "unknown_seats_count": sum(1 for s in sections_out if s["remaining_seats"] is None),
-        "partial": detail_errors > 0,
+        "partial": bool(detail_errors > 0 or (truncated and not sections_out)),
         "detail_errors_count": detail_errors,
         "truncated": truncated,
+        "unchecked_sections_count": len(unchecked_rows),
         "sections": sections_out,
         "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
     }
+    if truncated:
+        res_out["unchecked_sections"] = [f"{u['course_code']}({u['section']})" for u in unchecked_rows[:10]]
+        if not sections_out:
+            res_out["message"] = (
+                f"상세 조회 상한({MAX_SEAT_DETAIL_SECTIONS}개 분반) 내에서 일치하는 분반을 확정하지 못했고 "
+                f"미확인 분반 {len(unchecked_rows)}개가 남아 있어. `section`을 지정해 개별 분반을 조회해 줘."
+            )
     return res_out
 
 

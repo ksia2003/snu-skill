@@ -4093,6 +4093,111 @@ class SecurityAndProtocolTests(unittest.TestCase):
             "앞본문 끝",
         )
 
+    def test_s3_r4_m07_prefix_professor_names_never_merge_restrictions(self) -> None:
+        """Stage 3 Round 4 M-07: Prefix-overlapping names (`이진` vs `이진우`) never merge restrictions; `(대표교수)` suffix matches."""
+        self.assertTrue(sugang._professors_same_person("테스트교수", "테스트교수 (대표교수)"))
+        self.assertFalse(sugang._professors_same_person("이진", "이진우"))
+        self.assertFalse(sugang._professors_same_person("이진", "이진우 (대표교수)"))
+
+        srch_prefix = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "인공지능",
+                    "professor": "이진",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "화(15:30~16:45)",
+                    "enrolled": 63,
+                    "quota": 80,
+                    "current_student_quota": 80,
+                    "remaining_seats": 17,
+                    "total_enrolled": 70,
+                    "cart_count": 111,
+                    "competition_ratio": 1.39,
+                    "is_full": False,
+                    "flags": [],
+                }
+            ],
+        }
+
+        def _detail_other_prefix_prof(path: str, form: dict):
+            return {"ltRoom": ["302-208"], "LISTTAB01": {"sbjtCd": "4190.408", "ltNo": "001", "profNm": "이진우", "openLtRemk": "이진우 전용 제한"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=srch_prefix),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_detail_other_prefix_prof),
+        ):
+            st_no_filter = sugang.sugang_seats("4190.408")
+            self.assertTrue(st_no_filter["partial"])
+            self.assertFalse(st_no_filter["sections"][0]["restrictions_available"])
+            self.assertIsNone(st_no_filter["sections"][0]["restrictions"])
+
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_seats("4190.408", professor="이진")
+
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_syllabus("4190.408", professor="이진")
+
+    def test_s3_r4_l01_seats_detail_cap_with_unchecked_sections_reports_truncation_not_false_absent(self) -> None:
+        """Stage 3 Round 4 R4-L-01: When first 10 sections mismatch `professor` and 11th is unchecked, report `truncated=True`."""
+        eleven_rows = [
+            {
+                "course_code": "L0440.000600",
+                "section": f"{i:03d}",
+                "sub_code": "000",
+                "title": "대학 글쓰기 1",
+                "professor": "",
+                "department": "기초교육원",
+                "degree": "학사",
+                "classification": "교양",
+                "credits": 2,
+                "schedule": "월(10:00~11:50)",
+                "enrolled": 15,
+                "quota": 20,
+                "current_student_quota": 20,
+                "remaining_seats": 5,
+                "total_enrolled": 15,
+                "cart_count": 10,
+                "competition_ratio": 0.5,
+                "is_full": False,
+                "flags": [],
+            }
+            for i in range(1, 12)
+        ]
+        srch_11 = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": eleven_rows,
+        }
+
+        def _first_10_mismatch(path: str, form: dict):
+            lt = form.get("ltNo")
+            prof_nm = "목표교수" if lt == "011" else "다른교수"
+            return {"ltRoom": ["8-101"], "LISTTAB01": {"profNm": prof_nm, "openLtRemk": "제한"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=srch_11),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_first_10_mismatch),
+        ):
+            res = sugang.sugang_seats("L0440.000600", professor="목표교수")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["truncated"])
+            self.assertTrue(res["partial"])
+            self.assertEqual(res["count"], 0)
+            self.assertEqual(res["unchecked_sections_count"], 1)
+            self.assertEqual(res["unchecked_sections"], ["L0440.000600(011)"])
+
 
 if __name__ == "__main__":
     unittest.main()

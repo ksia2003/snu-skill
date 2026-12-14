@@ -1121,7 +1121,15 @@ def build_parser() -> argparse.ArgumentParser:
             f"조회 분반 {d['count']}개 (여석 남음 {d['open_sections_count']}개)"
         )
         if d.get("partial"):
-            print(f"  [주의] {d.get('detail_errors_count', 0)}개 분반의 수강제한 상세 조회에 실패했어.")
+            if d.get("detail_errors_count"):
+                print(f"  [주의] {d.get('detail_errors_count', 0)}개 분반의 수강제한 상세 조회에 실패했어.")
+        if d.get("truncated"):
+            print(
+                f"  [안내] 상세 조회 상한으로 미확인 분반 {d.get('unchecked_sections_count', 0)}개가 남았어"
+                "(`--section`으로 개별 분반을 지정해 확인할 수 있어)."
+            )
+        if d.get("message") and not d["sections"]:
+            print(f"  {d['message']}")
         for idx, s in enumerate(d["sections"], 1):
             if s.get("remaining_seats") is None:
                 st = "인원 미확인"
