@@ -4198,6 +4198,165 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(res["unchecked_sections_count"], 1)
             self.assertEqual(res["unchecked_sections"], ["L0440.000600(011)"])
 
+    def test_s3_r5_m01_cotaught_roster_conflict_blocks_restriction_merge(self) -> None:
+        """Stage 3 Round 5 R5-M-01: Co-taught `이진 / 김철수` vs `이진우 / 김철수` never merges restrictions."""
+        self.assertFalse(sugang._professors_same_person("이진 / 김철수", "이진우 / 김철수"))
+        self.assertTrue(sugang._professors_same_person("이진 / 김철수", "이진 / 김철수"))
+        self.assertTrue(sugang._professors_same_person("이진 / 김철수", "이진 (대표교수)"))
+        self.assertTrue(sugang._professors_same_person("이진 외 1명", "이진 / 김철수"))
+
+        cotaught_srch = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "공동강의",
+                    "professor": "이진 / 김철수",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "화(15:30~16:45)",
+                    "enrolled": 40,
+                    "quota": 60,
+                    "current_student_quota": 60,
+                    "remaining_seats": 20,
+                    "total_enrolled": 40,
+                    "cart_count": 50,
+                    "competition_ratio": 0.83,
+                    "is_full": False,
+                    "flags": [],
+                }
+            ],
+        }
+
+        def _cotaught_mismatch(path: str, form: dict):
+            return {"ltRoom": ["302-208"], "LISTTAB01": {"profNm": "이진우 / 김철수", "openLtRemk": "잘못된 제한"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=cotaught_srch),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_cotaught_mismatch),
+        ):
+            # With `professor="이진"`, mismatched section is excluded -> InputValidationError
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_seats("4190.408", professor="이진")
+
+            # Without `professor` filter (or with `professor="김철수"`), restrictions are NOT merged (`partial=True`)
+            for p_arg in ("", "김철수"):
+                st = sugang.sugang_seats("4190.408", professor=p_arg)
+                self.assertTrue(st["partial"])
+                self.assertFalse(st["sections"][0]["restrictions_available"])
+                self.assertIsNone(st["sections"][0]["restrictions"])
+
+    def test_s3_r5_m02_syllabus_cross_source_professor_consistency_enforced(self) -> None:
+        """Stage 3 Round 5 R5-M-02: `sugang_syllabus` rejects cross-instructor merge between search, `LISTTAB01`, and `LISTTAB03`."""
+        srch_ijin = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "인공지능",
+                    "professor": "이진",
+                    "schedule": "화(15:30~16:45)",
+                    "enrolled": 30,
+                    "quota": 50,
+                    "current_student_quota": 50,
+                    "remaining_seats": 20,
+                    "total_enrolled": 30,
+                    "cart_count": 20,
+                    "competition_ratio": 0.4,
+                    "is_full": False,
+                }
+            ],
+        }
+
+        # Case 1: search="이진", LISTTAB01="이진", LISTTAB03="이진우" (with or without `professor="이진"`)
+        def _tab03_ijinwoo(path: str, form: dict):
+            if "cc101ajax" in path:
+                return {"LISTTAB01": {"sbjtCd": "4190.408", "ltNo": "001", "sbjtNm": "인공지능", "profNm": "이진"}}
+            if "cc107ajax" in path:
+                return {"LISTTAB02": {}}
+            return {"LISTTAB03": {"profNm": "이진우", "profEmail": "wrong.example@test.invalid"}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=srch_ijin),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_tab03_ijinwoo),
+        ):
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_syllabus("4190.408", professor="이진")
+            with self.assertRaises(RuntimeError):
+                sugang.sugang_syllabus("4190.408")
+
+        # Case 2: search="이진", LISTTAB01="이진우" WITHOUT `professor` filter -> must NOT merge seats & restrictions
+        def _tab01_ijinwoo(path: str, form: dict):
+            if "cc101ajax" in path:
+                return {"LISTTAB01": {"sbjtCd": "4190.408", "ltNo": "001", "sbjtNm": "인공지능", "profNm": "이진우", "openLtRemk": "타교수 제한"}}
+            return {"LISTTAB02": {}, "LISTTAB03": {}}
+
+        with (
+            mock.patch.object(sugang, "sugang_search", return_value=srch_ijin),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_tab01_ijinwoo),
+        ):
+            with self.assertRaises(RuntimeError):
+                sugang.sugang_syllabus("4190.408")
+
+    def test_s3_r5_l01_blank_professor_rows_preserved_through_real_sugang_search_into_seats(self) -> None:
+        """Stage 3 Round 5 R5-L-01: Blank-professor HTML rows flow through real `sugang_search` to `sugang_seats` detail checks."""
+        def _item_html(sec_num: int) -> str:
+            return f"""
+            <div class="course-info-item">
+              <input type="hidden" name="openSchyy" value="2026" />
+              <input type="hidden" name="openShtmFg" value="U000200002" />
+              <input type="hidden" name="openDetaShtmFg" value="U000300001" />
+              <input type="hidden" name="sbjtNm" value="대학 글쓰기 1" />
+              <input type="hidden" name="sbjtCd" value="L0440.000600" />
+              <input type="hidden" name="ltNo" value="{sec_num:03d}" />
+              <ul class="course-info">
+                <li class="txt"><span></span><span>기초교육원</span></li>
+                <li class="txt"><span>수강신청인원/정원(재학생) <em>10/20 (20)</em></span></li>
+              </ul>
+            </div>
+            """
+
+        page1_html = (
+            '<div class="search-result-con"><small><em class="fc-orange">11</em>건</small></div>'
+            '<div class="course-info-list">' + "".join(_item_html(i) for i in range(1, 11)) + "</div>"
+        )
+        page2_html = (
+            '<div class="search-result-con"><small><em class="fc-orange">11</em>건</small></div>'
+            '<div class="course-info-list">' + _item_html(11) + "</div>"
+        )
+
+        def _fake_fetch(path: str, *, form=None, is_ajax: bool = False, timeout: float = 15.0):
+            pno = (form or {}).get("pageNo", "1")
+            return (page1_html if pno == "1" else page2_html).encode("utf-8")
+
+        def _fake_ajax(path: str, form: dict):
+            prof_nm = "목표교수" if form.get("ltNo") == "011" else "다른교수"
+            return {"ltRoom": ["8-101"], "LISTTAB01": {"profNm": prof_nm, "openLtRemk": "제한"}}
+
+        with (
+            mock.patch.object(sugang, "_sugang_fetch", side_effect=_fake_fetch),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=_fake_ajax),
+        ):
+            res = sugang.sugang_seats("L0440.000600", year=2026, semester="2", professor="목표교수")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["truncated"])
+            self.assertTrue(res["partial"])
+            self.assertEqual(res["count"], 0)
+            self.assertEqual(res["unchecked_sections_count"], 1)
+            self.assertEqual(res["unchecked_sections"], ["L0440.000600(011)"])
+
 
 if __name__ == "__main__":
     unittest.main()
