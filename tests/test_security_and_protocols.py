@@ -3925,6 +3925,100 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertEqual(san, {"finite": 1.5, "inf": None, "nan": None})
         self.assertEqual(json.loads(json.dumps(san, allow_nan=False))["inf"], None)
 
+    def test_s3_r2_m07_professor_mismatch_and_maintenance_html_no_fallback(self) -> None:
+        """Stage 3 Round 2 M-07: Enforce `professor` match on search/syllabus/seats and block seasonal fallback on maintenance HTML."""
+        srch_with_wrong_prof = {
+            "ok": True,
+            "year": 2026,
+            "semester_code": "U000200002U000300001",
+            "semester_label": "2학기",
+            "courses": [
+                {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "sub_code": "000",
+                    "title": "인공지능",
+                    "professor": "테스트교수",
+                    "department": "컴퓨터공학부",
+                    "degree": "학사",
+                    "classification": "전선",
+                    "credits": 3,
+                    "schedule": "화(15:30~16:45)",
+                    "enrolled": 63,
+                    "quota": 80,
+                    "current_student_quota": 80,
+                    "remaining_seats": 17,
+                    "total_enrolled": 70,
+                    "cart_count": 111,
+                    "competition_ratio": 1.39,
+                    "is_full": False,
+                    "flags": [],
+                }
+            ],
+        }
+        with mock.patch.object(sugang, "sugang_search", return_value=srch_with_wrong_prof):
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_syllabus("4190.408", professor="다른교수")
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_seats("4190.408", professor="다른교수")
+
+        # Maintenance / busy-time HTML without `<em class="fc-orange">0</em>` must NOT trigger seasonal fallback
+        maint_html = "<html><body><h1>서버 점검 안내</h1><p>수강신청 점검 시간입니다.</p></body></html>"
+
+        def _fake_maint_fetch(path: str, *, form=None, is_ajax: bool = False, timeout: float = 15.0):
+            if "cc100ajax.action" in path:
+                return json.dumps(
+                    {"currSchyy": "2026", "currShtmFg": "U000200002", "currDetaShtmFg": "U000300002"}
+                ).encode("utf-8")
+            if (form or {}).get("srchOpenShtm") != "U000200002U000300002":
+                raise AssertionError("Should NOT fall back from winter to 2nd semester on maintenance HTML!")
+            return maint_html.encode("utf-8")
+
+        with mock.patch.object(sugang, "_sugang_fetch", side_effect=_fake_maint_fetch):
+            res_m = sugang.sugang_search("4190.408")
+            self.assertEqual(res_m["semester_label"], "겨울학기")
+            self.assertNotIn("auto_fallback_from_seasonal", res_m)
+
+    def test_s3_r2_m01_jsonrpc_request_id_never_mutated_on_stdio_or_http(self) -> None:
+        """Stage 3 Round 2 R2-M-01: JSON-RPC 2.0 `id` strings containing `?code=...` or paths are returned verbatim."""
+        tricky_id = "https://example.org/?code=alpha&token=req_corr_id_42"
+
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(REPO_ROOT / "scripts" / "snu"), "mcp", "--access-mode", "public"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(os.environ, SNU_DATA_DIR=self._tmp.name),
+        )
+        req_line = json.dumps({"jsonrpc": "2.0", "id": tricky_id, "method": "ping"}).encode("utf-8") + b"\n"
+        out_b, err_b = proc.communicate(req_line, timeout=10)
+        self.assertEqual(proc.returncode, 0, msg=err_b.decode("utf-8", "replace"))
+        stdio_resp = json.loads(out_b.decode("utf-8").strip())
+        self.assertEqual(stdio_resp["id"], tricky_id)
+
+        sec = mcp_server.get_or_create_connector_secrets()
+        base, _ = self._start_test_server(require_auth=True, access_mode="public")
+        http_req = urllib.request.Request(
+            f"{base}/mcp",
+            data=req_line,
+            headers={"Authorization": f"Bearer {sec['bearer_token']}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(http_req, timeout=5) as r:
+            http_resp = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(http_resp["id"], tricky_id)
+
+    def test_s3_r2_l01_html_style_and_script_with_trailing_slash_attribute_stripped(self) -> None:
+        """Stage 3 Round 2 R2-L-01: `<style data-path=/assets/>...</style>` and `<script src=/x/ />...</script>` never leak body."""
+        self.assertEqual(
+            etl.strip_html("<p>공지</p><style data-path=/assets/>p {color:red}</style><p>본문</p>"),
+            "공지\n본문",
+        )
+        self.assertEqual(
+            etl.strip_html("<p>앞</p><script data-dir=/js/>alert('x')</script><p>뒤</p>"),
+            "앞\n뒤",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

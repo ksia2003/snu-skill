@@ -466,7 +466,7 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
     negotiated_version = ""
 
     def _write_obj(obj: Any) -> None:
-        safe_obj = security.deep_sanitize_output(obj)
+        safe_obj = security.replace_nonfinite_floats(obj)
         out_buf.write((json.dumps(safe_obj, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8", "replace"))
         out_buf.flush()
 
@@ -842,7 +842,7 @@ def create_http_connector_server(
             allowed_origin: str = "",
             extra_headers: dict[str, str] | None = None,
         ) -> None:
-            safe_payload = security.deep_sanitize_output(payload)
+            safe_payload = security.replace_nonfinite_floats(payload)
             raw = json.dumps(safe_payload, ensure_ascii=False, allow_nan=False).encode("utf-8", "replace")
             self.send_response(status)
             self._set_cors(allowed_origin)

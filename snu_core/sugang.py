@@ -454,7 +454,7 @@ class _SugangSearchHTMLParser(HTMLParser):
             self._span_buf.append(data)
 
 
-def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]:
+def _parse_sugang_search_html_with_meta(html_text: str) -> tuple[int, int | None, list[dict[str, Any]]]:
     parser = _SugangSearchHTMLParser()
     parser.feed(html_text)
     parser.close()
@@ -550,7 +550,20 @@ def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]
         )
 
     total = parser.total_count if parser.total_count is not None else len(courses)
+    return total, parser.total_count, courses
+
+
+def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]:
+    total, _, courses = _parse_sugang_search_html_with_meta(html_text)
     return total, courses
+
+
+def _professor_matches(filter_prof: str, actual_prof: str) -> bool:
+    fp = (filter_prof or "").strip().lower()
+    if not fp:
+        return True
+    ap = (actual_prof or "").strip().lower()
+    return bool(ap and fp in ap)
 
 
 def _execute_sugang_search_once(
@@ -567,11 +580,12 @@ def _execute_sugang_search_once(
     available_only: bool,
     page: int,
     limit: int,
-) -> tuple[int, int, list[dict[str, Any]]]:
+) -> tuple[int, int, bool, list[dict[str, Any]]]:
     pages_needed = max(1, min(3, (limit + 9) // 10))
     collected: list[dict[str, Any]] = []
     total_reported = 0
     raw_seen = 0
+    explicit_zero_confirmed = False
 
     for offset_idx in range(pages_needed):
         cur_page = page + offset_idx
@@ -592,14 +606,17 @@ def _execute_sugang_search_once(
             form["srchIsAplyAvailable"] = "Y"
 
         raw = _sugang_fetch("/sugang/cc/cc100InterfaceSrch.action", form=form)
-        tot, batch = parse_sugang_search_html(raw.decode("utf-8", "replace"))
+        tot, explicit_tot, batch = _parse_sugang_search_html_with_meta(raw.decode("utf-8", "replace"))
         if offset_idx == 0:
             total_reported = tot
+            explicit_zero_confirmed = (explicit_tot == 0 and len(batch) == 0)
         raw_seen += len(batch)
         if not batch:
             break
         for item in batch:
             if section_filter and item["section"] != section_filter:
+                continue
+            if professor and not _professor_matches(professor, str(item.get("professor") or "")):
                 continue
             if available_only and (item["remaining_seats"] is None or item["remaining_seats"] <= 0):
                 continue
@@ -609,7 +626,7 @@ def _execute_sugang_search_once(
         if len(collected) >= limit or len(batch) < 10 or (cur_page * 10) >= max(total_reported, 10):
             break
 
-    return total_reported, raw_seen, collected[:limit]
+    return total_reported, raw_seen, explicit_zero_confirmed, collected[:limit]
 
 
 def sugang_search(
@@ -651,7 +668,7 @@ def sugang_search(
 
     open_year, shtm_fg, deta_fg, sem_label, explicit_sem = _resolve_year_and_semester(year, semester)
 
-    total, raw_seen, courses = _execute_sugang_search_once(
+    total, raw_seen, explicit_zero, courses = _execute_sugang_search_once(
         open_year=open_year,
         shtm_fg=shtm_fg,
         deta_fg=deta_fg,
@@ -669,6 +686,7 @@ def sugang_search(
     auto_fallback_from = ""
     if (
         not courses
+        and explicit_zero
         and total == 0
         and raw_seen == 0
         and page == 1
@@ -678,11 +696,11 @@ def sugang_search(
         and (parsed_q or prof_clean)
     ):
         # During summer/winter seasonal periods, automatically fall back to the parent regular semester
-        # ONLY when the seasonal term genuinely has 0 matching courses on page 1 (not on page>=2 or seat filter).
+        # ONLY when the seasonal search page explicitly confirmed 0 matching courses (`fc-orange == 0`).
         auto_fallback_from = sem_label
         deta_fg = "U000300001"
         sem_label = _semester_label_from_codes(shtm_fg, deta_fg)
-        total, raw_seen, courses = _execute_sugang_search_once(
+        total, raw_seen, explicit_zero, courses = _execute_sugang_search_once(
             open_year=open_year,
             shtm_fg=shtm_fg,
             deta_fg=deta_fg,
@@ -751,7 +769,10 @@ def _resolve_target_course_keys(
     sem_combo = str(srch["semester_code"])
     shtm_fg, deta_fg = sem_combo[:10], sem_combo[10:20]
     sem_label = str(srch["semester_label"])
-    rows: list[dict[str, Any]] = srch["courses"]
+    prof_filter = (professor or "").strip()
+    rows: list[dict[str, Any]] = [
+        r for r in srch["courses"] if _professor_matches(prof_filter, str(r.get("professor") or ""))
+    ]
 
     if is_code:
         target_sec = explicit_sec or "001"
@@ -1025,6 +1046,13 @@ def sugang_syllabus(
         raise security.InputValidationError(
             f"{open_year}학년도 {sem_label}에서 `{sbjt_cd}({lt_no})` 강좌 상세 정보를 찾지 못했어."
         )
+    if (professor or "").strip():
+        actual_prof_01 = _clean_line(str(tab01.get("profNm") or (search_row or {}).get("professor") or ""))
+        if not _professor_matches(professor, actual_prof_01):
+            raise security.InputValidationError(
+                f"{open_year}학년도 {sem_label} `{sbjt_cd}({lt_no})` 강좌 담당교수('{actual_prof_01 or '미정'}')가 "
+                f"지정한 교수명('{professor.strip()}')과 일치하지 않아."
+            )
 
     j107 = _sugang_post_json("/sugang/cc/cc107ajax.action", ajax_form)
     tab02 = j107.get("LISTTAB02") if isinstance(j107.get("LISTTAB02"), dict) else {}
@@ -1160,7 +1188,10 @@ def sugang_seats(
         professor=professor,
         limit=20,
     )
-    rows: list[dict[str, Any]] = srch["courses"]
+    prof_filter = (professor or "").strip()
+    rows: list[dict[str, Any]] = [
+        r for r in srch["courses"] if _professor_matches(prof_filter, str(r.get("professor") or ""))
+    ]
     if is_code:
         rows = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
     if sec_filter:

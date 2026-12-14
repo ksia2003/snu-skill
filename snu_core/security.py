@@ -1737,6 +1737,17 @@ def sanitize_error_text(text: str) -> str:
     return s[:400]
 
 
+def replace_nonfinite_floats(val: Any) -> Any:
+    """Replace non-finite floats (`NaN`, `Infinity`, `-Infinity`) with `None` without mutating strings or JSON-RPC IDs."""
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, list):
+        return [replace_nonfinite_floats(item) for item in val]
+    if isinstance(val, dict):
+        return {k: replace_nonfinite_floats(v) for k, v in val.items()}
+    return val
+
+
 def deep_sanitize_output(
     val: Any,
     *,

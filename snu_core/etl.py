@@ -146,9 +146,10 @@ def _linear_strip_html_tags(s: str) -> str:
         while name_end < tag_end and s[name_end].isascii() and s[name_end].isalnum():
             name_end += 1
         tag_name = s[name_start:name_end].lower()
-        self_closing = (not is_close) and s[lt + 1 : tag_end].rstrip().endswith("/")
 
-        if not is_close and not self_closing and tag_name == "script" and not no_close_script:
+        # In HTML5, `<script>` and `<style>` are raw-text elements (never self-closing via trailing `/`,
+        # e.g. `<style data-path=/assets/>...</style>`).
+        if not is_close and tag_name == "script" and not no_close_script:
             m_sc = _CLOSE_SCRIPT_START_RE.search(s, tag_end + 1)
             end_gt = s.find(">", m_sc.end()) if m_sc is not None else -1
             if end_gt != -1:
@@ -156,7 +157,7 @@ def _linear_strip_html_tags(s: str) -> str:
                 pos = end_gt + 1
                 continue
             no_close_script = True
-        elif not is_close and not self_closing and tag_name == "style" and not no_close_style:
+        elif not is_close and tag_name == "style" and not no_close_style:
             m_st = _CLOSE_STYLE_START_RE.search(s, tag_end + 1)
             end_gt = s.find(">", m_st.end()) if m_st is not None else -1
             if end_gt != -1:
