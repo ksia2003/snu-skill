@@ -1057,14 +1057,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ssrc.add_argument("--json", action="store_true")
 
     def _fmt_ssrc(d: dict[str, Any]) -> None:
-        fb = f" [계절학기({d['auto_fallback_from_seasonal']}) 미개설 → {d['semester_label']} 자동 전환]" if d.get("auto_fallback_from_seasonal") else ""
+        fb = (
+            f" [{d['auto_fallback_from_seasonal']}에는 없어서 정규학기로 바꿔 찾음]"
+            if d.get("auto_fallback_from_seasonal")
+            else ""
+        )
         print(
             f"[서울대 수강편람 — {d['year']}학년도 {d['semester_label']}]{fb} "
             f"검색 총 {d['total']:,}건 중 {d['count']}건 표시"
         )
         for idx, c in enumerate(d["courses"], 1):
             tags = " ".join(f"[{x}]" for x in (c["degree"], c["classification"]) if x)
-            prof_dept = " | ".join(x for x in (c["professor"], c["department"], f"{c['credits']}학점") if x)
+            prof_dept = " | ".join(
+                x for x in (c["professor"] or "담당 미정", c["department"], f"{c['credits']}학점") if x
+            )
             if c.get("remaining_seats") is None:
                 seat_line = f"신청 미확인 | 장바구니 {c['cart_count']}"
             else:
@@ -1075,8 +1081,7 @@ def build_parser() -> argparse.ArgumentParser:
                 )
             print(f"\n{idx}. {tags} {c['title']} — {c['course_code']}({c['section']})")
             print(f"   담당/소속: {prof_dept}")
-            if c["schedule"]:
-                print(f"   수업시간: {c['schedule']}")
+            print(f"   수업시간: {c['schedule'] or '미정 (수강편람에 아직 없음)'}")
             print(f"   인원/여석: {seat_line}")
 
     sp_ssrc.set_defaults(

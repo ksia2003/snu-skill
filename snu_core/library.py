@@ -666,9 +666,17 @@ def library_hours(*, branch: str = "") -> dict[str, Any]:
         except Exception:
             parse_ok = False
 
+    today_raw = str(day_info.get("today") or "").strip()
+    # The library API answers `YYYYMMDD`; show it as `YYYY-MM-DD` like every other date in this tool.
+    today_s = (
+        f"{today_raw[:4]}-{today_raw[4:6]}-{today_raw[6:]}"
+        if re.fullmatch(r"20\d{6}", today_raw)
+        else (today_raw or now_kst.strftime("%Y-%m-%d"))
+    )
+
     return {
         "ok": parse_ok,
-        "today": day_info.get("today"),
+        "today": today_s,
         "day_name": day_info.get("dayname"),
         "is_holiday": day_info.get("holiday_yn") == "1",
         "checked_at_kst": now_kst.strftime("%Y-%m-%d %H:%M"),
@@ -686,7 +694,8 @@ def library_facilities() -> dict[str, Any]:
             k in t
             for k in ("스터디룸", "미디어플렉스", "열람실", "캐럴", "세미나", "시설", "예약", "관정")
         ) and not href.startswith("#"):
-            full = urllib.parse.urljoin(url, href)
+            # WordPress writes `&` in hrefs as `&#038;`; decode it so the link opens as-is.
+            full = urllib.parse.urljoin(url, html_lib.unescape(href))
             entry = {"name": t, "url": full}
             if entry not in items:
                 items.append(entry)

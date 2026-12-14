@@ -764,26 +764,36 @@ def sugang_search(
         and deta_fg == "U000300002"
         and (parsed_q or prof_clean)
     ):
-        # During summer/winter seasonal periods, automatically fall back to the parent regular semester
+        # During summer/winter seasonal periods, automatically fall back to a regular semester
         # ONLY when the seasonal search page explicitly confirmed 0 matching courses (`fc-orange == 0`).
+        # In winter the next year's 1학기 catalog is usually already published (December), and that is
+        # what a student searching then is planning for, so try it before the 2학기 that just ended.
         auto_fallback_from = sem_label
-        deta_fg = "U000300001"
+        candidates: list[tuple[int, str]] = []
+        if shtm_fg == SEMESTER_SPECS["winter"][0]:
+            candidates.append((open_year + 1, SEMESTER_SPECS["1"][0]))
+        candidates.append((open_year, shtm_fg))
+        for cand_year, cand_shtm in candidates:
+            res_c = _execute_sugang_search_once(
+                open_year=cand_year,
+                shtm_fg=cand_shtm,
+                deta_fg="U000300001",
+                code_filter=code_filter,
+                name_filter=name_filter,
+                section_filter=sec_filter,
+                professor=prof_clean,
+                course_type_code=ct_code,
+                grade_year=grade_year,
+                available_only=bool(available_only),
+                page=page,
+                limit=limit,
+                include_blank_professor=_include_blank_professor,
+            )
+            open_year, shtm_fg, deta_fg = cand_year, cand_shtm, "U000300001"
+            total, raw_seen, explicit_zero, courses = res_c
+            if courses or total:
+                break
         sem_label = _semester_label_from_codes(shtm_fg, deta_fg)
-        total, raw_seen, explicit_zero, courses = _execute_sugang_search_once(
-            open_year=open_year,
-            shtm_fg=shtm_fg,
-            deta_fg=deta_fg,
-            code_filter=code_filter,
-            name_filter=name_filter,
-            section_filter=sec_filter,
-            professor=prof_clean,
-            course_type_code=ct_code,
-            grade_year=grade_year,
-            available_only=bool(available_only),
-            page=page,
-            limit=limit,
-            include_blank_professor=_include_blank_professor,
-        )
 
     out: dict[str, Any] = {
         "ok": True,

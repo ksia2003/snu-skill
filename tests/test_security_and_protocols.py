@@ -3233,9 +3233,9 @@ class SecurityAndProtocolTests(unittest.TestCase):
             return sample_srch_html.encode("utf-8")
 
         with mock.patch.object(sugang, "_sugang_fetch", side_effect=_fake_sugang_fetch):
-            # Omitted semester -> auto falls back from 겨울학기 to 2학기
+            # Omitted semester -> auto falls back from 겨울학기 to the next regular term (2027 1학기 here)
             res = sugang.sugang_search("4190.408")
-            self.assertEqual(res["semester_label"], "2학기")
+            self.assertEqual((res["year"], res["semester_label"]), (2027, "1학기"))
             self.assertEqual(res["auto_fallback_from_seasonal"], "겨울학기")
             self.assertEqual(res["count"], 1)
             c0 = res["courses"][0]

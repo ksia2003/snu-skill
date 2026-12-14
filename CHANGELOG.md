@@ -7,6 +7,13 @@
 
 ### Changed
 - **Deadline Listing (`snu etl upcoming`)**: Overdue items now read "N시간 지남" instead of a negative "남음" count.
+- **Course Catalog Default Term in Winter (`snu sugang search` / `syllabus` / `seats`)**: When no term is given during the winter session and the winter catalog has no match, the search now tries the next year's 1학기 (published in December, the term students are planning for) before the 2학기 that just ended. The note reads "겨울학기에는 없어서 정규학기로 바꿔 찾음" instead of claiming the seasonal term was not opened.
+- **Campus Notices (`snu portal notices`)**: Dates from all three boards are shown as `YYYY-MM-DD`, and the combined (`all`) list is sorted newest first, so months-old pinned course-registration posts no longer sit above today's notices.
+
+### Fixed
+- **Academic Calendar Future Year (`snu portal calendar --year`)**: Asking for a year the school site has not published yet now says so plainly (and that the current year already covers the next January–February) instead of a "blocked redirect" security error.
+- **Course Search Listing**: Sections with no teacher or no class time yet show "담당 미정" and "수업시간: 미정 (수강편람에 아직 없음)" instead of a bare credit count or nothing.
+- **Library Hours / Facilities (`snu library hours` / `facilities`)**: The date reads `2026-12-14` instead of `20261214`, and facility links no longer carry a raw `&#038;` that broke the account page URL.
 
 ## [1.0.2] - 2026-12-14
 

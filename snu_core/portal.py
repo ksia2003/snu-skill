@@ -145,6 +145,21 @@ def _extract_ephemeral_cookie_header(hdr_map: dict[str, list[str]]) -> str:
     return "; ".join(f"{k}={v}" for k, v in pairs.items())
 
 
+_NOTICE_DATE_RE = re.compile(r"(20\d{2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})")
+
+
+def _normalize_notice_date(text: str) -> str:
+    """Turn the three boards' date styles (`2026.12.14`, `2026. 12. 14`, `2026-07-03`) into `YYYY-MM-DD`."""
+    raw = _clean_line(text or "").rstrip(".")
+    m = _NOTICE_DATE_RE.search(raw)
+    if not m:
+        return raw
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return raw
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
 def _clean_line(text: str) -> str:
     collapsed = re.sub(r"[ \t\r\f\v\u00a0]+", " ", html.unescape(text or "")).strip()
     return security.sanitize_urls_in_text(collapsed)
@@ -348,7 +363,17 @@ def portal_calendar(
     if year is not None:
         url = f"{url}?{urllib.parse.urlencode({'year': str(target_year)})}"
 
-    raw, _, final_url = _http_fetch(url)
+    try:
+        raw, _, final_url = _http_fetch(url)
+    except security.SecurityPolicyError:
+        if year is None:
+            raise
+        # The school site bounces a year it hasn't published yet to an off-site WAF error page.
+        raise RuntimeError(
+            f"{target_year}학년도 학사일정은 학교 사이트에 아직 없어. "
+            f"지금 볼 수 있는 건 {default_acad_year}학년도 이하야 "
+            f"({default_acad_year}학년도에는 {default_acad_year + 1}년 1~2월 일정까지 들어 있어)."
+        ) from None
     html_text = raw.decode("utf-8", "replace")
     acad_year, events = parse_academic_calendar_html(html_text, fallback_year=target_year)
 
@@ -460,7 +485,7 @@ class _SnunowListParser(HTMLParser):
                 m_id = re.search(r"[?&]bbsidx=(\d+)", self._in_a_href)
                 bbs_id = m_id.group(1) if m_id else ""
                 title = _clean_line("".join(self._title_txt_buf) or "".join(self._fallback_a_buf))
-                created = _clean_line("".join(self._date_buf)).rstrip(".")
+                created = _normalize_notice_date("".join(self._date_buf))
                 num_label = _clean_line("".join(self._num_buf))
                 if bbs_id and title:
                     self.items.append(
@@ -750,7 +775,7 @@ class _SugangNoticeListParser(HTMLParser):
                         "category_label": "수강신청공지",
                         "title": self._cells[1],
                         "author": self._cells[2],
-                        "created_at": self._cells[3],
+                        "created_at": _normalize_notice_date(self._cells[3]),
                         "views": self._cells[4] if len(self._cells) >= 5 else "",
                         "is_pinned": ("fixed-post" in self._tr_classes or self._cells[0] == "공지"),
                         "url": detail_url,
@@ -950,7 +975,7 @@ def _fetch_mysnu_notices(*, query: str = "") -> list[dict[str, Any]]:
                 "category": "mysnu",
                 "category_label": "마이스누공지",
                 "title": title,
-                "created_at": _clean_line(str(it.get("CRE_DT") or "")),
+                "created_at": _normalize_notice_date(str(it.get("CRE_DT") or "")),
                 "is_pinned": True,
                 "url": url,
             }
@@ -1179,6 +1204,9 @@ def portal_notices(
             for b in buckets:
                 if idx < len(b):
                     items.append(b[idx])
+        # Newest first across boards: otherwise a board's months-old pinned post sits above today's news.
+        # (Stable sort keeps each board's own order for same-day posts; undated rows go last.)
+        items.sort(key=lambda it: str(it.get("created_at") or ""), reverse=True)
         if not items and partial_errors:
             raise RuntimeError(f"캠퍼스 공지 조회에 실패했어: {partial_errors[0]['error']}")
     elif cat == "mysnu":
