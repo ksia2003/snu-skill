@@ -120,7 +120,8 @@ _PRIMO_RECORD_RE = re.compile(r"(82SNU_INST\d+)")
 
 
 def _clean_line(text: str) -> str:
-    collapsed = re.sub(r"[ \t\r\f\v\u00a0]+", " ", html.unescape(text or "")).strip()
+    unescaped = re.sub(r"<br\s*/?>", " ", html.unescape(text or ""), flags=re.I)
+    collapsed = re.sub(r"[ \t\r\f\v\u00a0]+", " ", unescaped).strip()
     return security.sanitize_urls_in_text(collapsed)
 
 

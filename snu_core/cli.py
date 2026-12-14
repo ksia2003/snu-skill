@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import re
 import sys
 from typing import Any
 
@@ -39,6 +40,14 @@ def _emit(
     if exit_code is not None:
         return exit_code
     return 0 if clean_data.get("ok", True) else 1
+
+
+def _pcal_month_heading(calendar_year: Any, month_label: str) -> str:
+    """학사일정 월 제목. 학교 사이트가 1·2월처럼 연도를 이미 붙여 준 경우 연도를 또 붙이지 않는다."""
+    label = (month_label or "").strip()
+    if re.match(r"^\d{4}\s*년", label):
+        return label
+    return f"{calendar_year}년 {label}"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -868,7 +877,7 @@ def build_parser() -> argparse.ArgumentParser:
         for ev in d["events"]:
             if ev["month_label"] != cur_m:
                 cur_m = ev["month_label"]
-                print(f"\n■ {ev['calendar_year']}년 {cur_m}")
+                print(f"\n■ {_pcal_month_heading(ev['calendar_year'], cur_m)}")
             print(f"  - {ev['date_label']}: {ev['title']}")
 
     sp_pcal.set_defaults(
