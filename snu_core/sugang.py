@@ -1,0 +1,1417 @@
+"""
+SNU Course Catalog, Syllabus & Real-Time Seat Availability Module (`snu_core.sugang`).
+
+Provides zero-dependency tools against `sugang.snu.ac.kr` and `shine.snu.ac.kr`:
+1. `sugang_search` (`access_tier="public"`): Search courses by title, course code, professor,
+   academic year, semester (`1`, `summer`, `2`, `winter`), degree (`undergrad`/`grad`), grade year,
+   and seat availability (`available_only`), returning live enrollment/quota/cart counts.
+2. `sugang_syllabus` (`access_tier="public"`): Fetch full structured syllabus (`cc101ajax`,
+   `cc107ajax`, `cc103ajax`) — course metadata, enrollment restriction rules (`openLtRemk`),
+   course summary, grading breakdown, generative AI policy, 15-week lecture schedule,
+   textbooks (with SNU Central Library `record_id` linkage), and syllabus attachment metadata.
+   Performs zero local disk writes in `public` mode.
+3. `sugang_seats` (`access_tier="public"`): Fast real-time quota, enrolled count, current-student
+   quota, remaining seats, `장바구니` cart count, competition ratio, and section-level enrollment
+   restrictions across all sections of a course.
+4. `sugang_download` (`access_tier="personal-read"`): Safely stream-download an attached syllabus
+   document (`.pdf`, `.docx`, `.hwp`, `.hwpx`, `.pptx`, `.xlsx`, etc.) from `shine.snu.ac.kr`
+   into `paths.downloads_dir()` (`0600`) with magic-byte validation and instant PDF viewer chaining.
+
+Security invariants:
+- Outbound HTTPS exclusively via `security.build_safe_opener(require_https=True)` (proxy-free,
+  DNS-pinned against SSRF/rebinding, cross-origin credential stripping).
+- Strict host allowlists (`sugang.snu.ac.kr` for catalog/syllabus APIs; `shine.snu.ac.kr` for
+  syllabus attachment downloads only).
+- Bounded response sizes (`4 MiB` for HTML/JSON, `25 MiB` for streamed syllabus attachments).
+- `O(n)` `HTMLParser` parsing (zero catastrophic regex backtracking).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import html
+import json
+import os
+import re
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+from . import etl, library, paths, security
+from .adapters import delivery, pdf
+
+KST = dt.timezone(dt.timedelta(hours=9))
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) snu-skill/0.4"
+
+SUGANG_HOST = "https://sugang.snu.ac.kr"
+SHINE_DOWNLOAD_URL = "https://shine.snu.ac.kr/com/download/noflt/downloadWebFile.action"
+
+MAX_SUGANG_HTTP_BYTES = 4 * 1024 * 1024        # 4 MiB hard ceiling on HTML/JSON responses
+MAX_SYLLABUS_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25 MiB hard ceiling on syllabus files
+MAX_SEAT_DETAIL_SECTIONS = 10
+
+SEMESTER_SPECS: dict[str, tuple[str, str, str]] = {
+    "1": ("U000200001", "U000300001", "1학기"),
+    "summer": ("U000200001", "U000300002", "여름학기"),
+    "2": ("U000200002", "U000300001", "2학기"),
+    "winter": ("U000200002", "U000300002", "겨울학기"),
+}
+
+SEMESTER_ALIASES: dict[str, str] = {
+    "1": "1",
+    "1학기": "1",
+    "제1학기": "1",
+    "봄": "1",
+    "봄학기": "1",
+    "spring": "1",
+    "u000200001u000300001": "1",
+    "summer": "summer",
+    "s": "summer",
+    "여름": "summer",
+    "여름학기": "summer",
+    "하계": "summer",
+    "하계계절": "summer",
+    "u000200001u000300002": "summer",
+    "2": "2",
+    "2학기": "2",
+    "제2학기": "2",
+    "가을": "2",
+    "가을학기": "2",
+    "fall": "2",
+    "autumn": "2",
+    "u000200002u000300001": "2",
+    "winter": "winter",
+    "w": "winter",
+    "겨울": "winter",
+    "겨울학기": "winter",
+    "동계": "winter",
+    "동계계절": "winter",
+    "u000200002u000300002": "winter",
+}
+
+COURSE_TYPE_CODES: dict[str, str] = {
+    "": "",
+    "all": "",
+    "전체": "",
+    "undergrad": "U040800001",
+    "bachelor": "U040800001",
+    "학사": "U040800001",
+    "학부": "U040800001",
+    "grad": "U040800002",
+    "graduate": "U040800002",
+    "대학원": "U040800002",
+}
+
+# SNU course codes: e.g. `4190.408`, `M1522.000800`, `L0440.000600`, `F21.100`, `053.003`,
+# optionally followed by `(001)` or `-001` or ` 001`.
+_COURSE_CODE_SPEC_RE = re.compile(
+    r"^([A-Za-z0-9]{2,8}\.[A-Za-z0-9]{2,10})(?:\s*(?:\(\s*(\d{1,3})\s*\)|-\s*(\d{1,3})))?$"
+)
+_SECTION_RE = re.compile(r"^\d{1,3}$")
+_ATTACH_UUID_RE = re.compile(r"^[A-Za-z0-9\-]{8,80}$")
+_SIZE_SUFFIX_RE = re.compile(r"\s*\([0-9.,]+\s*[KMG]?B\)\s*$", re.I)
+_PRIMO_RECORD_RE = re.compile(r"(82SNU_INST\d+)")
+
+
+def _clean_line(text: str) -> str:
+    collapsed = re.sub(r"[ \t\r\f\v\u00a0]+", " ", html.unescape(text or "")).strip()
+    return security.sanitize_urls_in_text(collapsed)
+
+
+def _clean_multiline(raw: Any) -> str:
+    if raw is None:
+        return ""
+    return security.sanitize_urls_in_text(etl.strip_html(str(raw)))
+
+
+def _assert_sugang_url(url: str, *, allow_shine: bool = False) -> None:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    allowed = {"sugang.snu.ac.kr", "shine.snu.ac.kr"} if allow_shine else {"sugang.snu.ac.kr"}
+    if parsed.scheme != "https" or host not in allowed:
+        raise security.SecurityPolicyError("허용되지 않은 수강편람 도메인 요청을 차단했어.")
+
+
+def _sugang_fetch(
+    path_or_url: str,
+    *,
+    form: dict[str, Any] | None = None,
+    is_ajax: bool = False,
+    timeout: float = 15.0,
+) -> bytes:
+    url = path_or_url if path_or_url.startswith("https://") else f"{SUGANG_HOST}{path_or_url}"
+    _assert_sugang_url(url, allow_shine=False)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": f"{SUGANG_HOST}/sugang/cc/cc100.action",
+    }
+    data_bytes: bytes | None = None
+    method = "GET"
+    if form is not None:
+        method = "POST"
+        data_bytes = urllib.parse.urlencode({k: str(v) for k, v in form.items()}).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+    if is_ajax:
+        headers["X-Requested-With"] = "XMLHttpRequest"
+        headers["Accept"] = "application/json, text/javascript, */*; q=0.01"
+
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    opener = security.build_safe_opener(require_https=True)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl() or url
+            _assert_sugang_url(final_url, allow_shine=False)
+            raw = resp.read(MAX_SUGANG_HTTP_BYTES + 1)
+            if len(raw) > MAX_SUGANG_HTTP_BYTES:
+                raise RuntimeError("수강편람 서버 응답 크기가 허용 상한(4 MiB)을 초과했어.")
+            return raw
+    except urllib.error.HTTPError as he:
+        raise RuntimeError(f"수강편람 서버가 HTTP {he.code} 응답을 반환했어.") from None
+    except urllib.error.URLError as ue:
+        reason_s = security.sanitize_error_text(str(getattr(ue, "reason", ue)))
+        raise RuntimeError(f"수강편람 서버 연결에 실패했어: {reason_s}") from None
+
+
+def _sugang_post_json(path: str, form: dict[str, Any]) -> dict[str, Any]:
+    raw = _sugang_fetch(path, form=form, is_ajax=True)
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        raise RuntimeError("수강편람 상세 JSON 응답을 해석하지 못했어.") from None
+    if not isinstance(parsed, dict):
+        raise RuntimeError("수강편람 서버가 예상치 못한 응답 형식을 반환했어.")
+    return parsed
+
+
+def _normalize_section(section: str, *, allow_empty: bool = False) -> str:
+    s = (section or "").strip()
+    if not s:
+        if allow_empty:
+            return ""
+        return "001"
+    if not _SECTION_RE.fullmatch(s):
+        raise security.InputValidationError("분반 번호(`section`)는 `001` 또는 `1` 같은 1~3자리 숫자여야 해.")
+    val = int(s)
+    if val <= 0:
+        raise security.InputValidationError("분반 번호(`section`)는 1 이상이어야 해.")
+    return f"{val:03d}"
+
+
+def _parse_course_spec(raw: str) -> tuple[str, str, bool]:
+    """Return `(code_or_query, section_or_empty, is_course_code)`."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return "", "", False
+    if len(cleaned) > 200:
+        raise security.InputValidationError("강좌 검색어 또는 교과목번호는 200자 이하여야 해.")
+    m = _COURSE_CODE_SPEC_RE.fullmatch(cleaned)
+    if m:
+        code = m.group(1).upper()
+        sec_raw = m.group(2) or m.group(3) or ""
+        sec = _normalize_section(sec_raw, allow_empty=True)
+        return code, sec, True
+    return cleaned, "", False
+
+
+def _semester_label_from_codes(shtm_fg: str, deta_fg: str) -> str:
+    combo = f"{shtm_fg}{deta_fg}".lower()
+    key = SEMESTER_ALIASES.get(combo, "")
+    return SEMESTER_SPECS[key][2] if key in SEMESTER_SPECS else f"{shtm_fg}{deta_fg}"
+
+
+def _resolve_year_and_semester(
+    year: int | None, semester: str
+) -> tuple[int, str, str, str, bool]:
+    """
+    Resolve `(open_year, shtm_fg, deta_fg, sem_label, explicit_semester)`.
+    Queries `/sugang/cc/cc100ajax.action` dynamically when either `year` or `semester` is omitted.
+    """
+    if year is not None:
+        if isinstance(year, bool) or not isinstance(year, int) or not (2015 <= year <= 2100):
+            raise security.InputValidationError("학년도(`year`)는 2015~2100 사이의 정수여야 해.")
+
+    sem_raw = (semester or "").strip().lower()
+    explicit_sem = bool(sem_raw)
+    if explicit_sem:
+        sem_key = SEMESTER_ALIASES.get(sem_raw, "")
+        if not sem_key:
+            raise security.InputValidationError(
+                "학기(`semester`)는 `1`(1학기), `summer`(여름학기), `2`(2학기), `winter`(겨울학기) 중 하나여야 해."
+            )
+    else:
+        sem_key = ""
+
+    if year is not None and sem_key:
+        shtm_fg, deta_fg, label = SEMESTER_SPECS[sem_key]
+        return year, shtm_fg, deta_fg, label, True
+
+    now_kst = dt.datetime.now(KST)
+    fallback_year = year if year is not None else (now_kst.year if now_kst.month >= 2 else now_kst.year - 1)
+    fallback_sem_key = sem_key or ("1" if 1 <= now_kst.month <= 6 else "2")
+
+    try:
+        meta = _sugang_post_json("/sugang/cc/cc100ajax.action", {"openSchyy": str(fallback_year)})
+        srv_year_s = str(meta.get("currSchyy") or "").strip()
+        srv_shtm = str(meta.get("currShtmFg") or "").strip()
+        srv_deta = str(meta.get("currDetaShtmFg") or "").strip()
+        resolved_year = year if year is not None else (int(srv_year_s) if srv_year_s.isdigit() else fallback_year)
+        if sem_key:
+            shtm_fg, deta_fg, label = SEMESTER_SPECS[sem_key]
+            return resolved_year, shtm_fg, deta_fg, label, True
+        combo_key = SEMESTER_ALIASES.get(f"{srv_shtm}{srv_deta}".lower(), "")
+        if combo_key:
+            shtm_fg, deta_fg, label = SEMESTER_SPECS[combo_key]
+            return resolved_year, shtm_fg, deta_fg, label, False
+    except Exception:
+        pass
+
+    shtm_fg, deta_fg, label = SEMESTER_SPECS[fallback_sem_key]
+    return fallback_year, shtm_fg, deta_fg, label, explicit_sem
+
+
+# ==============================================================================
+# 1. Course Catalog Search (`snu sugang search`)
+# ==============================================================================
+
+
+class _SugangSearchHTMLParser(HTMLParser):
+    """Linear-time `O(n)` parser for `/sugang/cc/cc100InterfaceSrch.action`."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.total_count: int | None = None
+        self.raw_items: list[dict[str, Any]] = []
+
+        self._in_result_con = 0
+        self._in_orange_em = False
+        self._orange_buf: list[str] = []
+
+        self._item_depth = 0
+        self._cur: dict[str, Any] = {}
+
+        self._in_course_name = 0
+        self._name_buf: list[str] = []
+
+        self._in_course_info = False
+        self._li_kind = ""  # "txt" | "state" | ""
+        self._txt_li_idx = 0
+        self._span_depth = 0
+        self._span_buf: list[str] = []
+
+        self._in_carts = False
+        self._cart_buf: list[str] = []
+
+    def _finish_item(self) -> None:
+        if self._cur.get("inputs"):
+            self.raw_items.append(self._cur)
+        self._cur = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        ad = {k.lower(): (v or "") for k, v in attrs}
+        classes = {tok for tok in (ad.get("class") or "").split() if tok}
+
+        if tag == "div":
+            if self._in_result_con > 0:
+                self._in_result_con += 1
+            elif "search-result-con" in classes:
+                self._in_result_con = 1
+
+            if self._item_depth > 0:
+                self._item_depth += 1
+                if self._in_course_name > 0:
+                    self._in_course_name += 1
+                elif "course-name" in classes:
+                    self._in_course_name = 1
+                    self._name_buf = []
+            elif "course-info-item" in classes:
+                self._item_depth = 1
+                self._cur = {
+                    "inputs": {},
+                    "course_name_raw": "",
+                    "txt_rows": [],
+                    "flags": [],
+                    "carts_raw": "",
+                }
+                self._in_course_name = 0
+                self._in_course_info = False
+                self._li_kind = ""
+                self._txt_li_idx = 0
+                self._span_depth = 0
+                self._in_carts = False
+            return
+
+        if self._in_result_con > 0 and tag == "em" and "fc-orange" in classes and self.total_count is None:
+            self._in_orange_em = True
+            self._orange_buf = []
+            return
+
+        if self._item_depth <= 0:
+            return
+
+        if tag == "input" and (ad.get("type") or "").lower() == "hidden":
+            nm = (ad.get("name") or "").strip()
+            if nm:
+                self._cur["inputs"][nm] = (ad.get("value") or "").strip()
+        elif tag == "ul" and "course-info" in classes:
+            self._in_course_info = True
+            self._txt_li_idx = 0
+        elif tag == "li" and self._in_course_info:
+            if "txt" in classes:
+                self._li_kind = "txt"
+                self._txt_li_idx += 1
+                self._cur["txt_rows"].append([])
+            elif "state" in classes:
+                self._li_kind = "state"
+            else:
+                self._li_kind = ""
+            self._span_depth = 0
+        elif tag == "span":
+            if "carts" in classes:
+                self._in_carts = True
+                self._cart_buf = []
+            elif self._in_course_info and self._li_kind in ("txt", "state"):
+                if self._li_kind == "state" and ad.get("title"):
+                    ttl = _clean_line(ad["title"])
+                    if ttl and ttl not in self._cur["flags"]:
+                        self._cur["flags"].append(ttl)
+                if self._span_depth == 0:
+                    self._span_buf = []
+                self._span_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "em" and self._in_orange_em:
+            self._in_orange_em = False
+            num_s = re.sub(r"[^\d]", "", "".join(self._orange_buf))
+            if num_s.isdigit():
+                self.total_count = int(num_s)
+            return
+
+        if tag == "div":
+            if self._in_result_con > 0:
+                self._in_result_con -= 1
+            if self._in_course_name > 0:
+                self._in_course_name -= 1
+                if self._in_course_name == 0 and self._item_depth > 0:
+                    self._cur["course_name_raw"] = _clean_line("".join(self._name_buf))
+            if self._item_depth > 0:
+                self._item_depth -= 1
+                if self._item_depth == 0:
+                    self._finish_item()
+            return
+
+        if self._item_depth <= 0:
+            return
+
+        if tag == "span":
+            if self._in_carts:
+                self._in_carts = False
+                self._cur["carts_raw"] = _clean_line("".join(self._cart_buf))
+            elif self._in_course_info and self._span_depth > 0:
+                self._span_depth -= 1
+                if self._span_depth == 0:
+                    txt = _clean_line("".join(self._span_buf))
+                    if txt:
+                        if self._li_kind == "txt" and self._cur["txt_rows"]:
+                            self._cur["txt_rows"][-1].append(txt)
+                        elif self._li_kind == "state" and txt not in self._cur["flags"]:
+                            self._cur["flags"].append(txt)
+        elif tag == "li" and self._in_course_info:
+            self._li_kind = ""
+        elif tag == "ul" and self._in_course_info:
+            self._in_course_info = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_orange_em:
+            self._orange_buf.append(data)
+        if self._item_depth <= 0:
+            return
+        if self._in_course_name > 0:
+            self._name_buf.append(data)
+        if self._in_carts:
+            self._cart_buf.append(data)
+        elif self._in_course_info and self._span_depth > 0:
+            self._span_buf.append(data)
+
+
+def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]:
+    parser = _SugangSearchHTMLParser()
+    parser.feed(html_text)
+    parser.close()
+
+    courses: list[dict[str, Any]] = []
+    for raw in parser.raw_items:
+        inp = raw["inputs"]
+        code = _clean_line(inp.get("sbjtCd", ""))
+        section = _clean_line(inp.get("ltNo", "")) or "001"
+        sub_code = _clean_line(inp.get("sbjtSubhCd", "")) or "000"
+        title = _clean_line(inp.get("sbjtNm", ""))
+        year_s = _clean_line(inp.get("openSchyy", ""))
+        shtm_fg = _clean_line(inp.get("openShtmFg", ""))
+        deta_fg = _clean_line(inp.get("openDetaShtmFg", ""))
+        if not code:
+            continue
+
+        tags = re.findall(r"\[([^\[\]]+)\]", raw.get("course_name_raw") or "")
+        degree = tags[0].strip() if len(tags) >= 1 else ""
+        classification = tags[1].strip() if len(tags) >= 2 else ""
+        if not title:
+            title = re.sub(r"^(?:\[[^\[\]]+\]\s*)+", "", raw.get("course_name_raw") or "").strip()
+
+        txt_rows: list[list[str]] = raw.get("txt_rows") or []
+        row0 = txt_rows[0] if len(txt_rows) >= 1 else []
+        professor = row0[0] if len(row0) >= 1 and not _COURSE_CODE_SPEC_RE.fullmatch(row0[0]) else ""
+        department = row0[1] if len(row0) >= 2 and not _COURSE_CODE_SPEC_RE.fullmatch(row0[1]) else ""
+
+        enrolled = 0
+        quota = 0
+        current_student_quota: int | None = None
+        total_enrolled = 0
+        credits: int | float = 0
+        schedule_parts: list[str] = []
+
+        for row in txt_rows[1:]:
+            for seg in row:
+                m_eq = re.search(r"수강신청인원/정원(?:\(재학생\))?\s*(\d+)\s*/\s*(\d+)(?:\s*\((\d+)\))?", seg)
+                if m_eq:
+                    enrolled = int(m_eq.group(1))
+                    quota = int(m_eq.group(2))
+                    if m_eq.group(3) is not None:
+                        current_student_quota = int(m_eq.group(3))
+                    continue
+                m_tot = re.search(r"총수강인원\s*(\d+)", seg)
+                if m_tot:
+                    total_enrolled = int(m_tot.group(1))
+                    continue
+                m_cr = re.search(r"학점\s*(\d+(?:\.\d+)?)", seg)
+                if m_cr:
+                    cr_f = float(m_cr.group(1))
+                    credits = int(cr_f) if cr_f.is_integer() else cr_f
+                    continue
+                schedule_parts.append(seg)
+
+        cart_digits = re.sub(r"[^\d]", "", raw.get("carts_raw") or "")
+        cart_count = int(cart_digits) if cart_digits.isdigit() else 0
+        remaining_seats = max(0, quota - enrolled)
+        is_full = bool(quota > 0 and enrolled >= quota)
+        comp_ratio = round(cart_count / quota, 2) if quota > 0 else None
+
+        courses.append(
+            {
+                "year": int(year_s) if year_s.isdigit() else None,
+                "semester_code": f"{shtm_fg}{deta_fg}",
+                "semester_label": _semester_label_from_codes(shtm_fg, deta_fg),
+                "course_code": code,
+                "section": section,
+                "sub_code": sub_code,
+                "title": title,
+                "degree": degree,
+                "classification": classification,
+                "professor": professor,
+                "department": department,
+                "credits": credits,
+                "schedule": " ".join(schedule_parts),
+                "enrolled": enrolled,
+                "quota": quota,
+                "current_student_quota": current_student_quota,
+                "remaining_seats": remaining_seats,
+                "total_enrolled": total_enrolled,
+                "cart_count": cart_count,
+                "competition_ratio": comp_ratio,
+                "is_full": is_full,
+                "flags": raw.get("flags") or [],
+            }
+        )
+
+    total = parser.total_count if parser.total_count is not None else len(courses)
+    return total, courses
+
+
+def _execute_sugang_search_once(
+    *,
+    open_year: int,
+    shtm_fg: str,
+    deta_fg: str,
+    code_filter: str,
+    name_filter: str,
+    section_filter: str,
+    professor: str,
+    course_type_code: str,
+    grade_year: int | None,
+    available_only: bool,
+    page: int,
+    limit: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    pages_needed = max(1, min(3, (limit + 9) // 10))
+    collected: list[dict[str, Any]] = []
+    total_reported = 0
+
+    for offset_idx in range(pages_needed):
+        cur_page = page + offset_idx
+        form: dict[str, Any] = {
+            "workType": "S",
+            "pageNo": str(cur_page),
+            "srchOpenSchyy": str(open_year),
+            "srchOpenShtm": f"{shtm_fg}{deta_fg}",
+            "srchSbjtCd": code_filter,
+            "srchSbjtNm": name_filter,
+            "srchProfNm": professor,
+        }
+        if course_type_code:
+            form["srchOpenSubmattCorsFg"] = course_type_code
+        if grade_year is not None:
+            form["srchOpenShyr"] = str(grade_year)
+        if available_only:
+            form["srchIsAplyAvailable"] = "Y"
+
+        raw = _sugang_fetch("/sugang/cc/cc100InterfaceSrch.action", form=form)
+        tot, batch = parse_sugang_search_html(raw.decode("utf-8", "replace"))
+        if offset_idx == 0:
+            total_reported = tot
+        if not batch:
+            break
+        for item in batch:
+            if section_filter and item["section"] != section_filter:
+                continue
+            if available_only and item["quota"] > 0 and item["remaining_seats"] <= 0:
+                continue
+            collected.append(item)
+            if len(collected) >= limit:
+                break
+        if len(collected) >= limit or len(batch) < 10 or (cur_page * 10) >= max(total_reported, 10):
+            break
+
+    return total_reported, collected[:limit]
+
+
+def sugang_search(
+    query: str = "",
+    *,
+    year: int | None = None,
+    semester: str = "",
+    professor: str = "",
+    course_type: str = "",
+    grade_year: int | None = None,
+    available_only: bool = False,
+    page: int = 1,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Search SNU Course Catalog (`sugang.snu.ac.kr`) with live enrollment, quota, and cart counts."""
+    if isinstance(page, bool) or not isinstance(page, int) or not (1 <= page <= 500):
+        raise security.InputValidationError("페이지(`page`)는 1~500 사이의 정수여야 해.")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 30):
+        raise security.InputValidationError("조회 건수(`limit`)는 1~30 사이의 정수여야 해.")
+
+    prof_clean = (professor or "").strip()
+    if len(prof_clean) > 100:
+        raise security.InputValidationError("교수명(`professor`)은 100자 이하여야 해.")
+
+    ct_raw = (course_type or "").strip().lower()
+    if ct_raw not in COURSE_TYPE_CODES:
+        raise security.InputValidationError(
+            "과정 구분(`course_type`)은 `all`, `undergrad`(학사), `grad`(대학원) 중 하나여야 해."
+        )
+    ct_code = COURSE_TYPE_CODES[ct_raw]
+
+    if grade_year is not None:
+        if isinstance(grade_year, bool) or not isinstance(grade_year, int) or not (1 <= grade_year <= 5):
+            raise security.InputValidationError("학년(`grade_year`)은 1~5 사이의 정수여야 해.")
+
+    parsed_q, sec_filter, is_code = _parse_course_spec(query)
+    code_filter = parsed_q if is_code else ""
+    name_filter = "" if is_code else parsed_q
+
+    open_year, shtm_fg, deta_fg, sem_label, explicit_sem = _resolve_year_and_semester(year, semester)
+
+    total, courses = _execute_sugang_search_once(
+        open_year=open_year,
+        shtm_fg=shtm_fg,
+        deta_fg=deta_fg,
+        code_filter=code_filter,
+        name_filter=name_filter,
+        section_filter=sec_filter,
+        professor=prof_clean,
+        course_type_code=ct_code,
+        grade_year=grade_year,
+        available_only=bool(available_only),
+        page=page,
+        limit=limit,
+    )
+
+    auto_fallback_from = ""
+    if (
+        not courses
+        and not explicit_sem
+        and deta_fg == "U000300002"
+        and (parsed_q or prof_clean)
+    ):
+        # During summer/winter seasonal periods, automatically fall back to the parent regular semester
+        # (1st or 2nd semester) when the user did not specify `--semester` and seasonal search found 0 items.
+        auto_fallback_from = sem_label
+        deta_fg = "U000300001"
+        sem_label = _semester_label_from_codes(shtm_fg, deta_fg)
+        total, courses = _execute_sugang_search_once(
+            open_year=open_year,
+            shtm_fg=shtm_fg,
+            deta_fg=deta_fg,
+            code_filter=code_filter,
+            name_filter=name_filter,
+            section_filter=sec_filter,
+            professor=prof_clean,
+            course_type_code=ct_code,
+            grade_year=grade_year,
+            available_only=bool(available_only),
+            page=page,
+            limit=limit,
+        )
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "year": open_year,
+        "semester_code": f"{shtm_fg}{deta_fg}",
+        "semester_label": sem_label,
+        "query": (query or "").strip(),
+        "professor": prof_clean,
+        "available_only": bool(available_only),
+        "page": page,
+        "total": total,
+        "count": len(courses),
+        "courses": courses,
+        "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
+    }
+    if auto_fallback_from:
+        out["auto_fallback_from_seasonal"] = auto_fallback_from
+    return out
+
+
+# ==============================================================================
+# 2. Full Course Syllabus & Metadata (`snu sugang syllabus`)
+# ==============================================================================
+
+
+def _resolve_target_course_keys(
+    course: str,
+    *,
+    section: str = "",
+    year: int | None = None,
+    semester: str = "",
+    professor: str = "",
+) -> tuple[int, str, str, str, str, str, str, dict[str, Any] | None]:
+    """
+    Resolve `(open_year, shtm_fg, deta_fg, sem_label, sbjt_cd, lt_no, sub_cd, matched_search_row)`.
+    Accepts either a course code (`4190.408`, `4190.408(001)`, `4190.408-001`) or a title keyword.
+    """
+    raw = (course or "").strip()
+    if not raw:
+        raise security.InputValidationError("교과목번호(예: `4190.408`) 또는 과목명을 입력해 줘.")
+
+    parsed_q, inline_sec, is_code = _parse_course_spec(raw)
+    explicit_sec = _normalize_section(section, allow_empty=True) if (section or "").strip() else inline_sec
+
+    srch = sugang_search(
+        parsed_q,
+        year=year,
+        semester=semester,
+        professor=professor,
+        limit=20,
+    )
+    open_year = int(srch["year"])
+    sem_combo = str(srch["semester_code"])
+    shtm_fg, deta_fg = sem_combo[:10], sem_combo[10:20]
+    sem_label = str(srch["semester_label"])
+    rows: list[dict[str, Any]] = srch["courses"]
+
+    if is_code:
+        target_sec = explicit_sec or "001"
+        exact_rows = [
+            r
+            for r in rows
+            if r["course_code"].upper() == parsed_q.upper() and r["section"] == target_sec
+        ]
+        if exact_rows:
+            r0 = exact_rows[0]
+            return (
+                open_year,
+                shtm_fg,
+                deta_fg,
+                sem_label,
+                r0["course_code"],
+                r0["section"],
+                r0.get("sub_code") or "000",
+                r0,
+            )
+        if not explicit_sec:
+            same_code = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
+            if same_code:
+                r0 = same_code[0]
+                return (
+                    open_year,
+                    shtm_fg,
+                    deta_fg,
+                    sem_label,
+                    r0["course_code"],
+                    r0["section"],
+                    r0.get("sub_code") or "000",
+                    r0,
+                )
+        return open_year, shtm_fg, deta_fg, sem_label, parsed_q, target_sec, "000", None
+
+    if not rows:
+        raise security.InputValidationError(
+            f"{open_year}학년도 {sem_label}에서 '{raw}' 조건과 일치하는 강좌를 찾지 못했어."
+        )
+
+    candidates = rows
+    if explicit_sec:
+        sec_filtered = [r for r in candidates if r["section"] == explicit_sec]
+        if not sec_filtered:
+            avail_secs = ", ".join(f"{r['course_code']}({r['section']})" for r in candidates[:8])
+            raise security.InputValidationError(
+                f"'{raw}' 검색 결과에 `{explicit_sec}` 분반이 없어(조회된 분반: {avail_secs})."
+            )
+        candidates = sec_filtered
+
+    exact_title = [r for r in candidates if r["title"].lower() == parsed_q.lower()]
+    pool = exact_title if exact_title else candidates
+
+    distinct_codes = {r["course_code"] for r in pool}
+    if len(pool) > 1 and (len(distinct_codes) > 1 or not explicit_sec):
+        # If there are multiple distinct courses or sections and no explicit section was given,
+        # guide the caller clearly unless an exact-title 001 section is unique.
+        if len(distinct_codes) == 1 and not explicit_sec:
+            sec001 = [r for r in pool if r["section"] == "001"]
+            if len(sec001) == 1 and len(pool) == 1:
+                chosen = sec001[0]
+            else:
+                opts = ", ".join(
+                    f"{r['title']} {r['course_code']}({r['section']}, {r['professor'] or '교수미정'})"
+                    for r in pool[:8]
+                )
+                raise security.InputValidationError(
+                    f"'{raw}' 강좌가 여러 분반으로 열려 있어. 정확한 `교과목번호(분반)` 또는 `section`을 지정해 줘: {opts}"
+                )
+        else:
+            opts = ", ".join(
+                f"{r['title']} {r['course_code']}({r['section']}, {r['professor'] or '교수미정'})"
+                for r in pool[:8]
+            )
+            raise security.InputValidationError(
+                f"'{raw}' 검색어에 해당하는 강좌가 여러 개야. 정확한 교과목번호를 지정해 줘: {opts}"
+            )
+    else:
+        chosen = pool[0]
+
+    return (
+        open_year,
+        shtm_fg,
+        deta_fg,
+        sem_label,
+        chosen["course_code"],
+        chosen["section"],
+        chosen.get("sub_code") or "000",
+        chosen,
+    )
+
+
+def _strip_size_suffix(raw_filename: str) -> tuple[str, str]:
+    txt = _clean_line(raw_filename)
+    m = _SIZE_SUFFIX_RE.search(txt)
+    if not m:
+        return txt, ""
+    size_lbl = m.group(0).strip().strip("()")
+    return txt[: m.start()].strip(), size_lbl
+
+
+def _extract_syllabus_attachments(raw_list: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        for lang_code, locale_param, fn_key, no_key, deta_key in (
+            ("ko", "ko_KR", "korFileNm", "korAttachNo", "korAttachDetaNo"),
+            ("en", "en_US", "engFileNm", "engAttachNo", "engAttachDetaNo"),
+        ):
+            att_no = str(row.get(no_key) or "").strip()
+            raw_fn = str(row.get(fn_key) or "").strip()
+            deta_raw = row.get(deta_key)
+            if not att_no or not raw_fn or deta_raw is None:
+                continue
+            if not _ATTACH_UUID_RE.fullmatch(att_no):
+                continue
+            try:
+                deta_int = int(deta_raw)
+            except (TypeError, ValueError):
+                continue
+            if deta_int < 0 or (att_no, deta_int) in seen:
+                continue
+            seen.add((att_no, deta_int))
+            clean_fn, size_lbl = _strip_size_suffix(raw_fn)
+            if not clean_fn:
+                continue
+            dl_url = (
+                f"{SHINE_DOWNLOAD_URL}?"
+                + urllib.parse.urlencode(
+                    {
+                        "cscLocale": locale_param,
+                        "attcFileNo": att_no,
+                        "attcFileDetaNo": str(deta_int),
+                    }
+                )
+            )
+            out.append(
+                {
+                    "lang": lang_code,
+                    "filename": clean_fn,
+                    "size_label": size_lbl,
+                    "attach_no": att_no,
+                    "detail_no": deta_int,
+                    "download_url": dl_url,
+                }
+            )
+    return out
+
+
+def _extract_grading_breakdown(mrks: Any) -> list[dict[str, Any]]:
+    if not isinstance(mrks, dict):
+        return []
+    fields = (
+        ("midterm", "중간고사", "mid", "midRemk"),
+        ("final", "기말고사", "final", "finalRemk"),
+        ("assignment", "과제", "homeWork", "homeWorkRemk"),
+        ("attendance", "출석", "attendance", "attendanceRemk"),
+        ("quiz", "퀴즈", "quiz", "quizRemk"),
+        ("attitude", "수업태도·참여", "attitude", "attitudeRemk"),
+        ("other", "기타", "etc", "etcRemk"),
+    )
+    items: list[dict[str, Any]] = []
+    for key, label_kr, val_k, rem_k in fields:
+        raw_val = mrks.get(val_k)
+        rem_s = _clean_line(str(mrks.get(rem_k) or ""))
+        weight: int | float = 0
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            weight = int(raw_val) if float(raw_val).is_integer() else float(raw_val)
+        elif isinstance(raw_val, str) and raw_val.strip().isdigit():
+            weight = int(raw_val.strip())
+        if weight > 0 or rem_s:
+            items.append(
+                {
+                    "component": key,
+                    "label": label_kr,
+                    "weight_percent": weight,
+                    "remark": rem_s,
+                }
+            )
+    return items
+
+
+def _extract_weekly_plan(raw_weeks: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_weeks, list):
+        return []
+    weeks: list[dict[str, Any]] = []
+    for row in raw_weeks:
+        if not isinstance(row, dict):
+            continue
+        seq = row.get("ltPlanDocWekClsfSeq")
+        try:
+            wk_num = int(seq)
+        except (TypeError, ValueError):
+            wk_num = len(weeks) + 1
+        topic_kr = _clean_multiline(row.get("wekClsfLtPlanCtnt"))
+        topic_en = _clean_multiline(row.get("wekClsfLtPlanEngCtnt"))
+        if topic_kr or topic_en:
+            weeks.append({"week": wk_num, "topic": topic_kr, "topic_en": topic_en})
+    weeks.sort(key=lambda x: x["week"])
+    return weeks
+
+
+def _extract_textbooks(raw_books: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_books, list):
+        return []
+    books: list[dict[str, Any]] = []
+    for row in raw_books:
+        if not isinstance(row, dict):
+            continue
+        title = _clean_line(str(row.get("ltTeachmNm") or ""))
+        if not title:
+            continue
+        lib_url_raw = str(row.get("ltTeachmLibrryUrl") or "").strip()
+        lib_url = security.sanitize_url_for_remote(lib_url_raw) if lib_url_raw.startswith("https://") else ""
+        m_rec = _PRIMO_RECORD_RE.search(lib_url_raw)
+        books.append(
+            {
+                "role": _clean_line(str(row.get("ltTeachmFgNm") or "교재")),
+                "material_type": _clean_line(str(row.get("ltTeachmTypeFgNm") or "")),
+                "title": title,
+                "author": _clean_line(str(row.get("ltTeachmAuthNm") or "")),
+                "publisher": _clean_line(str(row.get("ltTeachmPubcoNm") or "")),
+                "year": _clean_line(str(row.get("ltTeachmPublshYy") or "")),
+                "isbn": _clean_line(str(row.get("ltTeachmIsbnNo") or "")),
+                "in_snu_library": str(row.get("librryPosessYn") or "").upper() == "Y",
+                "library_record_id": m_rec.group(1) if m_rec else "",
+                "library_url": lib_url,
+            }
+        )
+    return books
+
+
+def sugang_syllabus(
+    course: str,
+    *,
+    section: str = "",
+    year: int | None = None,
+    semester: str = "",
+    professor: str = "",
+) -> dict[str, Any]:
+    """Fetch complete SNU course metadata, enrollment restrictions, grading, weekly plan, and syllabus attachment links."""
+    (
+        open_year,
+        shtm_fg,
+        deta_fg,
+        sem_label,
+        sbjt_cd,
+        lt_no,
+        sub_cd,
+        search_row,
+    ) = _resolve_target_course_keys(
+        course,
+        section=section,
+        year=year,
+        semester=semester,
+        professor=professor,
+    )
+
+    ajax_form = {
+        "openSchyy": str(open_year),
+        "openShtmFg": shtm_fg,
+        "openDetaShtmFg": deta_fg,
+        "sbjtCd": sbjt_cd,
+        "ltNo": lt_no,
+        "sbjtSubhCd": sub_cd,
+        "t_lang": "ko",
+    }
+
+    j101 = _sugang_post_json("/sugang/cc/cc101ajax.action", ajax_form)
+    tab01 = j101.get("LISTTAB01") if isinstance(j101.get("LISTTAB01"), dict) else {}
+    if not tab01 or not tab01.get("sbjtCd"):
+        raise security.InputValidationError(
+            f"{open_year}학년도 {sem_label}에서 `{sbjt_cd}({lt_no})` 강좌 상세 정보를 찾지 못했어."
+        )
+
+    j107 = _sugang_post_json("/sugang/cc/cc107ajax.action", ajax_form)
+    tab02 = j107.get("LISTTAB02") if isinstance(j107.get("LISTTAB02"), dict) else {}
+
+    j103 = _sugang_post_json("/sugang/cc/cc103ajax.action", ajax_form)
+    tab03 = j103.get("LISTTAB03") if isinstance(j103.get("LISTTAB03"), dict) else {}
+    plan_list = j103.get("LISTTAB03_LIST_PLAN")
+    plan0 = plan_list[0] if isinstance(plan_list, list) and plan_list and isinstance(plan_list[0], dict) else {}
+    scor = j101.get("SCOR") if isinstance(j101.get("SCOR"), dict) else {}
+
+    lt_times = [
+        _clean_line(str(x))
+        for x in (j101.get("ltTime") if isinstance(j101.get("ltTime"), list) else [])
+        if str(x).strip()
+    ]
+    lt_rooms = list(
+        dict.fromkeys(
+            _clean_line(str(x))
+            for x in (j101.get("ltRoom") if isinstance(j101.get("ltRoom"), list) else [])
+            if str(x).strip()
+        )
+    )
+
+    quota_raw = tab01.get("tlsnAplyCapaCnt")
+    quota_val = int(quota_raw) if isinstance(quota_raw, int) or str(quota_raw or "").isdigit() else (
+        search_row["quota"] if search_row else 0
+    )
+    tot_enr_raw = scor.get("tlsnRcnt")
+    tot_enr_val = int(tot_enr_raw) if isinstance(tot_enr_raw, int) or str(tot_enr_raw or "").isdigit() else (
+        search_row["total_enrolled"] if search_row else 0
+    )
+
+    emails = [
+        _clean_line(str(e))
+        for e in (tab03.get("profEmail"), tab03.get("profEmail2"))
+        if e and str(e).strip()
+    ]
+    dedup_emails = list(dict.fromkeys(emails))
+
+    course_info: dict[str, Any] = {
+        "year": open_year,
+        "semester_code": f"{shtm_fg}{deta_fg}",
+        "semester_label": sem_label,
+        "course_code": _clean_line(str(tab01.get("sbjtCd") or sbjt_cd)),
+        "section": _clean_line(str(tab01.get("ltNo") or lt_no)),
+        "sub_code": _clean_line(str(tab01.get("sbjtSubhCd") or sub_cd)),
+        "title": _clean_line(str(tab01.get("sbjtNm") or "")),
+        "title_en": _clean_line(str(tab01.get("sbjtEngNm") or "")),
+        "college": _clean_line(str(tab01.get("univsKorNm") or "")),
+        "department": _clean_line(str(tab01.get("departmentKorNm") or tab01.get("deptKorNm") or "")),
+        "major": _clean_line(str(tab01.get("majorKorNm") or "")),
+        "degree": _clean_line(str(tab01.get("submattCors") or tab01.get("cptnCorsFgNm") or "")),
+        "classification": _clean_line(str(tab01.get("submattFgNm") or "")),
+        "recommended_year": _clean_line(str(tab01.get("openShyr") or "")),
+        "credits": tab01.get("openPnt"),
+        "grading_scale": _clean_line(str(tab01.get("mrksGvMthd") or tab03.get("mrksGvMthdFgNm") or "")),
+        "evaluation_method": _clean_line(str(tab03.get("mrksRelevalYnNm") or "")),
+        "language": _clean_line(str(tab01.get("lsnProgLang") or "")),
+        "lesson_type": _clean_line(str(tab01.get("lsnProgType") or "")),
+        "professor": _clean_line(str(tab01.get("profNm") or tab03.get("profNm") or "")),
+        "professor_position": _clean_line(str(tab03.get("wkgdNm") or "")),
+        "professor_emails": dedup_emails,
+        "schedule": lt_times or ([search_row["schedule"]] if (search_row and search_row.get("schedule")) else []),
+        "classrooms": lt_rooms,
+        "schedule_room_summary": _clean_line(str(tab01.get("lsnTmtablFormaSmryCtnt") or "")),
+        "quota": quota_val,
+        "total_enrolled": tot_enr_val,
+        "restrictions": _clean_multiline(tab01.get("openLtRemk")),
+        "restrictions_en": _clean_multiline(tab01.get("openLtEngRemk")),
+    }
+    if search_row is not None:
+        course_info["enrolled"] = search_row["enrolled"]
+        course_info["current_student_quota"] = search_row["current_student_quota"]
+        course_info["remaining_seats"] = search_row["remaining_seats"]
+        course_info["cart_count"] = search_row["cart_count"]
+        course_info["competition_ratio"] = search_row["competition_ratio"]
+        course_info["is_full"] = search_row["is_full"]
+
+    overview = {
+        "purpose": _clean_multiline(tab03.get("ltPurp")),
+        "purpose_en": _clean_multiline(tab03.get("ltEngPurp")),
+        "summary": _clean_multiline(tab02.get("sbjtSmryCtnt")),
+        "summary_en": _clean_multiline(tab02.get("sbjtSmryEngCtnt")),
+        "plan_overview": _clean_multiline(plan0.get("ltPlanCtnt")),
+        "plan_overview_en": _clean_multiline(plan0.get("ltPlanEngCtnt")),
+        "prerequisite": _clean_multiline(tab03.get("preCptnSbjtNm")),
+        "ai_policy": _clean_multiline(tab03.get("genrAiUtlzKorCtnt")),
+        "ai_policy_en": _clean_multiline(tab03.get("genrAiUtlzEngCtnt")),
+        "attendance_policy": _clean_multiline(plan0.get("attendRegulKorCtnt")),
+        "grading_notes": _clean_multiline(tab03.get("mrksApprCtnt")),
+    }
+
+    attachments = _extract_syllabus_attachments(j103.get("LISTTAB03_LIST_ATTACH"))
+
+    return {
+        "ok": True,
+        "course": course_info,
+        "overview": overview,
+        "grading": _extract_grading_breakdown(j103.get("LISTTAB03_LIST_MRKS")),
+        "weekly_plan": _extract_weekly_plan(j103.get("LISTTAB03_LIST_WEEK_PLAN")),
+        "textbooks": _extract_textbooks(j103.get("LISTTAB03_LIST_TEACHM_BOOK")),
+        "attachments": attachments,
+        "has_attachment": bool(attachments),
+        "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
+    }
+
+
+# ==============================================================================
+# 3. Real-Time Seat, Quota & Cart Dashboard (`snu sugang seats`)
+# ==============================================================================
+
+
+def sugang_seats(
+    course: str,
+    *,
+    section: str = "",
+    year: int | None = None,
+    semester: str = "",
+    professor: str = "",
+) -> dict[str, Any]:
+    """Check real-time seats, quota, current-student quota, `장바구니` cart count, and enrollment restrictions."""
+    raw = (course or "").strip()
+    if not raw:
+        raise security.InputValidationError("여석을 조회할 교과목번호(예: `4190.408`) 또는 과목명을 입력해 줘.")
+
+    parsed_q, inline_sec, is_code = _parse_course_spec(raw)
+    sec_filter = _normalize_section(section, allow_empty=True) if (section or "").strip() else inline_sec
+
+    srch = sugang_search(
+        parsed_q,
+        year=year,
+        semester=semester,
+        professor=professor,
+        limit=20,
+    )
+    rows: list[dict[str, Any]] = srch["courses"]
+    if is_code:
+        rows = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
+    if sec_filter:
+        rows = [r for r in rows if r["section"] == sec_filter]
+
+    if not rows:
+        raise security.InputValidationError(
+            f"{srch['year']}학년도 {srch['semester_label']}에서 '{raw}' 조건에 맞는 개설 분반을 찾지 못했어."
+        )
+
+    open_year = int(srch["year"])
+    sem_combo = str(srch["semester_code"])
+    shtm_fg, deta_fg = sem_combo[:10], sem_combo[10:20]
+
+    sections_out: list[dict[str, Any]] = []
+    truncated = len(rows) > MAX_SEAT_DETAIL_SECTIONS
+    for r in rows[:MAX_SEAT_DETAIL_SECTIONS]:
+        restrictions = ""
+        classrooms: list[str] = []
+        try:
+            j101 = _sugang_post_json(
+                "/sugang/cc/cc101ajax.action",
+                {
+                    "openSchyy": str(open_year),
+                    "openShtmFg": shtm_fg,
+                    "openDetaShtmFg": deta_fg,
+                    "sbjtCd": r["course_code"],
+                    "ltNo": r["section"],
+                    "sbjtSubhCd": r.get("sub_code") or "000",
+                    "t_lang": "ko",
+                },
+            )
+            tab01 = j101.get("LISTTAB01") if isinstance(j101.get("LISTTAB01"), dict) else {}
+            restrictions = _clean_multiline(tab01.get("openLtRemk"))
+            classrooms = list(
+                dict.fromkeys(
+                    _clean_line(str(x))
+                    for x in (j101.get("ltRoom") if isinstance(j101.get("ltRoom"), list) else [])
+                    if str(x).strip()
+                )
+            )
+        except Exception:
+            pass
+
+        sections_out.append(
+            {
+                "course_code": r["course_code"],
+                "section": r["section"],
+                "title": r["title"],
+                "professor": r["professor"],
+                "department": r["department"],
+                "degree": r["degree"],
+                "classification": r["classification"],
+                "credits": r["credits"],
+                "schedule": r["schedule"],
+                "classrooms": classrooms,
+                "enrolled": r["enrolled"],
+                "quota": r["quota"],
+                "current_student_quota": r["current_student_quota"],
+                "remaining_seats": r["remaining_seats"],
+                "total_enrolled": r["total_enrolled"],
+                "cart_count": r["cart_count"],
+                "competition_ratio": r["competition_ratio"],
+                "is_full": r["is_full"],
+                "flags": r["flags"],
+                "restrictions": restrictions,
+            }
+        )
+
+    return {
+        "ok": True,
+        "year": open_year,
+        "semester_code": sem_combo,
+        "semester_label": srch["semester_label"],
+        "query": raw,
+        "count": len(sections_out),
+        "open_sections_count": sum(1 for s in sections_out if not s["is_full"] and s["remaining_seats"] > 0),
+        "truncated": truncated,
+        "sections": sections_out,
+        "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
+    }
+
+
+# ==============================================================================
+# 4. Syllabus Attachment Download (`snu sugang download`, `personal-read`)
+# ==============================================================================
+
+
+def _write_syllabus_bytes_atomic(
+    dest: Path, chunks_iter, *, expected_length: int | None = None
+) -> int:
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".part")
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+        with os.fdopen(fd, "wb") as f:
+            for chunk in chunks_iter:
+                total += len(chunk)
+                if total > MAX_SYLLABUS_DOWNLOAD_BYTES:
+                    raise ValueError("첨부 강의계획서 파일 크기가 허용 상한(25 MB)을 초과했어.")
+                f.write(chunk)
+        if total <= 0:
+            raise RuntimeError("빈 첨부파일 응답(0 bytes)이라 저장을 중단했어.")
+        if expected_length is not None and total != expected_length:
+            raise RuntimeError(
+                f"첨부 강의계획서 다운로드가 중간에 끊겼어 ({total}/{expected_length} bytes)."
+            )
+        os.replace(tmp_path, dest)
+        return total
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def sugang_download(
+    course: str,
+    *,
+    section: str = "",
+    year: int | None = None,
+    semester: str = "",
+    professor: str = "",
+    lang: str = "auto",
+    out_path: str = "",
+    discord_channel: str = "",
+    message: str = "",
+    allow_auto_webhook: bool = False,
+) -> dict[str, Any]:
+    """Download an attached syllabus file from `shine.snu.ac.kr` into `downloads_dir()` (`0600`)."""
+    lang_norm = (lang or "auto").strip().lower()
+    if lang_norm not in ("auto", "ko", "en"):
+        raise security.InputValidationError("언어 선택(`lang`)은 `auto`, `ko`, `en` 중 하나여야 해.")
+
+    syl = sugang_syllabus(
+        course,
+        section=section,
+        year=year,
+        semester=semester,
+        professor=professor,
+    )
+    c_info = syl["course"]
+    attachments: list[dict[str, Any]] = syl["attachments"]
+    if not attachments:
+        raise RuntimeError(
+            f"`{c_info['course_code']}({c_info['section']}) {c_info['title']}` 강좌에는 별도 첨부된 강의계획서 파일이 없어(웹 강의계획서 본문은 `sugang_syllabus`로 바로 조회 가능)."
+        )
+
+    chosen = attachments[0]
+    if lang_norm in ("ko", "en"):
+        lang_matches = [a for a in attachments if a["lang"] == lang_norm]
+        if lang_matches:
+            chosen = lang_matches[0]
+
+    display_name = str(chosen["filename"]).strip()
+    dl_url = str(chosen["download_url"]).strip()
+    _assert_sugang_url(dl_url, allow_shine=True)
+
+    ext = etl._determine_safe_extension(display_name, "")
+    raw_stem = display_name[: -len(Path(display_name).suffix)] if Path(display_name).suffix else display_name
+    code_tag = re.sub(r"[^A-Za-z0-9]+", "_", f"{c_info['course_code']}_{c_info['section']}").strip("_")
+    safe_stem = library.sanitize_filename(raw_stem, fallback=f"syllabus_{code_tag}")
+
+    if out_path:
+        dest = security.validate_cli_attachment_output_path(
+            out_path, allowed_exts=paths.SAFE_SERVABLE_DOWNLOAD_EXTS
+        )
+        if dest.suffix.lower() != ext:
+            raise security.InputValidationError(
+                f"첨부 강의계획서 확장자('{ext}')와 저장 경로 확장자('{dest.suffix.lower()}')가 일치해야 해."
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        dest = paths.downloads_dir() / f"{safe_stem}_{c_info['year']}_{code_tag}{ext}"
+
+    req = urllib.request.Request(
+        dl_url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "*/*",
+            "Referer": f"{SUGANG_HOST}/sugang/cc/cc100.action",
+        },
+    )
+    opener = security.build_safe_opener(require_https=True)
+    try:
+        with opener.open(req, timeout=30) as resp:
+            final_url = resp.geturl() or dl_url
+            _assert_sugang_url(final_url, allow_shine=True)
+            status_code = getattr(resp, "status", None) or getattr(resp, "code", 200)
+            if status_code == 206:
+                raise RuntimeError("부분 응답(HTTP 206)은 전체 파일로 저장할 수 없어.")
+            cl_hdr = resp.headers.get("Content-Length")
+            declared_len: int | None = None
+            if cl_hdr is not None:
+                cl_s = cl_hdr.strip()
+                if not (cl_s.isascii() and cl_s.isdigit()):
+                    raise RuntimeError(f"유효하지 않은 Content-Length 헤더야: {cl_s!r}")
+                declared_len = int(cl_s)
+                if declared_len <= 0:
+                    raise RuntimeError("원격 첨부파일 크기가 0 바이트야.")
+                if declared_len > MAX_SYLLABUS_DOWNLOAD_BYTES:
+                    raise ValueError("첨부 강의계획서 크기가 25 MB 상한을 초과해 다운로드를 중단했어.")
+
+            resp_ctype = (resp.headers.get("Content-Type") or "").lower()
+            first_chunk = resp.read(8192)
+            head_lower = first_chunk[:512].lstrip().lower()
+            if "text/html" in resp_ctype or head_lower.startswith((b"<!doctype html", b"<html")):
+                raise RuntimeError("첨부파일 대신 HTML 안내 페이지가 반환되어 저장을 중단했어.")
+
+            expected_body_len = declared_len
+            if ext == ".pdf":
+                pdf_pos = first_chunk.find(b"%PDF-")
+                if pdf_pos == -1:
+                    raise RuntimeError("내려받은 강의계획서가 유효한 PDF 문서 형식(`%PDF-`)이 아니야.")
+                first_slice = first_chunk[pdf_pos:]
+                if expected_body_len is not None and expected_body_len >= pdf_pos:
+                    expected_body_len -= pdf_pos
+            else:
+                first_slice = first_chunk
+                etl._validate_attachment_magic_bytes(ext, first_slice)
+
+            def _chunks():
+                yield first_slice
+                while True:
+                    buf = resp.read(65536)
+                    if not buf:
+                        break
+                    yield buf
+
+            written_bytes = _write_syllabus_bytes_atomic(dest, _chunks(), expected_length=expected_body_len)
+    except urllib.error.HTTPError as he:
+        raise RuntimeError(f"강의계획서 첨부파일 서버가 HTTP {he.code} 응답을 반환했어.") from None
+    except urllib.error.URLError as ue:
+        reason_s = security.sanitize_error_text(str(getattr(ue, "reason", ue)))
+        raise RuntimeError(f"강의계획서 첨부파일 서버 연결에 실패했어: {reason_s}") from None
+
+    size_mb = round(written_bytes / (1024 * 1024), 3)
+    out: dict[str, Any] = {
+        "ok": True,
+        "course_code": c_info["course_code"],
+        "section": c_info["section"],
+        "course_title": c_info["title"],
+        "year": c_info["year"],
+        "semester_label": c_info["semester_label"],
+        "title": display_name,
+        "lang": chosen["lang"],
+        "extension": ext,
+        "is_pdf": ext == ".pdf",
+        "filename": dest.name,
+        "file_path": str(dest),
+        "size_bytes": written_bytes,
+        "size_mb": size_mb,
+        "source_url": dl_url,
+    }
+    if ext == ".pdf":
+        pdf_meta = pdf.get_pdf_info(dest)
+        out["pdf_path"] = str(dest)
+        out["pdf_filename"] = dest.name
+        out["pages"] = pdf_meta.get("pages")
+
+    if library._should_deliver_discord(discord_channel, allow_auto_webhook=allow_auto_webhook):
+        pages_note = f"{out.get('pages') or '?'}쪽, " if ext == ".pdf" else ""
+        msg = message or (
+            f"📎 **[{c_info['course_code']}({c_info['section']}) {c_info['title']}] {display_name}** "
+            f"({pages_note}{size_mb} MB)"
+        )
+        out["discord_delivery"] = delivery.send_to_discord_if_requested(
+            channel_id=discord_channel, message=msg, files=[dest]
+        )
+
+    return out

@@ -15,7 +15,7 @@ import json
 import sys
 from typing import Any
 
-from . import auth, etl, library, mcp_server, registry, security
+from . import auth, etl, library, mcp_server, portal, registry, security, sugang
 
 
 def _ensure_utf8_streams() -> None:
@@ -849,6 +849,393 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     sp_evw.set_defaults(func=_cmd_evw)
+
+    # 6. snu portal
+    p_por = top.add_parser("portal", help="서울대 캠퍼스 생활·마이스누 포털 학사일정·통합 공지사항·학식 메뉴 조회")
+    por_sub = p_por.add_subparsers(dest="action", required=True)
+
+    sp_pcal = por_sub.add_parser("calendar", help="서울대 공식 학사일정 조회 (비로그인)")
+    sp_pcal.add_argument("query", nargs="?", default="", help="일정 키워드 필터 (예: 수강신청, 휴학, 등록)")
+    sp_pcal.add_argument("--year", type=int, default=None, help="학년도 (예: 2026)")
+    sp_pcal.add_argument("--month", type=int, default=None, help="월 필터 (1~12)")
+    sp_pcal.add_argument("--json", action="store_true")
+
+    def _fmt_pcal(d: dict[str, Any]) -> None:
+        mon_s = f" {d['month_filter']}월" if d.get("month_filter") else ""
+        q_s = f" ('{d['query']}' 검색)" if d.get("query") else ""
+        print(f"[서울대 학사일정 — {d['academic_year_label']}{mon_s}]{q_s} 총 {d['count']}건")
+        cur_m = ""
+        for ev in d["events"]:
+            if ev["month_label"] != cur_m:
+                cur_m = ev["month_label"]
+                print(f"\n■ {ev['calendar_year']}년 {cur_m}")
+            print(f"  - {ev['date_label']}: {ev['title']}")
+
+    sp_pcal.set_defaults(
+        func=lambda a: _emit(
+            portal.portal_calendar(year=a.year, month=a.month, query=a.query),
+            a.json,
+            _fmt_pcal,
+        )
+    )
+
+    sp_pnot = por_sub.add_parser("notices", help="마이스누·학교 대표·수강신청 공지사항 통합 조회 및 상세 열람")
+    sp_pnot.add_argument("query", nargs="?", default="", help="공지 검색어 (선택)")
+    sp_pnot.add_argument(
+        "--category",
+        choices=list(portal.NOTICE_CATEGORIES),
+        default="all",
+        help="공지 범주 (all: 통합 / mysnu: 마이스누 / general: 일반 / jobs: 채용 / bidding: 입찰 / sugang: 수강신청)",
+    )
+    sp_pnot.add_argument("--id", dest="notice_id", default="", help="상세 본문 조회할 공지 ID (예: general:179510, mysnu:27083, sugang:6551)")
+    sp_pnot.add_argument("--page", type=int, default=1)
+    sp_pnot.add_argument("--limit", type=int, default=15)
+    sp_pnot.add_argument("--json", action="store_true")
+
+    def _fmt_pnot(d: dict[str, Any]) -> None:
+        if d.get("mode") == "detail" and d.get("notice"):
+            n = d["notice"]
+            print(f"[{n['category_label']} | {n['notice_id']}] {n['title']}")
+            meta_bits = [x for x in (n.get("created_at"), n.get("author"), (f"조회 {n['views']}" if n.get("views") else "")) if x]
+            if meta_bits:
+                print(f"- 정보: {' | '.join(meta_bits)}")
+            print(f"- 링크: {n['url']}")
+            if n.get("attachments"):
+                print("- 첨부파일:")
+                for att in n["attachments"]:
+                    sz = f" ({att['size']})" if att.get("size") else ""
+                    print(f"  · {att['filename']}{sz}: {att['url']}")
+            print(f"\n{n['content_text']}")
+            return
+
+        q_s = f" ('{d['query']}')" if d.get("query") else ""
+        print(f"[서울대 캠퍼스 공지사항 ({d['category']}){q_s}] {d['count']}건")
+        if d.get("partial"):
+            print("  [안내] 일부 게시판 응답이 지연되어 응답한 게시판 결과만 먼저 표시했어.")
+        for idx, it in enumerate(d["notices"], 1):
+            pin = "[공지] " if it.get("is_pinned") else ""
+            dt_s = f" ({it['created_at']})" if it.get("created_at") else ""
+            print(f"{idx}. [{it['category_label']}] {pin}{it['title']}{dt_s} — ID: {it['notice_id']}")
+
+    sp_pnot.set_defaults(
+        func=lambda a: _emit(
+            portal.portal_notices(
+                category=a.category,
+                query=a.query,
+                page=a.page,
+                limit=a.limit,
+                notice_id=a.notice_id,
+            ),
+            a.json,
+            _fmt_pnot,
+        )
+    )
+
+    sp_pdin = por_sub.add_parser("dining", help="서울대 캠퍼스 전체 학식(식당별 아침·점심·저녁) 메뉴·가격·운영시간 조회")
+    sp_pdin.add_argument("query", nargs="?", default="", help="식당명 또는 메뉴 검색어 (예: 학생회관, 기숙사, 301동)")
+    sp_pdin.add_argument("--date", default="", help="날짜 (YYYY-MM-DD, today, tomorrow; 기본 오늘)")
+    sp_pdin.add_argument(
+        "--meal",
+        default="all",
+        help="식사 구분 (all / breakfast·아침 / lunch·점심 / dinner·저녁)",
+    )
+    sp_pdin.add_argument("--json", action="store_true")
+
+    def _fmt_pdin(d: dict[str, Any]) -> None:
+        q_s = f" — 필터 '{d['query']}'" if d.get("query") else ""
+        print(
+            f"[서울대 학식 메뉴] {d['date']} ({d['day_name']}){q_s} "
+            f"(조회 식당 {d['count']}곳 / 운영 {d['open_count']}곳)"
+        )
+        meal_labels = (("breakfast", "아침"), ("lunch", "점심"), ("dinner", "저녁"))
+        for c in d["cafeterias"]:
+            ph = f" ({c['phone']})" if c.get("phone") else ""
+            print(f"\n■ {c['name']}{ph}")
+            shown_any = False
+            for mk, ml in meal_labels:
+                if mk not in c:
+                    continue
+                mobj = c[mk]
+                if not mobj["menus"] and not mobj["notes"]:
+                    continue
+                shown_any = True
+                hr = f" [운영 {mobj['hours']}]" if mobj.get("hours") else ""
+                pk = f" [혼잡 {mobj['peak_hours']}]" if mobj.get("peak_hours") else ""
+                print(f"  [{ml}]{hr}{pk}")
+                for dish in mobj["menus"]:
+                    print(f"    · {dish}")
+                for nt in mobj["notes"]:
+                    print(f"    ※ {nt}")
+            if not shown_any:
+                print("  (등록된 메뉴 없음 / 휴무)")
+
+    sp_pdin.set_defaults(
+        func=lambda a: _emit(
+            portal.portal_dining(date=a.date, query=a.query, meal=a.meal),
+            a.json,
+            _fmt_pdin,
+        )
+    )
+
+    # 7. snu sugang
+    p_sug = top.add_parser("sugang", help="서울대 수강편람 강좌 검색·강의계획서·실시간 여석·첨부 계획서 열람")
+    sug_sub = p_sug.add_subparsers(dest="action", required=True)
+
+    sp_ssrc = sug_sub.add_parser("search", help="수강편람 개설 강좌 검색 (비로그인)")
+    sp_ssrc.add_argument("query", nargs="?", default="", help="과목명 키워드 또는 교과목번호 (예: 인공지능, 4190.408)")
+    sp_ssrc.add_argument("--prof", default="", help="담당 교수명")
+    sp_ssrc.add_argument("--year", type=int, default=None, help="학년도 (예: 2026)")
+    sp_ssrc.add_argument("--semester", default="", help="학기 (1 / summer / 2 / winter)")
+    sp_ssrc.add_argument("--course-type", default="", help="과정 구분 (all / undergrad·학사 / grad·대학원)")
+    sp_ssrc.add_argument("--grade-year", type=int, default=None, help="개설 학년 (1~5)")
+    sp_ssrc.add_argument("--available", action="store_true", help="현재 여석 있는 강좌만 조회")
+    sp_ssrc.add_argument("--page", type=int, default=1)
+    sp_ssrc.add_argument("--limit", type=int, default=10)
+    sp_ssrc.add_argument("--json", action="store_true")
+
+    def _fmt_ssrc(d: dict[str, Any]) -> None:
+        fb = f" [계절학기({d['auto_fallback_from_seasonal']}) 미개설 → {d['semester_label']} 자동 전환]" if d.get("auto_fallback_from_seasonal") else ""
+        print(
+            f"[서울대 수강편람 — {d['year']}학년도 {d['semester_label']}]{fb} "
+            f"검색 총 {d['total']:,}건 중 {d['count']}건 표시"
+        )
+        for idx, c in enumerate(d["courses"], 1):
+            tags = " ".join(f"[{x}]" for x in (c["degree"], c["classification"]) if x)
+            prof_dept = " | ".join(x for x in (c["professor"], c["department"], f"{c['credits']}학점") if x)
+            seat_st = "마감" if c["is_full"] else f"여석 {c['remaining_seats']}"
+            print(f"\n{idx}. {tags} {c['title']} — {c['course_code']}({c['section']})")
+            print(f"   담당/소속: {prof_dept}")
+            if c["schedule"]:
+                print(f"   수업시간: {c['schedule']}")
+            print(
+                f"   인원/여석: 신청 {c['enrolled']}/{c['quota']} ({seat_st}) | "
+                f"장바구니 {c['cart_count']}"
+                + (f" (경쟁률 {c['competition_ratio']}:1)" if c.get("competition_ratio") is not None else "")
+            )
+
+    sp_ssrc.set_defaults(
+        func=lambda a: _emit(
+            sugang.sugang_search(
+                a.query,
+                year=a.year,
+                semester=a.semester,
+                professor=a.prof,
+                course_type=a.course_type,
+                grade_year=a.grade_year,
+                available_only=a.available,
+                page=a.page,
+                limit=a.limit,
+            ),
+            a.json,
+            _fmt_ssrc,
+        )
+    )
+
+    sp_ssyl = sug_sub.add_parser("syllabus", help="강좌 상세 정보·수강제한·강의계획서·성적비중·교재·AI 방침 조회")
+    sp_ssyl.add_argument("course", help="교과목번호(예: 4190.408, 4190.408(001)) 또는 과목명")
+    sp_ssyl.add_argument("--section", default="", help="분반 번호 (예: 001)")
+    sp_ssyl.add_argument("--year", type=int, default=None)
+    sp_ssyl.add_argument("--semester", default="")
+    sp_ssyl.add_argument("--prof", default="")
+    sp_ssyl.add_argument("--json", action="store_true")
+
+    def _fmt_ssyl(d: dict[str, Any]) -> None:
+        c = d["course"]
+        ov = d["overview"]
+        print(
+            f"[강의계획서] {c['year']}학년도 {c['semester_label']} — "
+            f"{c['course_code']}({c['section']}) {c['title']}"
+            + (f" ({c['title_en']})" if c.get("title_en") else "")
+        )
+        print(
+            f"- 소속/구분: {c['college']} {c['department']} | {c['degree']} {c['classification']} | "
+            f"{c['credits']}학점 ({c['grading_scale']} {c['evaluation_method']})"
+        )
+        email_s = f" ({', '.join(c['professor_emails'])})" if c.get("professor_emails") else ""
+        print(f"- 담당교수: {c['professor']}{email_s} | 진행언어: {c['language'] or '-'}")
+        if c.get("schedule") or c.get("classrooms"):
+            print(f"- 시간/강의실: {' '.join(c.get('schedule') or [])} | 강의실: {', '.join(c.get('classrooms') or []) or '-'}")
+        if "enrolled" in c:
+            print(
+                f"- 정원/여석: 신청 {c['enrolled']}/{c['quota']} (남은 여석 {c['remaining_seats']}) | "
+                f"장바구니 {c['cart_count']}"
+            )
+        else:
+            print(f"- 정원: {c['quota']}명 (총수강인원 {c['total_enrolled']}명)")
+        if c.get("restrictions"):
+            print(f"- 수강제한: {c['restrictions']}")
+        if d["grading"]:
+            g_str = ", ".join(
+                f"{g['label']} {g['weight_percent']}%" + (f"({g['remark']})" if g.get("remark") else "")
+                for g in d["grading"]
+            )
+            print(f"- 성적비중: {g_str}")
+        if ov.get("ai_policy"):
+            print(f"- 생성형 AI 방침: {ov['ai_policy']}")
+        if ov.get("summary") or ov.get("plan_overview"):
+            body = ov.get("plan_overview") or ov.get("summary")
+            print(f"\n■ 수업 개요\n{body}")
+        if d["weekly_plan"]:
+            print(f"\n■ 주차별 강의계획 ({len(d['weekly_plan'])}주)")
+            for wk in d["weekly_plan"]:
+                print(f"  - {wk['week']}주: {wk['topic'] or wk['topic_en']}")
+        if d["textbooks"]:
+            print(f"\n■ 교재 및 참고문헌 ({len(d['textbooks'])}건)")
+            for bk in d["textbooks"]:
+                lib_tag = f" [중앙도서관 record_id: {bk['library_record_id']}]" if bk.get("library_record_id") else ""
+                print(f"  - [{bk['role']}] {bk['title']}{lib_tag}")
+        if d["attachments"]:
+            print("\n■ 첨부 강의계획서 파일 (`snu sugang download` 또는 `snu sugang view`로 열람 가능)")
+            for att in d["attachments"]:
+                sz = f" ({att['size_label']})" if att.get("size_label") else ""
+                print(f"  - [{att['lang']}] {att['filename']}{sz}")
+
+    sp_ssyl.set_defaults(
+        func=lambda a: _emit(
+            sugang.sugang_syllabus(
+                a.course,
+                section=a.section,
+                year=a.year,
+                semester=a.semester,
+                professor=a.prof,
+            ),
+            a.json,
+            _fmt_ssyl,
+        )
+    )
+
+    sp_ssea = sug_sub.add_parser("seats", help="강좌 분반별 실시간 수강여석·정원·장바구니 경쟁률·수강제한 확인")
+    sp_ssea.add_argument("course", help="교과목번호(예: 4190.408) 또는 과목명")
+    sp_ssea.add_argument("--section", default="", help="특정 분반 번호 (예: 001)")
+    sp_ssea.add_argument("--year", type=int, default=None)
+    sp_ssea.add_argument("--semester", default="")
+    sp_ssea.add_argument("--prof", default="")
+    sp_ssea.add_argument("--json", action="store_true")
+
+    def _fmt_ssea(d: dict[str, Any]) -> None:
+        print(
+            f"[실시간 수강여석·장바구니 현황] {d['year']}학년도 {d['semester_label']} — "
+            f"조회 분반 {d['count']}개 (여석 남음 {d['open_sections_count']}개)"
+        )
+        for idx, s in enumerate(d["sections"], 1):
+            st = "마감" if s["is_full"] else f"여석 {s['remaining_seats']}석"
+            ratio = f", 경쟁률 {s['competition_ratio']}:1" if s.get("competition_ratio") is not None else ""
+            room = f" [{', '.join(s['classrooms'])}]" if s.get("classrooms") else ""
+            print(
+                f"\n{idx}. {s['course_code']}({s['section']}) {s['title']} — {s['professor'] or '교수미정'}\n"
+                f"   신청 {s['enrolled']}/{s['quota']} ({st}) | 재학생정원 {s['current_student_quota'] if s['current_student_quota'] is not None else '-'} | "
+                f"장바구니 {s['cart_count']}명{ratio}\n"
+                f"   시간: {s['schedule'] or '-'}{room}"
+            )
+            if s.get("restrictions"):
+                print(f"   제한: {s['restrictions']}")
+
+    sp_ssea.set_defaults(
+        func=lambda a: _emit(
+            sugang.sugang_seats(
+                a.course,
+                section=a.section,
+                year=a.year,
+                semester=a.semester,
+                professor=a.prof,
+            ),
+            a.json,
+            _fmt_ssea,
+        )
+    )
+
+    sp_sdl = sug_sub.add_parser("download", help="수강편람 첨부 강의계획서 파일 다운로드")
+    sp_sdl.add_argument("course", help="교과목번호(예: 4190.408) 또는 과목명")
+    sp_sdl.add_argument("--section", default="")
+    sp_sdl.add_argument("--year", type=int, default=None)
+    sp_sdl.add_argument("--semester", default="")
+    sp_sdl.add_argument("--prof", default="")
+    sp_sdl.add_argument("--lang", choices=["auto", "ko", "en"], default="auto")
+    sp_sdl.add_argument("--out", default="", help="로컬 저장 경로 (선택)")
+    sp_sdl.add_argument("--discord-channel", default="", help="선택: 디스코드 채널ID 또는 `webhook`")
+    sp_sdl.add_argument("--message", default="")
+    sp_sdl.add_argument("--json", action="store_true")
+    sp_sdl.set_defaults(
+        func=lambda a: _emit(
+            sugang.sugang_download(
+                a.course,
+                section=a.section,
+                year=a.year,
+                semester=a.semester,
+                professor=a.prof,
+                lang=a.lang,
+                out_path=a.out,
+                discord_channel=a.discord_channel,
+                message=a.message,
+                allow_auto_webhook=True,
+            ),
+            a.json,
+            lambda d: print(
+                f"첨부 강의계획서 다운로드 완료: [{d['course_code']}({d['section']}) {d['course_title']}] {d['title']}\n"
+                f"- 경로: {d['file_path']}\n"
+                + (
+                    f"- 분량: {d.get('pages') or '?'}쪽 ({d['size_mb']} MB, PDF 열람 가능)"
+                    if d.get("is_pdf")
+                    else f"- 크기: {d['size_mb']} MB ({d['extension']})"
+                )
+            ),
+        )
+    )
+
+    sp_svw = sug_sub.add_parser("view", help="첨부 PDF 강의계획서 원스텝 다운로드 및 페이지 이미지·본문 열람")
+    sp_svw.add_argument("course", help="교과목번호(예: 4190.408) 또는 과목명")
+    sp_svw.add_argument("--section", default="")
+    sp_svw.add_argument("--year", type=int, default=None)
+    sp_svw.add_argument("--semester", default="")
+    sp_svw.add_argument("--prof", default="")
+    sp_svw.add_argument("--lang", choices=["auto", "ko", "en"], default="auto")
+    sp_svw.add_argument("--pages", default="1-3")
+    sp_svw.add_argument("--dpi", type=int, default=150)
+    sp_svw.add_argument("--out-dir", default="")
+    sp_svw.add_argument("--no-images", action="store_true")
+    sp_svw.add_argument("--no-text", action="store_true")
+    sp_svw.add_argument("--max-chars", type=int, default=8000)
+    sp_svw.add_argument("--discord-channel", default="")
+    sp_svw.add_argument("--message", default="")
+    sp_svw.add_argument("--json", action="store_true")
+
+    def _cmd_svw(a: argparse.Namespace) -> int:
+        dl = sugang.sugang_download(
+            a.course,
+            section=a.section,
+            year=a.year,
+            semester=a.semester,
+            professor=a.prof,
+            lang=a.lang,
+            allow_auto_webhook=False,
+        )
+        if not dl.get("is_pdf") or not dl.get("pdf_path"):
+            raise security.InputValidationError(
+                f"'{dl.get('title')}' 첨부 강의계획서는 PDF 문서가 아니라서({dl.get('extension')}) 페이지 변환 대신 내려받은 파일(`{dl.get('file_path')}`)을 확인해 줘."
+            )
+        return _emit(
+            library.library_pdf_view(
+                str(dl["pdf_path"]),
+                pages=a.pages,
+                dpi=a.dpi,
+                include_images=(not a.no_images),
+                include_text=(not a.no_text),
+                max_chars=a.max_chars,
+                out_dir=a.out_dir,
+                discord_channel=a.discord_channel,
+                message=a.message,
+                allow_arbitrary_local=True,
+            ),
+            a.json,
+            lambda d: (
+                print(f"강의계획서 열람 변환 완료: {d['title']} (전체 {d['total_pages']}쪽 중 {d['rendered_pages']}쪽)"),
+                print(f"- PDF: {d['pdf_path']}"),
+                *[print(f"- 이미지: {im}") for im in d["images"]],
+                print(f"\n{d['text']}") if d.get("text") else None,
+            ),
+        )
+
+    sp_svw.set_defaults(func=_cmd_svw)
 
     return p
 

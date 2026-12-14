@@ -3,8 +3,9 @@ name: snu
 description: >-
   서울대학교(SNU) 통합 조작 스킬. 서울대 통합 로그인 및 eTL 토큰 관리(`snu auth`),
   서울대 중앙도서관(`snu library`)의 자료 검색·운영시간·시설·대출·연장·예약·원문 PDF 및 웹 전자책 열람,
-  그리고 서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람,
-  SNUON·e-Class 공개 강좌 조회를 수행할 때 사용한다.
+  서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람,
+  캠퍼스 생활·마이스누 포털(`snu portal`)의 학사일정·통합 공지·학식 메뉴 조회,
+  그리고 수강편람(`snu sugang`)의 강좌 검색·강의계획서·실시간 수강여석·장바구니 경쟁률 확인 및 첨부 계획서 열람을 수행할 때 사용한다.
 ---
 
 # 서울대학교 (`snu`) 스킬
@@ -87,9 +88,29 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 강의자료·첨부파일 다운로드 | `"$SNU" etl download "<file_id 또는 검색어>" [--course "<과목>"]` |
 | PDF 강의슬라이드 즉시 이미지·텍스트 열람 | `"$SNU" etl view "<file_id 또는 검색어>" [--course "<과목>"] --pages 1-5` |
 
-## 5. 세부 레퍼런스
+## 5. 캠퍼스 생활 & 마이스누 포털 (`snu portal`) 핵심 명령 (비로그인)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 서울대 공식 학사일정 조회 | `"$SNU" portal calendar [검색어] [--year 2026] [--month 3]` |
+| 마이스누·학교 대표·수강신청 공지 통합 조회 | `"$SNU" portal notices [검색어] [--category all\|mysnu\|general\|jobs\|bidding\|sugang]` |
+| 특정 공지사항 본문 및 첨부 링크 열람 | `"$SNU" portal notices --id <general:179510\|mysnu:27083\|sugang:6551>` |
+| 캠퍼스 학식(전체 식당 아침·점심·저녁) 조회 | `"$SNU" portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|lunch\|dinner]` |
+
+## 6. 수강편람 & 실시간 여석 (`snu sugang`) 핵심 명령
+
+| 작업 | 실행 명령 |
+|---|---|
+| 개설 강좌 검색 (과목명·교과목번호·교수·여석 유무) | `"$SNU" sugang search "<과목명 또는 교과목번호>" [--prof "<교수명>"] [--semester 1\|summer\|2\|winter] [--available]` |
+| 강의계획서·수강제한·성적비중·주차계획·교재·AI 방침 | `"$SNU" sugang syllabus "<교과목번호 또는 과목명>" [--section 001] [--semester 2]` |
+| 분반별 실시간 수강여석·정원·장바구니 경쟁률·제한 규정 | `"$SNU" sugang seats "<교과목번호 또는 과목명>" [--section 001] [--semester 2]` |
+| 첨부 강의계획서 파일 다운로드 / PDF 즉시 열람 | `"$SNU" sugang download "<교과목번호 또는 과목명>"` / `"$SNU" sugang view "<교과목번호 또는 과목명>" --pages 1-3` |
+
+## 7. 세부 레퍼런스
 
 - 중앙도서관 스터디룸·희망도서·상호대차 웹 신청 및 선택형 메신저 전송: [references/library.md](references/library.md)
 - 강의 사이트(New eTL · SNUON · e-Class) 및 eTL 액세스 토큰 안내: [references/etl.md](references/etl.md)
+- 캠퍼스 생활·마이스누 학사일정·공지·학식 메뉴 안내: [references/portal.md](references/portal.md)
+- 수강편람 강좌·강의계획서·실시간 여석·도서관 교재 연동 안내: [references/sugang.md](references/sugang.md)
 - 웹사이트 AI 플러그인/커넥터(`snu serve`) 및 로컬 MCP(`snu mcp`): [references/connectors.md](references/connectors.md)
 - 차기 서울대 서비스 모듈 확장 규약: [references/extending.md](references/extending.md)

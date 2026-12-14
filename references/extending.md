@@ -12,5 +12,5 @@
 ## 구현 완료 및 예정 모듈 로드맵
 - `snu_core/library.py` (`snu library`, 완료): 중앙도서관 통합 검색·운영시간·시설·대출/예약 조작·원문 다운로드 및 스마트 열람
 - `snu_core/etl.py` (`snu etl`, 완료): 강의 사이트(New eTL · SNUON · e-Class) 수강 과목, 미제출 과제·퀴즈 마감, 공지·주차별 강의자료 다운로드 및 열람
-- `snu_core/portal.py` (`snu portal`, 예정): 마이스누 학사 일정, 공지사항, 학식 메뉴
-- `snu_core/sugang.py` (`snu sugang`, 예정): 수강편람 강좌·강의계획서 조회 및 여석 확인
+- `snu_core/portal.py` (`snu portal`, 완료): 서울대 학사일정, 마이스누·학교 대표·수강신청 통합 공지사항, 캠퍼스 학식 메뉴
+- `snu_core/sugang.py` (`snu sugang`, 완료): 수강편람 강좌 검색·강의계획서·실시간 수강여석·장바구니 경쟁률 및 첨부 계획서 열람

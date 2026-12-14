@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, etl, library
+from . import auth, etl, library, portal, sugang
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -624,6 +624,304 @@ TOOLS: list[ToolSpec] = [
         handler=lambda a: etl.etl_download(
             a["target"],
             course=a.get("course", ""),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="portal_calendar",
+        summary="서울대학교 공식 학사일정 조회 (비로그인)",
+        description="학년도(`year`, 3월~익년 2월), 월(`month`), 또는 검색어(`query`, 예: 수강신청·휴학·등록)로 서울대 학사일정을 조회합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "year": {
+                    "type": "integer",
+                    "minimum": 2015,
+                    "maximum": 2100,
+                    "description": "학년도 (예: 2026 → 2026년 3월~2027년 2월, 생략 시 현재 학년도)",
+                },
+                "month": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12,
+                    "description": "특정 월(1~12) 일정만 볼 때 지정",
+                },
+                "query": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "default": "",
+                    "description": "일정 키워드 필터 (예: 수강신청, 등록, 졸업)",
+                },
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: portal.portal_calendar(
+            year=a.get("year"),
+            month=a.get("month"),
+            query=a.get("query", ""),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="portal_notices",
+        summary="서울대·마이스누 포털·수강신청 공지사항 통합 조회 및 본문 열람 (비로그인)",
+        description="마이스누 포털 긴급·작업 공지(`mysnu`), 학교 대표 일반·채용·입찰 공지(`general`·`jobs`·`bidding`), 수강신청 시스템 공지(`sugang`) 목록을 검색하거나 특정 `notice_id`(예: `general:179510`, `mysnu:27083`, `sugang:6551`)의 상세 본문과 첨부 링크를 조회합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["all", "mysnu", "general", "jobs", "bidding", "sugang"],
+                    "default": "all",
+                    "description": "공지 출처 분류 (all: 마이스누+일반+수강신청 통합)",
+                },
+                "query": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "default": "",
+                    "description": "제목·본문 검색어 (선택)",
+                },
+                "notice_id": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "default": "",
+                    "description": "특정 공지 상세 본문 조회 시 공지 ID 지정 (예: `general:179510`, `mysnu:27083`, `sugang:6551`)",
+                },
+                "page": {"type": "integer", "minimum": 1, "maximum": 200, "default": 1},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: portal.portal_notices(
+            category=a.get("category", "all"),
+            query=a.get("query", ""),
+            page=a.get("page", 1),
+            limit=a.get("limit", 15),
+            notice_id=a.get("notice_id", ""),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="portal_dining",
+        summary="서울대 캠퍼스 학식(생활협동조합 식당) 메뉴·가격·운영시간 조회 (비로그인)",
+        description="학생회관·자하연·기숙사·두레미담·301동·302동·동원관·예술계 등 캠퍼스 전체 식당의 날짜별(`YYYY-MM-DD`, `today`, `tomorrow`) 아침·점심·저녁 메뉴, 가격, 운영시간, 혼잡시간을 조회합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "date": {
+                    "type": "string",
+                    "maxLength": 20,
+                    "default": "",
+                    "description": "조회 날짜 (`YYYY-MM-DD`, `today`, `tomorrow`; 생략 시 한국시간 오늘)",
+                },
+                "query": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "default": "",
+                    "description": "식당 이름 또는 메뉴 키워드 필터 (예: 학생회관, 기숙사, 301동, 돈까스)",
+                },
+                "meal": {
+                    "type": "string",
+                    "enum": ["all", "breakfast", "lunch", "dinner"],
+                    "default": "all",
+                    "description": "식사 시간대 필터",
+                },
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: portal.portal_dining(
+            date=a.get("date", ""),
+            query=a.get("query", ""),
+            meal=a.get("meal", "all"),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="sugang_search",
+        summary="서울대 수강편람 강좌 검색 및 신청인원·정원·장바구니 인원 조회 (비로그인)",
+        description="서울대 수강신청 시스템(`sugang.snu.ac.kr`)에서 과목명·교과목번호(예: `4190.408`)·교수명·학년도·학기(`1`, `summer`, `2`, `winter`)·과정(`undergrad`/`grad`)·여석 유무로 개설 강좌를 검색합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "default": "",
+                    "description": "과목명 키워드 또는 교과목번호 (예: `인공지능`, `4190.408`, `4190.408(001)`)",
+                },
+                "professor": {
+                    "type": "string",
+                    "maxLength": 100,
+                    "default": "",
+                    "description": "담당 교수명 필터",
+                },
+                "year": {
+                    "type": "integer",
+                    "minimum": 2015,
+                    "maximum": 2100,
+                    "description": "개설 학년도 (생략 시 현재 수강편람 학년도 자동 적용)",
+                },
+                "semester": {
+                    "type": "string",
+                    "enum": ["", "1", "summer", "2", "winter"],
+                    "default": "",
+                    "description": "학기 (`1`: 1학기, `summer`: 여름학기, `2`: 2학기, `winter`: 겨울학기; 생략 시 현재 학기 자동 판별)",
+                },
+                "course_type": {
+                    "type": "string",
+                    "enum": ["", "all", "undergrad", "grad"],
+                    "default": "",
+                    "description": "과정 구분 (`undergrad`: 학사, `grad`: 대학원)",
+                },
+                "grade_year": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "description": "개설 학년 필터 (1~5)",
+                },
+                "available_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "현재 남은 여석이 있는 강좌만 조회할지 여부",
+                },
+                "page": {"type": "integer", "minimum": 1, "maximum": 500, "default": 1},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang.sugang_search(
+            a.get("query", ""),
+            year=a.get("year"),
+            semester=a.get("semester", ""),
+            professor=a.get("professor", ""),
+            course_type=a.get("course_type", ""),
+            grade_year=a.get("grade_year"),
+            available_only=a.get("available_only", False),
+            page=a.get("page", 1),
+            limit=a.get("limit", 10),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="sugang_syllabus",
+        summary="서울대 강좌 상세 정보 및 강의계획서·성적비중·주차계획·교재·AI 방침 조회 (비로그인)",
+        description="교과목번호(예: `4190.408`, `4190.408(001)`) 또는 과목명으로 강좌 상세 정보, 수강반 제한 규정, 강의 개요, 성적 평가 비중, 생성형 AI 활용 방침, 주차별 수업 계획, 도서관 연동 교재(`library_record_id`), 첨부 강의계획서 파일 링크를 조회합니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {
+                "course": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "교과목번호(예: `4190.408`, `4190.408(001)`) 또는 과목명",
+                },
+                "section": {
+                    "type": "string",
+                    "maxLength": 10,
+                    "default": "",
+                    "description": "분반 번호 (예: `001`, 생략 시 `001` 또는 검색 일치 분반)",
+                },
+                "year": {"type": "integer", "minimum": 2015, "maximum": 2100},
+                "semester": {
+                    "type": "string",
+                    "enum": ["", "1", "summer", "2", "winter"],
+                    "default": "",
+                },
+                "professor": {"type": "string", "maxLength": 100, "default": ""},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang.sugang_syllabus(
+            a["course"],
+            section=a.get("section", ""),
+            year=a.get("year"),
+            semester=a.get("semester", ""),
+            professor=a.get("professor", ""),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="sugang_seats",
+        summary="서울대 강좌 분반별 실시간 수강여석·정원·장바구니 경쟁률·수강제한 확인 (비로그인)",
+        description="교과목번호 또는 과목명의 모든 분반(또는 특정 분반)에 대해 현재 수강신청 인원, 정원, 재학생 정원, 남은 여석, 장바구니 인원·경쟁률, 일차별 수강신청 제한 규정을 실시간 조회합니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {
+                "course": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "교과목번호(예: `4190.408`) 또는 과목명",
+                },
+                "section": {
+                    "type": "string",
+                    "maxLength": 10,
+                    "default": "",
+                    "description": "특정 분반 번호만 조회할 때 지정 (예: `001`)",
+                },
+                "year": {"type": "integer", "minimum": 2015, "maximum": 2100},
+                "semester": {
+                    "type": "string",
+                    "enum": ["", "1", "summer", "2", "winter"],
+                    "default": "",
+                },
+                "professor": {"type": "string", "maxLength": 100, "default": ""},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang.sugang_seats(
+            a["course"],
+            section=a.get("section", ""),
+            year=a.get("year"),
+            semester=a.get("semester", ""),
+            professor=a.get("professor", ""),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="sugang_download",
+        summary="수강편람 첨부 강의계획서 파일 다운로드 (PDF는 즉시 목차·페이지 열람 연동)",
+        description="강좌에 첨부된 강의계획서 파일(`.pdf`, `.docx`, `.hwp`, `.hwpx` 등)을 격리된 다운로드 폴더에 내려받습니다. PDF 계획서는 반환된 `pdf_filename`으로 `library_pdf_toc`·`library_pdf_view` 열람이 바로 가능합니다.",
+        schema={
+            "type": "object",
+            "required": ["course"],
+            "properties": {
+                "course": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "교과목번호(예: `4190.408`, `4190.408(001)`) 또는 과목명",
+                },
+                "section": {"type": "string", "maxLength": 10, "default": ""},
+                "year": {"type": "integer", "minimum": 2015, "maximum": 2100},
+                "semester": {
+                    "type": "string",
+                    "enum": ["", "1", "summer", "2", "winter"],
+                    "default": "",
+                },
+                "professor": {"type": "string", "maxLength": 100, "default": ""},
+                "lang": {
+                    "type": "string",
+                    "enum": ["auto", "ko", "en"],
+                    "default": "auto",
+                    "description": "첨부 계획서 언어 선택 (auto: 국문 우선, 없으면 영문)",
+                },
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang.sugang_download(
+            a["course"],
+            section=a.get("section", ""),
+            year=a.get("year"),
+            semester=a.get("semester", ""),
+            professor=a.get("professor", ""),
+            lang=a.get("lang", "auto"),
         ),
         read_only=True,
         access_tier="personal-read",
