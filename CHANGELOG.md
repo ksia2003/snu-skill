@@ -30,6 +30,7 @@
 - **Campus Notices (`snu portal notices`)**: Dates from all three boards are shown as `YYYY-MM-DD`, and the combined (`all`) list is sorted newest first, so months-old pinned course-registration posts no longer sit above today's notices.
 
 ### Fixed
+- **Certificate history and download on a UTC server**: `mysnu_cert_history`, `mysnu_cert_download` and `mysnu_cert_issue`'s check now count "today" in Korean time, so a certificate applied for after 15:00 UTC (midnight in Korea) is found right away instead of being reported as missing. The 교원자격증 certificate, whose school screen asks for the SNU password again, is now listed as not handled by the tool. Verified end to end with a real free 재적증명서: apply, issued, PDF download.
 - **Course Registration Login (`snu sugang my` / `act`)**: The registration site session now opens through the site's own login relay (`/SSOService.do` → nsso.snu.ac.kr), as its login button does; the old SSO address no longer resolves.
 - **SHINE File Upload (`snu_core/mysnu.py`)**: The SHINE client can now send multipart file uploads with the same session retry as its JSON calls, for application attachments.
 - **Academic Calendar Future Year (`snu portal calendar --year`)**: Asking for a year the school site has not published yet now says so plainly (and that the current year already covers the next January–February) instead of a "blocked redirect" security error.

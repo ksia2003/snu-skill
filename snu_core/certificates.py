@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import auth, library, paths, security
-from .mysnu import _client, _date, _first, _int, _rows, _s
+from .mysnu import KST, _client, _date, _first, _int, _rows, _s
 
 PGM_ISSUE = "S160109"
 PGM_HISTORY = "S160103"
@@ -43,7 +43,10 @@ PURPOSES = {
 # Year choice a certificate needs (optVal key, SHINE endpoint that lists the choices)
 _YEAR_OPTIONS = {"22": ("optVal4", "/cer/ctis/ctis/findCerteStuInfo.action")}
 # Certificates whose SHINE flow has an extra confirmation screen this tool does not drive yet
-_NOT_DRIVEN = {"65": "교육비납입증명서(연말정산용)는 학교 화면에서 추가 확인 창을 거쳐야 해서 아직 이 도구로 신청하지 않아. 마이스누 > 증명서 > 전자증명서 발급에서 신청해."}
+_NOT_DRIVEN = {
+    "65": "교육비납입증명서(연말정산용)는 학교 화면에서 추가 확인 창을 거쳐야 해서 아직 이 도구로 신청하지 않아. 마이스누 > 증명서 > 전자증명서 발급에서 신청해.",
+    "64": "교원자격증 증명서는 학교 화면에서 SNU 비밀번호를 한 번 더 입력해야 해서 이 도구로 신청하지 않아 (비밀번호는 다루지 않아). 마이스누 > 증명서 > 전자증명서 발급에서 신청해.",
+}
 _OPT_KEY = re.compile(r"^optVal(1[0-6]|[1-9]|68)$")
 _OPT_VAL = re.compile(r"^[A-Za-z0-9,]{0,80}$")
 
@@ -256,7 +259,7 @@ def cert_history(*, kind: str = "electronic", since: str = "", until: str = "", 
     kind = _s(kind).lower() or "electronic"
     if kind not in _KINDS:
         raise security.InputValidationError("kind는 electronic, internet, postal 중 하나야.")
-    today = _dt.date.today()
+    today = _today()
     until_d = _norm_day(until, today.strftime("%Y%m%d"))
     since_d = _norm_day(since, (today - _dt.timedelta(days=365 * 3)).strftime("%Y%m%d"))
     c = _client(client)
@@ -303,7 +306,7 @@ def cert_download(issue_id: str, *, out_path: str = "", client: Any = None) -> d
     c = _client(client)
     import datetime as _dt
 
-    today = _dt.date.today()
+    today = _today()
     rows = _history_rows(c, "electronic", (today - _dt.timedelta(days=400)).strftime("%Y%m%d"), today.strftime("%Y%m%d"))
     row = next((r for r in rows if _issue_id(r) == issue_id), None)
     if row is None:
@@ -498,7 +501,14 @@ def cert_issue(
     return result
 
 
+def _today() -> "datetime.date":
+    """Today in Korea: SNU dates are KST, and a UTC server is a day behind after 15:00 UTC."""
+    import datetime as _dt
+
+    return _dt.datetime.now(KST).date()
+
+
 def _today_minus(days: int) -> str:
     import datetime as _dt
 
-    return (_dt.date.today() - _dt.timedelta(days=days)).strftime("%Y%m%d")
+    return (_today() - _dt.timedelta(days=days)).strftime("%Y%m%d")

@@ -362,6 +362,27 @@ class CertListHistoryTest(unittest.TestCase):
         self.assertNotIn("가상이름", json.dumps(r, ensure_ascii=False))
         self.assertNotIn("2099-00000", json.dumps(r, ensure_ascii=False))
 
+    def test_today_is_korean_date_even_on_a_utc_server(self):
+        import datetime as dt
+
+        utc_evening = dt.datetime(2099, 3, 1, 18, 0, tzinfo=dt.timezone.utc)  # already 3/2 in Korea
+
+        class _Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return utc_evening.astimezone(tz) if tz else utc_evening.replace(tzinfo=None)
+
+        with mock.patch("datetime.datetime", _Clock):
+            self.assertEqual(certificates._today(), dt.date(2099, 3, 2))
+            self.assertEqual(certificates._today_minus(0), "20990302")
+            c = FakeClient(_cert_data())
+            certificates.cert_history(client=c)
+        self.assertEqual(c.calls[0][1]["SNU"]["endDt"], "20990302")
+
+    def test_password_only_certificate_is_not_driven(self):
+        self.assertIn("64", certificates._NOT_DRIVEN)
+        self.assertIn("비밀번호", certificates._NOT_DRIVEN["64"])
+
     def test_history_kinds_and_bad_input(self):
         c = FakeClient({ICAI + "findInetCertAplyIssuPstList.action": {"GRD_CERT002": [_hist(5, "졸업증명서")]}})
         r = certificates.cert_history(kind="postal", client=c)
