@@ -4673,19 +4673,24 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("zero disk writes", readme_txt)
         self.assertNotIn("로컬 파일 쓰기 완전 차단", readme_txt)
 
-        # Ensure Windows & Unix path redaction never mangles `https://` URLs with or without paths
+        # Ensure Windows & Unix path redaction never mangles `https://` URLs (including RFC 3986 `;`, `,`, `()` path segments)
         err_out = security.deep_sanitize_output(
             {
                 "ok": False,
                 "error": (
-                    "로그인 필요: `snu auth login --url https://myetl.snu.ac.kr` 또는 "
-                    "`https://lib.snu.ac.kr/login/` (C:\\Users\\Student\\auth.json, /Users/Student/secret/token.json)"
+                    "로그인 필요: `snu auth login --url https://myetl.snu.ac.kr`, "
+                    "`https://lib.snu.ac.kr/login/`, (https://lib.snu.ac.kr/a;b/c,d/e?path=/Users/Student/file), "
+                    "https://example.org/files/3;jsessionid=SECRET_JSESS/home/sub "
+                    "(C:\\Users\\Student\\auth.json, /Users/Student/secret/token.json)"
                 ),
             },
             redact_error_paths=True,
         )
         self.assertIn("https://myetl.snu.ac.kr", err_out["error"])
         self.assertIn("https://lib.snu.ac.kr/login/", err_out["error"])
+        self.assertIn("https://lib.snu.ac.kr/a;b/c,d/e?path=<local-path>", err_out["error"])
+        self.assertIn("https://example.org/files/3;jsessionid=<redacted>/home/sub", err_out["error"])
+        self.assertNotIn("SECRET_JSESS", err_out["error"])
         self.assertNotIn("https:/<local-path>", err_out["error"])
         self.assertNotIn("Student", err_out["error"])
         self.assertNotIn("token.json", err_out["error"])
@@ -4785,22 +4790,38 @@ class SecurityAndProtocolTests(unittest.TestCase):
         )
         with (
             mock.patch.object(auth, "get_browser_adapter", return_value=fake_etl_browser),
-            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 77, "name": "테스트학생"}),
+            mock.patch.object(
+                auth,
+                "verify_etl_cookie_opener",
+                return_value={"id": 77, "name": "테스트학생", "login_id": "2026-10000"},
+            ),
         ):
             res_etl = auth.refresh_etl_session()
             self.assertEqual(res_etl["userName"], "테스트학생")
             self.assertTrue(paths.auth_file().is_file())
 
-        # Different user ("다른학생") on eTL refresh MUST invalidate stale Primo `auth.json`!
-        fake_other_browser = mock.MagicMock()
-        fake_other_browser.get_url.return_value = "https://myetl.snu.ac.kr/courses"
-        fake_other_browser.save_state.side_effect = fake_etl_browser.save_state.side_effect
+        # Homonym without unique ID (`{"id": 88, "name": "테스트학생"}`) OR homonym with different ID MUST fail closed and invalidate `auth.json`!
+        self.assertFalse(
+            auth._is_verified_same_snu_account(
+                {"user": "A", "userName": "김서울"},
+                {"id": 88, "name": "김서울"},
+            )
+        )
+        self.assertFalse(
+            auth._is_verified_same_snu_account(
+                {"user": "A", "userName": "김서울"},
+                {"id": 88, "name": "김서울", "login_id": "B"},
+            )
+        )
+        fake_homonym_browser = mock.MagicMock()
+        fake_homonym_browser.get_url.return_value = "https://myetl.snu.ac.kr/courses"
+        fake_homonym_browser.save_state.side_effect = fake_etl_browser.save_state.side_effect
         with (
-            mock.patch.object(auth, "get_browser_adapter", return_value=fake_other_browser),
-            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 88, "name": "다른학생"}),
+            mock.patch.object(auth, "get_browser_adapter", return_value=fake_homonym_browser),
+            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 88, "name": "테스트학생"}),
         ):
             res_other = auth.refresh_etl_session()
-            self.assertEqual(res_other["userName"], "다른학생")
+            self.assertEqual(res_other["userName"], "테스트학생")
             self.assertFalse(paths.auth_file().is_file())
 
         # 4) `ServerBrowserAdapter.load_state` clears stale cookies, rejects numeric/octal/hex IP hosts (`127.1`, `0177.0.0.1`, `0x7f.1`), and injects via `batch` stdin

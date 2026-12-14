@@ -1706,7 +1706,22 @@ def sanitize_urls_in_text(text: str) -> str:
     return san
 
 
-_HTTP_URL_PATH_PREFIX_RE = re.compile(r"https?://[^\s\"'<>`?#,;)]+", re.I)
+_HTTP_URL_PATH_PREFIX_RE = re.compile(r"https?://(?:<redacted>|[^\s\"'<>`?#])+", re.I)
+
+
+def _trim_url_path_span(span: str) -> str:
+    end = len(span)
+    while end > 0:
+        ch = span[end - 1]
+        if ch in ".,;:":
+            end -= 1
+        elif ch == ")" and span[:end].count(")") > span[:end].count("("):
+            end -= 1
+        elif ch == "]" and span[:end].count("]") > span[:end].count("["):
+            end -= 1
+        else:
+            break
+    return span[:end]
 
 
 def _redact_local_paths_segment(seg: str) -> str:
@@ -1739,8 +1754,9 @@ def _redact_local_paths_in_string(text: str) -> str:
     for m in _HTTP_URL_PATH_PREFIX_RE.finditer(s):
         if m.start() > pos:
             out_parts.append(_redact_local_paths_segment(s[pos : m.start()]))
-        out_parts.append(m.group(0))
-        pos = m.end()
+        trimmed = _trim_url_path_span(m.group(0))
+        out_parts.append(trimmed)
+        pos = m.start() + len(trimmed)
     if pos < len(s):
         out_parts.append(_redact_local_paths_segment(s[pos:]))
     s = "".join(out_parts)

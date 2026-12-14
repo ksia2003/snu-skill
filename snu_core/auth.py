@@ -211,7 +211,7 @@ def _is_interactive_nsso_login_page(browser: Any, cur_url: str, *, nsso_ticks: i
 def _is_verified_same_snu_account(
     primo_payload: dict[str, Any], etl_profile: dict[str, Any]
 ) -> bool:
-    """Return True only when an existing valid Primo JWT and refreshed eTL profile belong to the same user."""
+    """Return True only when an existing valid Primo JWT and refreshed eTL profile share a verified unique user ID."""
     if not isinstance(primo_payload, dict) or not isinstance(etl_profile, dict):
         return False
     p_uid = str(primo_payload.get("user") or "").strip()
@@ -225,9 +225,9 @@ def _is_verified_same_snu_account(
         for k in ("sis_user_id", "login_id", "integration_id")
         if str(etl_profile.get(k) or "").strip()
     ]
-    if etl_ids:
-        if p_uid not in etl_ids:
-            return False
+    # Fail closed when Canvas profile lacks a comparable unique identifier (prevents homonym collisions).
+    if not etl_ids or p_uid not in etl_ids:
+        return False
     return p_name == e_name or e_name.startswith(f"{p_name} (") or e_name.startswith(f"{p_name}(")
 
 
