@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, dept_notices, etl, library, mcp_server, portal, registry, security, sugang
+from . import auth, campus, dept_notices, etl, library, mcp_server, portal, registry, security, sugang
 
 
 def _ensure_utf8_streams() -> None:
@@ -1095,6 +1095,104 @@ def build_parser() -> argparse.ArgumentParser:
             _fmt_pdin,
         )
     )
+
+    # 6-1. snu campus
+    p_cam = top.add_parser("campus", help="관악캠퍼스 셔틀 시간표(다음 차)·건물 번호/이름/강의실로 찾기")
+    cam_sub = p_cam.add_subparsers(dest="action", required=True)
+
+    sp_csh = cam_sub.add_parser("shuttle", help="셔틀 노선·정류장·다음 차 시간 (학기/계절학기/방학 자동 구분)")
+    sp_csh.add_argument("query", nargs="?", default="", help="노선·정류장 검색어 (예: 대학동, 2공, 심야, 시흥, 5511)")
+    sp_csh.add_argument("--at", default="", help="기준 시각 (YYYY-MM-DD HH:MM, YYYY-MM-DD, HH:MM; 기본 지금)")
+    sp_csh.add_argument("--period", default="", choices=["", "학기", "계절학기", "방학"], help="기간 직접 지정 (기본: 학사일정으로 판단)")
+    sp_csh.add_argument("--all", dest="include_staff", action="store_true", help="교직원 출퇴근 버스도 보기")
+    sp_csh.add_argument("--json", action="store_true")
+
+    def _fmt_csh(d: dict[str, Any]) -> None:
+        if not d.get("ok", True):
+            print(d.get("error", "실패"))
+            for f in d.get("failed_sources", []):
+                print(f"- {f['page']}: {f['error']}")
+            return
+        q_s = f" '{d['query']}'" if d.get("query") else ""
+        print(f"[셔틀{q_s}] {d['at']} ({d['weekday']}) 기준, {d['period']} 시간표 ({d['period_basis']})")
+        for r in d["routes"]:
+            tags = []
+            if r.get("nonstop"):
+                tags.append("직행")
+            if r.get("seats"):
+                tags.append(f"{r['seats']}인승")
+            if r.get("weekdays_only"):
+                tags.append("월~금")
+            tag_s = f" ({', '.join(tags)})" if tags else ""
+            also = f" = {r['also_called']}" if r.get("also_called") else ""
+            print(f"- [{r['group']}] {r['name']}{also}{tag_s}: {r['next']['text']}")
+            if r.get("stops"):
+                print(f"   정류장: {' → '.join(r['stops'])}")
+            for v in r.get("variants", []):
+                print(f"   {v}")
+            if r.get("via_note") and r["group"] != "시흥캠퍼스 셔틀":
+                print(f"   ({r['via_note']})")
+            if r.get("page_conflict") and len(d["routes"]) <= 3:
+                print(f"   주의: {r['page_conflict']}")
+        for b in d.get("city_buses", []):
+            where = f" [{b['from_station']}]" if b.get("from_station") else ""
+            detail = " ▶ ".join(b["stops"]) if b.get("stops") else f"{b.get('ends', '')} (경유: {b.get('via', '')})"
+            print(f"- 버스 {b['name']}{where}: {detail}")
+        ds = d.get("disabled_support")
+        if ds:
+            print(f"- {ds['name']}: {ds['what']} {ds['how']} 문의 {ds['contact']}")
+        if d.get("suggestions"):
+            print("맞는 노선이 없어. 노선 이름: " + ", ".join(d["suggestions"]))
+        for n in d.get("notes", []):
+            print(f"※ {n}")
+        if d.get("failed_sources"):
+            print("(못 읽은 쪽: " + ", ".join(f["page"] for f in d["failed_sources"]) + ")")
+
+    sp_csh.set_defaults(
+        func=lambda a: _emit(
+            campus.campus_shuttle(query=a.query, at=a.at, period=a.period, include_staff=a.include_staff),
+            a.json,
+            _fmt_csh,
+        )
+    )
+
+    sp_cbd = cam_sub.add_parser("building", help="건물 번호·이름·별명·강의실 번호·편의시설로 건물 찾기 (지도 링크)")
+    sp_cbd.add_argument("query", help="예: 301, 26-B101, 학관, 중도, 경영대, 약국")
+    sp_cbd.add_argument("--json", action="store_true")
+
+    def _fmt_cbd(d: dict[str, Any]) -> None:
+        if not d.get("ok", True):
+            print(d.get("error", "실패"))
+            if d.get("map_links"):
+                print(f"지도 검색: {d['map_links']['naver']}")
+            return
+        if d.get("match") == "facility":
+            print(f"[편의시설 '{d['query']}'] {len(d['facilities'])}곳")
+            for f in d["facilities"]:
+                print(f"- {f['name']}: {f['location']} {f['phone']}".rstrip())
+                print(f"   지도: {f['map_links']['naver']}")
+            if d.get("failed_sources"):
+                print("(못 읽은 쪽: " + ", ".join(f["page"] for f in d["failed_sources"]) + ")")
+            return
+        print(f"[건물 찾기 '{d['query']}'] {d['count']}곳")
+        for b in d["buildings"]:
+            name = b.get("name_ko") or "(이름 없음)"
+            en = f" / {b['name_en']}" if b.get("name_en") else ""
+            print(f"- {b['number']}동 {name}{en}")
+            if b.get("room"):
+                fl = f", {b['floor_guess']}" if b.get("floor_guess") else ""
+                print(f"   강의실 {b['room']}호{fl}")
+            if b.get("printed_map"):
+                print(f"   {b['printed_map']['note']}")
+            if b.get("note"):
+                print(f"   {b['note']}")
+            for f in b.get("facilities", [])[:8]:
+                print(f"   · {f['name']} ({f['location']}) {f['phone']}".rstrip())
+            print(f"   지도: {b['map_links']['naver']}")
+        if d.get("failed_sources"):
+            print("(못 읽은 쪽: " + ", ".join(f["page"] for f in d["failed_sources"]) + ")")
+
+    sp_cbd.set_defaults(func=lambda a: _emit(campus.campus_building(a.query), a.json, _fmt_cbd))
 
     # 7. snu sugang
     p_sug = top.add_parser("sugang", help="서울대 수강편람 강좌 검색·강의계획서·실시간 여석·첨부 계획서 열람")

@@ -97,10 +97,11 @@ python3 scripts/snu auth login         # Sign in via your local Chrome/Edge brow
 python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr personal access token
 ```
 
-### Core Modules (34 Unified CLI / MCP / OpenAPI Tools)
+### Core Modules (36 Unified CLI / MCP / OpenAPI Tools)
 - **`snu library`**: Search SNU Central Library books, ebooks, articles, theses, course reserves, and Korean ebook platforms (`Bookcube`, `Yes24`, `Kyobo`); check live branch hours, loan status, renewals, holds, PDF downloads, TOC/keyword search (`pdf-toc`), page rendering (`pdf-view`), and web-reader batch capture (`web-view`).
 - **`snu etl`**: Browse public New eTL notices / SNUON / e-Class courses (`public`), or manage your enrolled courses (`courses`), upcoming assignment & quiz deadlines (`upcoming`, `assignments`), announcements (`notices`), weekly lecture materials (`materials`), downloads (`download`), and slide viewing (`view`).
 - **`snu portal`** *(no login required)*: Query the official SNU Academic Calendar (`calendar`), unified campus/mySNU/registration notices (`notices`), and daily menus/hours across all 14 campus cafeterias (`dining`).
+- **`snu campus`** *(no login required)*: Campus shuttle routes, stops and the next departure with 학기/계절학기/방학 timetables picked from the official academic calendar, the Gwanak↔Siheung shuttle and buses through campus (`shuttle`); find a Gwanak building by number, classroom code (`26-B101`), name, nickname (`학관`, `중도`) or a shop inside it, with map links (`building`).
 - **`snu sugang`** *(no login required for catalog/seats)*: Search SNU Course Catalog (`search`), inspect full syllabi, grading weights, AI policies, weekly schedules, and linked Central Library textbooks (`syllabus`), check real-time seat/quota/cart competition (`seats`), and download/view attached syllabus files (`download`, `view`).
 
 ### Connect Desktop & Website AIs
@@ -110,4 +111,4 @@ python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr pe
   python3 scripts/snu serve --show-token
   python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
   ```
-  - Access modes: `public` (15 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (29 read/download/view tools), `full` (all 34 tools). See [references/connectors.md](references/connectors.md) for details.
+  - Access modes: `public` (17 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (31 read/download/view tools), `full` (all 36 tools). See [references/connectors.md](references/connectors.md) for details.

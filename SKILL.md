@@ -5,6 +5,7 @@ description: >-
   서울대 중앙도서관(`snu library`)의 자료 검색·운영시간·시설·대출·연장·예약·원문 PDF 및 웹 전자책 열람,
   서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람,
   캠퍼스 생활·마이스누 포털(`snu portal`)의 학사일정·통합 공지·학식 메뉴 조회,
+  관악캠퍼스(`snu campus`)의 셔틀 다음 차 시간·건물 번호/이름/강의실 찾기,
   그리고 수강편람(`snu sugang`)의 강좌 검색·강의계획서·실시간 수강여석·장바구니 경쟁률 확인 및 첨부 계획서 열람을 수행할 때 사용한다.
 ---
 
@@ -102,6 +103,14 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 공지 모아 보기에 등록된 게시판 목록 | `"$SNU" portal dept-boards [--dept 이름]` |
 | 캠퍼스 학식(전체 식당 아침·점심·저녁) 조회 | `"$SNU" portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|breakfast\|lunch\|dinner]` |
 
+### 캠퍼스 셔틀 & 건물 찾기 (`snu campus`, 비로그인)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 셔틀 다음 차·운행 간격 (예: "대학동 가는 셔틀 언제 와?", "지금 심야셔틀 있어?") | `"$SNU" campus shuttle [노선·정류장] [--at "YYYY-MM-DD HH:MM"] [--period 학기\|계절학기\|방학] [--all]` |
+| 시흥캠퍼스 셔틀, 정류장을 지나는 시내·마을버스, 장애학생 지원 차량 | `"$SNU" campus shuttle 시흥` / `"$SNU" campus shuttle 5511` / `"$SNU" campus shuttle 장애` |
+| 건물 번호·강의실·이름·별명·편의시설로 건물 찾기 (예: "26-B101 어디야?", "학관이 몇 동이야?", "약국 어디 있어?") | `"$SNU" campus building "<301\|26-B101\|학관\|약국>"` |
+
 ## 6. 수강편람 & 실시간 여석 (`snu sugang`) 핵심 명령
 
 | 작업 | 실행 명령 |
@@ -117,6 +126,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 - 중앙도서관 스터디룸·희망도서·상호대차 웹 신청 및 선택형 메신저 전송: [references/library.md](references/library.md)
 - 강의 사이트(New eTL · SNUON · e-Class) 및 eTL 액세스 토큰 안내: [references/etl.md](references/etl.md)
 - 캠퍼스 생활·마이스누 학사일정·공지·학식 메뉴 안내: [references/portal.md](references/portal.md)
+- 캠퍼스 셔틀 시간표·건물 찾기 안내: [references/campus.md](references/campus.md)
 - 수강편람 강좌·강의계획서·실시간 여석·도서관 교재 연동 안내: [references/sugang.md](references/sugang.md)
 - 웹사이트 AI 플러그인/커넥터(`snu serve`) 및 로컬 MCP(`snu mcp`): [references/connectors.md](references/connectors.md)
 - 차기 서울대 서비스 모듈 확장 규약: [references/extending.md](references/extending.md)

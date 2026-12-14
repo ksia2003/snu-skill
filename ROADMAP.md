@@ -21,7 +21,12 @@ the screen structure first. Act features are on the same list.
    are shown their college board with the reason. Still open: the medical
    school's login-only student board and a few interdisciplinary majors
    whose sites don't connect.
-2. Campus shuttle timetable and campus map building lookup (public pages).
+2. Campus shuttle timetable and campus map building lookup: done
+   (`snu campus shuttle`, `snu campus building`). Shuttles are read live
+   from the school's pages with the next departure per 학기/계절학기/방학.
+   Still open: the interactive map site (map.snu.ac.kr) refuses scripted
+   clients, so buildings come from the official printed map index (no
+   coordinates); weekend and holiday service is not published.
 3. mySNU grades, graduation requirements and enrollment status
    (`full` mode only, never `public`).
 4. Course registration: sub-major filter, timetable clash check, credit

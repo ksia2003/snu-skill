@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, dept_notices, etl, library, portal, sugang
+from . import auth, campus, dept_notices, etl, library, portal, sugang
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -749,6 +749,45 @@ TOOLS: list[ToolSpec] = [
             "additionalProperties": False,
         },
         handler=lambda a: dept_notices.list_boards(a.get("dept", "")),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="campus_shuttle",
+        summary="관악캠퍼스 셔틀 노선·정류장·다음 차 시간, 시흥캠퍼스 셔틀, 캠퍼스 경유 시내·마을버스 (비로그인)",
+        description="학교 홈페이지 셔틀 안내를 읽어 통학셔틀(행정관↔서울대입구역·대학동, 사당역·낙성대·서울대입구역 출발), 교내순환(순환도로, 호암경유 역방향), 야간 도서관셔틀, 심야셔틀, 시흥캠퍼스 셔틀의 정류장과 배차를 돌려주고, `at` 시각(기본 지금, 한국시간) 기준 다음 차 또는 운행 중 간격을 계산합니다. 학기·계절학기·방학은 공식 학사일정으로 판단합니다(`period`로 직접 지정 가능). `query`로 노선·정류장(예: 대학동, 2공, 심야, 시흥)을 좁히면 그 정류장을 지나는 시내·마을버스도 함께 줍니다. '장애', '휠체어'로 찾으면 장애학생 지원 차량 안내를 줍니다. 학교 안내에 주말·공휴일 운행이 적혀 있지 않다는 점은 `notes`에 담깁니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "maxLength": 60, "default": "", "description": "노선·정류장·버스 번호 (예: 대학동, 서울대입구역, 302동, 심야, 시흥, 5511)"},
+                "at": {"type": "string", "maxLength": 40, "default": "", "description": "기준 시각 (`YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, `HH:MM`; 생략 시 지금)"},
+                "period": {"type": "string", "enum": ["", "학기", "계절학기", "방학"], "default": "", "description": "시간표 기간 직접 지정 (생략 시 학사일정으로 판단)"},
+                "include_staff": {"type": "boolean", "default": False, "description": "교직원 출퇴근 버스도 포함"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: campus.campus_shuttle(
+            query=a.get("query", ""),
+            at=a.get("at", ""),
+            period=a.get("period", ""),
+            include_staff=a.get("include_staff", False),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="campus_building",
+        summary="관악캠퍼스 건물을 번호·이름·별명·강의실 번호·안에 있는 편의시설로 찾기, 지도 링크 (비로그인)",
+        description="건물 번호(예: 301, 75-1), 강의실 번호(예: 301-118, 26-B101, 43-1-101), 이름·별명(예: 학관, 중도, 신공, 경영대, 로스쿨), 편의시설(예: 약국, 편의점, 투썸)로 관악캠퍼스 건물을 찾아 공식 이름, 영문 이름, 공식 캠퍼스맵 구역, 강의실 층 짐작, 건물 안 식당·카페·편의점·매장(학교 편의시설 안내에서 실시간), 카카오맵·네이버지도 검색 링크를 돌려줍니다. 건물 목록은 학교 공식 캠퍼스맵 색인에서 가져왔고 이름마다 출처(`name_source`)가 붙습니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 60, "description": "건물 번호·강의실·이름·별명·편의시설 (예: 301, 26-B101, 학관, 약국)"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        handler=lambda a: campus.campus_building(a.get("query", "")),
         read_only=True,
         access_tier="public",
     ),
