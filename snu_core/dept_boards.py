@@ -1,0 +1,176 @@
+"""Registry of SNU college / department / office notice boards (public, no login).
+
+Each entry is one board. Adding a department is one line:
+
+    (board_id, org, college, label, url, engine, aliases)
+
+- ``org``: the unit that owns the board (department, college or office).
+- ``college``: the college the unit belongs to ("본부" for campus-wide offices).
+- ``engine``: how the board is read, see ``snu_core.dept_notices.ENGINES``.
+- ``aliases``: other units that use this board as their notice board
+  (for example the CALS departments that post on the college board).
+
+Boards were found by walking every department linked from the official
+college list at https://www.snu.ac.kr/academics/undergraduate/colleges .
+"""
+
+from __future__ import annotations
+
+BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
+    # ── 단과대학 ────────────────────────────────────────────────────────────
+    ("humanities", "인문대학", "인문대학", "공지사항", "https://humanities.snu.ac.kr/community/notice", "bbsidx", ("철학과", "고고미술사학과")),
+    ("social", "사회과학대학", "사회과학대학", "공지사항", "https://social.snu.ac.kr/공지사항/", "kboard", ("정치외교학부", "지리학과", "사회복지학과")),
+    ("science", "자연과학대학", "자연과학대학", "공지", "https://science.snu.ac.kr/news/announcement", "bbsidx", ()),
+    ("nursing", "간호대학", "간호대학", "공지사항", "https://nursing.snu.ac.kr/board/notice", "bbsidx", ("간호학과",)),
+    ("cba", "경영대학", "경영대학", "공지사항", "https://cba.snu.ac.kr/newsroom/notice", "bbsidx", ("경영학과",)),
+    ("eng", "공과대학", "공과대학", "공지사항", "https://eng.snu.ac.kr/communication/notice/notice", "bbsidx_nosearch", ("건축학과",)),
+    ("cals", "농업생명과학대학", "농업생명과학대학", "공지사항", "https://cals.snu.ac.kr/board/notice", "bbsidx",
+     ("식물생산과학부", "산림과학부", "응용생물화학부", "식품·동물생명공학부", "바이오시스템·소재학부", "조경·지역시스템공학부", "농경제사회학부", "스마트시스템과학과")),
+    ("edu", "사범대학", "사범대학", "공지사항", "https://edu.snu.ac.kr/category/board_17_gn_ldca7if5_20201130072915/", "wp", ()),
+    ("che", "생활과학대학", "생활과학대학", "공지사항", "https://che.snu.ac.kr/category/board-35-GN-EKIrl47t-20210226142951/", "wp", ()),
+    ("vet", "수의과대학", "수의과대학", "공지사항", "https://vet.snu.ac.kr/category/board-3-BL-8Piv9u51-20211029154329/", "wp", ("수의예과", "수의학과")),
+    ("vet-scholar", "수의과대학", "수의과대학", "장학금 공지", "https://vet.snu.ac.kr/category/board-230-GN-044QVYcH-20231109111036/", "wp", ("수의예과", "수의학과")),
+    ("pharm", "약학대학", "약학대학", "공지사항", "https://snupharm.snu.ac.kr/공지사항/", "kboard", ("약학과", "제약학과")),
+    ("music", "음악대학", "음악대학", "공지사항", "https://music.snu.ac.kr/notice", "rhymix", ("성악과", "작곡과", "음악학과", "피아노과", "관현악과", "국악과")),
+    ("cls", "자유전공학부", "자유전공학부", "공지사항", "https://cls.snu.ac.kr/notice/", "kboard", ()),
+    ("snuti", "첨단융합학부", "첨단융합학부", "일반공지", "https://snuti.snu.ac.kr/category/board-215-GN-IWAuloKV-20230830171309/", "wp", ()),
+    ("snuti-scholar", "첨단융합학부", "첨단융합학부", "장학공지", "https://snuti.snu.ac.kr/category/board-215-GN-OcL5Jdr2-20240910123644/", "wp", ()),
+    ("snuc", "학부대학", "학부대학", "공지", "https://snuc.snu.ac.kr/category/board-305-GN-j3Nd1kX5-20250121171836/", "wp", ("자유전공학부",)),
+    ("snuc-interdisc", "학부대학 연합·연계전공", "학부대학", "연합·연계전공 공지사항", "https://snuc.snu.ac.kr/학부대학-주관-연합·연계전공-공지사항/", "kboard",
+     ("글로벌환경경영학", "과학기술의학", "러시아학", "유럽지역학", "일본학", "연합전공", "연계전공")),
+    # ── 본부·지원 기관 ───────────────────────────────────────────────────────
+    ("student", "학생처", "본부", "공지사항", "https://student.snu.ac.kr/소식·알림/공지사항/", "kboard", ("장학", "학생지원")),
+    ("career", "경력개발센터", "본부", "공지사항", "https://career.snu.ac.kr/center/community/notice", "career", ("취업", "진로")),
+    ("oga", "국제협력본부", "본부", "General Notice", "https://oga.snu.ac.kr/general_notice-board/", "kboard", ("국제처", "교환학생", "OGA")),
+    ("oga-incoming", "국제협력본부", "본부", "Incoming Notice", "https://oga.snu.ac.kr/incoming_notice-board/", "kboard", ("국제처", "교환학생", "OGA")),
+    # ── 인문대학 학과 ────────────────────────────────────────────────────────
+    ("korean", "국어국문학과", "인문대학", "공지사항", "https://korean.snu.ac.kr/category/board-3-ap-obxlbulr-20201229150418/", "wp", ()),
+    ("snucll", "중어중문학과", "인문대학", "공지사항", "https://snucll.snu.ac.kr/category/board-270-GN-F78Oz5PD-20240624143825/", "wp", ()),
+    ("snucll-scholar", "중어중문학과", "인문대학", "장학공지", "https://snucll.snu.ac.kr/category/board-270-GN-G6vfHS9D-20240521155731/", "wp", ()),
+    ("english", "영어영문학과", "인문대학", "공지", "https://english.snu.ac.kr/category/board_10_GN_9Fb7DO6t_20201130130441/", "wp", ()),
+    ("german", "독어독문학과", "인문대학", "공지사항", "https://german.snu.ac.kr/공지사항/", "kboard", ()),
+    ("russian", "노어노문학과", "인문대학", "공지사항", "https://russian.snu.ac.kr/category/board_3_GN_44WyCJtw_20201202131822/", "wp", ()),
+    ("spanish", "서어서문학과", "인문대학", "학과공지", "https://spanish.snu.ac.kr/category/notice/", "wp", ("라틴아메리카학",)),
+    ("asia", "아시아언어문명학부", "인문대학", "공지사항", "https://asia.snu.ac.kr/공지사항/", "kboard", ()),
+    ("linguist", "언어학과", "인문대학", "공지사항", "https://linguist.snu.ac.kr/category/board_9_GN_ue0Aonih_20201130121328/", "wp", ()),
+    ("history", "역사학부", "인문대학", "공지사항", "https://history.snu.ac.kr/notice/", "kboard", ()),
+    ("religion", "종교학과", "인문대학", "공지사항", "https://religion.snu.ac.kr/?page_id=1995", "vid", ()),
+    ("meehak", "미학과", "인문대학", "공지사항", "https://meehak.snu.ac.kr/category/board-3-BL-8Piv9u51-20211029154329/", "wp", ()),
+    # ── 사회과학대학 학과 ────────────────────────────────────────────────────
+    ("econ", "경제학부", "사회과학대학", "공지사항", "https://econ.snu.ac.kr/announcement/notice", "bbsidx", ()),
+    ("econ-grad", "경제학부", "사회과학대학", "대학원 공지사항", "https://econ.snu.ac.kr/announcement/notice-graduate", "bbsidx", ()),
+    ("sociology", "사회학과", "사회과학대학", "학부 공지사항", "https://sociology.snu.ac.kr/category/undergraduate/", "wp", ()),
+    ("sociology-grad", "사회학과", "사회과학대학", "대학원 공지사항", "https://sociology.snu.ac.kr/category/graduate/", "wp", ()),
+    ("anthropology", "인류학과", "사회과학대학", "학부 공지", "https://www.anthropology.or.kr/04_notice/notice01.htm", "anthro", ()),
+    ("psych", "심리학과", "사회과학대학", "공지사항", "https://psych.snu.ac.kr/category/notice/", "wp", ("뇌-마음-행동",)),
+    ("communication", "언론정보학과", "사회과학대학", "공지사항", "https://communication.snu.ac.kr/category/board_7_GN_13vY9brE_20201130092750/", "wp", ()),
+    # ── 자연과학대학 학과 ────────────────────────────────────────────────────
+    ("math", "수리과학부", "자연과학대학", "공지/학술", "https://www.math.snu.ac.kr/bbs/board.php?bo_table=Math_Notice", "gnuboard", ()),
+    ("stat", "통계학과", "자연과학대학", "공지사항", "https://stat.snu.ac.kr/category/board-18-gn-969abdbt-20210204013659/", "wp", ()),
+    ("physics", "물리천문학부(물리학전공)", "자연과학대학", "공지사항", "https://physics.snu.ac.kr/boards/notice", "bbsidx", ("물리천문학부", "물리학과")),
+    ("astron", "물리천문학부(천문학전공)", "자연과학대학", "공지사항", "https://astron.snu.ac.kr/category/board-119-GN-P0jDKZki-20220806085836/", "wp", ("물리천문학부", "천문학과")),
+    ("chem", "화학부", "자연과학대학", "새소식", "https://chem.snu.ac.kr/community/notice", "bbsidx", ()),
+    ("biosci", "생명과학부", "자연과학대학", "공지사항", "https://biosci.snu.ac.kr/board/notice", "bbsidx", ()),
+    ("sees", "지구환경과학부", "자연과학대학", "공지사항", "https://sees.snu.ac.kr/community/notice", "bbsidx", ()),
+    # ── 공과대학 학과 ────────────────────────────────────────────────────────
+    ("cuee", "건설환경도시공학부", "공과대학", "공지사항", "https://cuee.snu.ac.kr/bbs/board.php?bo_table=sub5_1", "gnuboard", ()),
+    ("me", "기계공학부", "공과대학", "공통 공지사항", "https://me.snu.ac.kr/공통-공지사항/", "kboard", ()),
+    ("aerospace", "항공우주공학과", "공과대학", "공지사항", "https://aerospace.snu.ac.kr/board/notice", "bbsidx", ()),
+    ("mse", "재료공학부", "공과대학", "공지사항", "https://mse.snu.ac.kr/snumse-main/notice/notice/all/", "mse", ()),
+    ("ece", "전기·정보공학부", "공과대학", "공지사항", "https://ece.snu.ac.kr/haedong/notice", "bbsidx", ()),
+    ("cse", "컴퓨터공학부", "공과대학", "공지사항", "https://cse.snu.ac.kr/ko/community/notice", "cse", ()),
+    ("cbe", "화학생물공학부", "공과대학", "공지사항", "https://cbe.snu.ac.kr/cbe/bbs/BMSR00058/list.do?menuNo=300052", "egov", ()),
+    ("cbe-ug", "화학생물공학부", "공과대학", "학부 공지", "https://cbe.snu.ac.kr/cbe/bbs/BMSR00059/list.do?menuNo=300053", "egov", ()),
+    ("cbe-grad", "화학생물공학부", "공과대학", "대학원 공지", "https://cbe.snu.ac.kr/cbe/bbs/BMSR00060/list.do?menuNo=300054", "egov", ()),
+    ("ie", "산업공학과", "공과대학", "공지사항", "https://ie.snu.ac.kr/notice/", "kboard", ()),
+    ("ere", "에너지자원공학과", "공과대학", "공지사항", "https://ere.snu.ac.kr/bbs/board.php?bo_table=sub5_1", "gnuboard", ()),
+    ("nucleng", "원자핵공학과", "공과대학", "공지사항", "https://nucleng.snu.ac.kr/community/notice", "bbsidx", ()),
+    ("naoe", "조선해양공학과", "공과대학", "공지사항", "https://naoe.snu.ac.kr/news/notice", "bbsidx", ()),
+    # ── 사범대학 학과 ────────────────────────────────────────────────────────
+    ("learning", "교육학과", "사범대학", "공지사항", "https://learning.snu.ac.kr/category/board-145-GN-5rT2jEg7-20230719130936/", "wp", ()),
+    ("koredu", "국어교육과", "사범대학", "학부 공지", "https://koredu.snu.ac.kr/category/board-204-GN-4va4w7vW-20230919175332/", "wp", ()),
+    ("koredu-grad", "국어교육과", "사범대학", "대학원 공지", "https://koredu.snu.ac.kr/category/board-204-GN-ienSjG27-20230919191109/", "wp", ()),
+    ("engedu", "영어교육과", "사범대학", "학부 공지", "https://engedu.snu.ac.kr/05_sub/5c_sub01.php", "phpboard", ()),
+    ("french", "불어교육과", "사범대학", "학부 공지사항", "https://french.snu.ac.kr/category/board-258-GN-bph9LsJw-20231228143420/", "wp", ()),
+    ("socialedu", "사회교육과", "사범대학", "공지사항", "https://socialedu.snu.ac.kr/sub_notice/notice.php", "phpboard", ()),
+    ("histoedu", "역사교육과", "사범대학", "공지사항", "https://histoedu.snu.ac.kr/category/board-226-GN-uBTzB056-20231120132156/", "wp", ()),
+    ("histoedu-academic", "역사교육과", "사범대학", "학사공지", "https://histoedu.snu.ac.kr/category/board-226-GN-pDJgUjNN-20231120132923/", "wp", ()),
+    ("geoedu", "지리교육과", "사범대학", "학부 게시판", "https://geoedu.snu.ac.kr/category/학부-게시판/", "wp", ()),
+    ("ethics", "윤리교육과", "사범대학", "소식", "https://ethics.snu.ac.kr/sub_notice/board01.php", "phpboard", ()),
+    ("mathed", "수학교육과", "사범대학", "공지사항", "https://mathed.snu.ac.kr/category/board-255-gn-3a9gntr6-20231221224058/", "wp", ()),
+    ("physed", "물리교육과", "사범대학", "공지사항", "https://physed.snu.ac.kr/category/board-227-GN-qJ5IA05I-20231207222837/", "wp", ()),
+    ("chemedu", "화학교육과", "사범대학", "공지사항", "https://chemedu.snu.ac.kr/category/board-256-GN-5sIDZLDv-20231230173716/", "wp", ()),
+    ("biologyedu", "생물교육과", "사범대학", "공지사항", "https://biologyedu.snu.ac.kr/category/board-62-GN-R8t115bH-20210421170820/", "wp", ()),
+    ("earthedu", "지구과학교육과", "사범대학", "공지사항", "https://earthedu.snu.ac.kr/category/board-251-GN-RymXw102-20231221142227/", "wp", ()),
+    ("sports", "체육교육과", "사범대학", "학부 공지사항", "https://sports.snu.ac.kr/category/board-185-GN-CsX1312K-20230828174851/", "wp", ()),
+    ("sports-scholar", "체육교육과", "사범대학", "장학 공지사항", "https://sports.snu.ac.kr/category/board-185-GN-duSk47Lw-20230828174816/", "wp", ()),
+    # ── 생활과학대학 학과 ────────────────────────────────────────────────────
+    ("consumer", "소비자아동학부(소비자학전공)", "생활과학대학", "공지사항", "https://consumer.snu.ac.kr/category/board-53-GN-1NnY9kzC-20221202110423/", "wp", ("소비자아동학부", "소비자학과")),
+    ("foodnutrition", "식품영양학과", "생활과학대학", "공지사항", "https://foodnutrition.snu.ac.kr/공지사항/", "kboard", ()),
+    ("clothing", "의류학과", "생활과학대학", "공지사항", "https://clothing.snu.ac.kr/공지사항/", "kboard", ()),
+    # ── 연합·연계전공 및 학부대학 소속 전공 ──────────────────────────────────
+    ("mot", "기술경영", "연합전공", "공지사항", "https://mot.snu.ac.kr/announcement/", "kboard", ()),
+    ("isc", "정보문화학", "연합전공", "공지게시판", "https://isc.snu.ac.kr/category/notice/", "wp", ()),
+    ("easia", "동아시아비교인문학", "연계전공", "공지사항", "https://easia.snu.ac.kr/category/board-253-GN-F1pbg60r-20231223220857/", "wp", ()),
+    ("imai", "인공지능", "연합전공", "공지사항", "https://imai.snu.ac.kr/category/board-21-GN-n5xFXM59-20210303165043/", "wp", ()),
+    ("ssai", "인공지능반도체공학", "연합전공", "공지사항", "https://ssai.snu.ac.kr/category/board-265-GN-lQV3OOef-20231212141036/", "wp", ()),
+    ("cnp", "고전문헌학", "연계전공", "공지사항", "https://cnp.snu.ac.kr/category/board-247-GN-xdQmseLc-20231212132957/", "wp", ()),
+    ("dsh", "인문데이터과학", "연계전공", "공지사항", "https://dsh.snu.ac.kr/category/board-254-GN-uFr7Q0zy-20231228150729/", "wp", ()),
+    ("finecon", "금융경제", "연합전공", "공지사항", "https://finecon.snu.ac.kr/category/board-245-GN-q8gR00K3-20231201120821/", "wp", ()),
+    ("sts", "과학기술학", "연합전공", "공지사항", "https://sts.snu.ac.kr/공지사항/", "kboard", ()),
+    ("filmstudies", "영화영상학", "연합전공", "공지사항", "https://filmstudies.snu.ac.kr/notice_board/", "kboard", ()),
+    ("koreanstudies", "한국학", "연합전공", "공지사항", "https://koreanstudies.snu.ac.kr/공지사항/", "kboard", ()),
+    ("retail", "리테일", "연합전공", "공지게시판", "https://retail.snu.ac.kr/category/board-358-GN-pNnUzmHz-20251001094313/", "wp", ()),
+    ("performingarts", "공연예술학", "연합전공", "공지사항", "https://performingarts.snu.ac.kr/category/board_3_GN_44WyCJtw_20201202131822/", "wp", ()),
+)
+
+# Short names students use. Matching also tries the plain name, so this only needs the
+# short forms that are not part of the full name.
+ABBREVIATIONS: dict[str, str] = {
+    "인문대": "인문대학",
+    "사회대": "사회과학대학",
+    "사과대": "사회과학대학",
+    "자연대": "자연과학대학",
+    "간호대": "간호대학",
+    "경영대": "경영대학",
+    "공대": "공과대학",
+    "농생대": "농업생명과학대학",
+    "사범대": "사범대학",
+    "생활대": "생활과학대학",
+    "생과대": "생활과학대학",
+    "수의대": "수의과대학",
+    "약대": "약학대학",
+    "음대": "음악대학",
+    "자전": "자유전공학부",
+    "화생공": "화학생물공학부",
+    "컴공": "컴퓨터공학부",
+    "전정": "전기·정보공학부",
+    "전기공학부": "전기·정보공학부",
+    "기계과": "기계공학부",
+    "산공": "산업공학과",
+    "건환공": "건설환경도시공학부",
+    "재료": "재료공학부",
+    "항공": "항공우주공학과",
+    "조선": "조선해양공학과",
+    "원핵": "원자핵공학과",
+    "에자공": "에너지자원공학과",
+    "수학과": "수리과학부",
+    "물리학과": "물리천문학부",
+    "천문학과": "물리천문학부(천문학전공)",
+    "화학과": "화학부",
+    "생명과학과": "생명과학부",
+    "지환": "지구환경과학부",
+    "경제학과": "경제학부",
+    "경제": "경제학부",
+    "정외": "정치외교학부",
+    "국문": "국어국문학과",
+    "영문": "영어영문학과",
+    "중문": "중어중문학과",
+    "독문": "독어독문학과",
+    "노문": "노어노문학과",
+    "서문": "서어서문학과",
+    "언정": "언론정보학과",
+    "심리": "심리학과",
+    "식영": "식품영양학과",
+    "국제처": "국제협력본부",
+}

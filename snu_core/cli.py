@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, etl, library, mcp_server, portal, registry, security, sugang
+from . import auth, dept_notices, etl, library, mcp_server, portal, registry, security, sugang
 
 
 def _ensure_utf8_streams() -> None:
@@ -997,6 +997,56 @@ def build_parser() -> argparse.ArgumentParser:
             _fmt_pnot,
         )
     )
+
+    sp_pdn = por_sub.add_parser(
+        "dept-notices",
+        help="학과·단과대·학생처·경력개발센터·국제협력본부 공지 모아 보기 (학과별 최신 글, 여러 게시판 제목 검색)",
+    )
+    sp_pdn.add_argument("--dept", default="", help="학과·단과대·기관 이름 일부 (예: 화학생물공학부, 공대, 학생처)")
+    sp_pdn.add_argument("--query", "-q", default="", help="제목 검색어 (예: 복학). --dept 없이 주면 등록된 모든 게시판에서 찾아")
+    sp_pdn.add_argument("--limit", type=int, default=20)
+    sp_pdn.add_argument("--pages", type=int, default=1, help="게시판마다 읽을 쪽 수 (1~5)")
+    sp_pdn.add_argument("--all", dest="all_boards", action="store_true", help="검색어 없이 모든 게시판 최신 글")
+    sp_pdn.add_argument("--json", action="store_true")
+
+    def _fmt_pdn(d: dict[str, Any]) -> None:
+        if not d.get("ok", True):
+            print(d.get("error", "실패"))
+            if d.get("suggestions"):
+                print("비슷한 이름: " + ", ".join(d["suggestions"]))
+            return
+        scope = d["dept"] or "등록된 모든 게시판"
+        q_s = f", 제목에 '{d['query']}'" if d.get("query") else ""
+        print(f"[학과·단과대 공지: {scope}{q_s}] 게시판 {d['boards_searched']}곳에서 {d['total_found']}건, {d['count']}건 표시")
+        if d["dept"] and len(d.get("boards", [])) <= 6:
+            print("- 게시판: " + ", ".join(d["boards"]))
+        for idx, it in enumerate(d["notices"], 1):
+            print(f"{idx}. {it['date'] or '날짜 미상'} [{it['board']}] {it['title']}")
+            print(f"   {it['url']}")
+        if d.get("failed_boards"):
+            print(f"(못 읽은 게시판 {len(d['failed_boards'])}곳: " + ", ".join(f["board"] for f in d["failed_boards"]) + ")")
+
+    sp_pdn.set_defaults(
+        func=lambda a: _emit(
+            dept_notices.dept_notices(
+                dept=a.dept, query=a.query, limit=a.limit, pages=a.pages, all_boards=a.all_boards
+            ),
+            a.json,
+            _fmt_pdn,
+        )
+    )
+
+    sp_pdb = por_sub.add_parser("dept-boards", help="공지 모아 보기에 등록된 학과·단과대·기관 게시판 목록")
+    sp_pdb.add_argument("--dept", default="", help="이름 일부로 좁히기")
+    sp_pdb.add_argument("--json", action="store_true")
+
+    def _fmt_pdb(d: dict[str, Any]) -> None:
+        print(f"[등록된 공지 게시판] {d['count']}곳 (전체 {d['total_boards']}곳, 학과·기관 {d['total_units']}곳)")
+        for b in d["boards"]:
+            also = f" (함께 씀: {', '.join(b['aliases'])})" if b.get("aliases") else ""
+            print(f"- {b['college']} / {b['org']} {b['label']}{also}: {b['url']}")
+
+    sp_pdb.set_defaults(func=lambda a: _emit(dept_notices.list_boards(a.dept), a.json, _fmt_pdb))
 
     sp_pdin = por_sub.add_parser("dining", help="서울대 캠퍼스 전체 학식(식당별 아침·점심·저녁) 메뉴·가격·운영시간 조회")
     sp_pdin.add_argument("query", nargs="?", default="", help="식당명 또는 메뉴 검색어 (예: 학생회관, 기숙사, 301동)")

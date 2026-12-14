@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, etl, library, portal, sugang
+from . import auth, dept_notices, etl, library, portal, sugang
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -711,6 +711,44 @@ TOOLS: list[ToolSpec] = [
             limit=a.get("limit", 15),
             notice_id=a.get("notice_id", ""),
         ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="portal_dept_notices",
+        summary="학과·단과대·학생처·경력개발센터·국제협력본부 공지 모아 보기 및 여러 게시판 제목 검색 (비로그인)",
+        description="서울대 학과·단과대·연합전공·학생처·경력개발센터·국제협력본부 공지 게시판(`portal_dept_boards`로 목록 확인)에서 최신 글을 날짜 최신순으로 모아 줍니다. `dept`로 학과·단과대 이름 일부를 주면 그 단위의 게시판(학과 게시판이 없거나 단과대 게시판을 함께 쓰는 학과는 단과대 게시판)을, `query`를 주면 제목에 그 말이 들어간 글을 찾습니다. `dept` 없이 `query`만 주면 등록된 모든 게시판에서 찾습니다(예: 복학, 장학, 졸업). 결과는 날짜·제목·링크·게시판만 담고 작성자 이름은 담지 않으며, 응답하지 않은 게시판은 `failed_boards`로 알려 줍니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "dept": {"type": "string", "maxLength": 60, "default": "", "description": "학과·단과대·기관 이름 일부 (예: 화학생물공학부, 공과대학, 학생처)"},
+                "query": {"type": "string", "maxLength": 100, "default": "", "description": "제목 검색어 (예: 복학)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+                "pages": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1, "description": "게시판마다 읽을 쪽 수"},
+                "all_boards": {"type": "boolean", "default": False, "description": "dept·query 없이 모든 게시판 최신 글을 볼 때 true"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: dept_notices.dept_notices(
+            dept=a.get("dept", ""),
+            query=a.get("query", ""),
+            limit=a.get("limit", 20),
+            pages=a.get("pages", 1),
+            all_boards=a.get("all_boards", False),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="portal_dept_boards",
+        summary="공지 모아 보기에 등록된 학과·단과대·기관 게시판 목록 (비로그인)",
+        description="`portal_dept_notices`가 읽는 게시판 목록(단과대, 학과, 게시판 이름, 주소, 함께 쓰는 학과)을 돌려줍니다. `dept`로 이름 일부를 주면 좁혀 줍니다.",
+        schema={
+            "type": "object",
+            "properties": {"dept": {"type": "string", "maxLength": 60, "default": ""}},
+            "additionalProperties": False,
+        },
+        handler=lambda a: dept_notices.list_boards(a.get("dept", "")),
         read_only=True,
         access_tier="public",
     ),

@@ -15,11 +15,12 @@ links, interlibrary/purchase requests without new requests).
 Read features come a little earlier within a service, because acting needs
 the screen structure first. Act features are on the same list.
 
-1. College and department notice boards (in progress). Academic notices
-   such as registration, return-from-leave and scholarship schedules are
-   re-posted there, not on the main board. One parser per board platform
-   plus a data registry of boards. Also: student affairs, dormitory, career
-   center and global affairs notices.
+1. College and department notice boards (first pass done: 94 boards,
+   `snu portal dept-notices`). Academic notices such as registration,
+   return-from-leave and scholarship schedules are re-posted there, not on
+   the main board. Still open: College of Fine Arts, Medicine (login), the
+   dormitory site, and a few departments whose own boards refused or use an
+   unknown layout (they fall back to their college board).
 2. Campus shuttle timetable and campus map building lookup (public pages).
 3. mySNU grades, graduation requirements and enrollment status
    (`full` mode only, never `public`).

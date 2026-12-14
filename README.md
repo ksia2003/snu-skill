@@ -97,7 +97,7 @@ python3 scripts/snu auth login         # Sign in via your local Chrome/Edge brow
 python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr personal access token
 ```
 
-### Core Modules (32 Unified CLI / MCP / OpenAPI Tools)
+### Core Modules (34 Unified CLI / MCP / OpenAPI Tools)
 - **`snu library`**: Search SNU Central Library books, ebooks, articles, theses, course reserves, and Korean ebook platforms (`Bookcube`, `Yes24`, `Kyobo`); check live branch hours, loan status, renewals, holds, PDF downloads, TOC/keyword search (`pdf-toc`), page rendering (`pdf-view`), and web-reader batch capture (`web-view`).
 - **`snu etl`**: Browse public New eTL notices / SNUON / e-Class courses (`public`), or manage your enrolled courses (`courses`), upcoming assignment & quiz deadlines (`upcoming`, `assignments`), announcements (`notices`), weekly lecture materials (`materials`), downloads (`download`), and slide viewing (`view`).
 - **`snu portal`** *(no login required)*: Query the official SNU Academic Calendar (`calendar`), unified campus/mySNU/registration notices (`notices`), and daily menus/hours across all 14 campus cafeterias (`dining`).
@@ -110,4 +110,4 @@ python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr pe
   python3 scripts/snu serve --show-token
   python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
   ```
-  - Access modes: `public` (13 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (27 read/download/view tools), `full` (all 32 tools). See [references/connectors.md](references/connectors.md) for details.
+  - Access modes: `public` (15 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (29 read/download/view tools), `full` (all 34 tools). See [references/connectors.md](references/connectors.md) for details.

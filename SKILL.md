@@ -97,6 +97,9 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 마이스누·학교 대표·수강신청 공지 통합 조회 | `"$SNU" portal notices [검색어] [--category all\|mysnu\|general\|jobs\|bidding\|sugang]` |
 | 마이스누 전체공지 게시판 제목 검색 (예: "마이스누에 복학 공지 있어?") | `"$SNU" portal notices "<검색어>" --category mysnu [--page 2]` |
 | 특정 공지사항 본문 및 첨부 링크 열람 | `"$SNU" portal notices --id <general:179510\|mysnu:27083\|sugang:6551>` |
+| 학과·단과대·학생처·경력개발센터·국제협력본부 공지 최신 글 (예: "화생공 공지 뭐 올라왔어?") | `"$SNU" portal dept-notices --dept <학과·단과대·기관 이름> [--query 검색어] [--limit N]` |
+| 여러 학과·단과대 게시판에서 제목 검색 (예: "복학 공지 어디 올라왔어?") | `"$SNU" portal dept-notices --query <검색어> [--dept 좁힐 이름]` |
+| 공지 모아 보기에 등록된 게시판 목록 | `"$SNU" portal dept-boards [--dept 이름]` |
 | 캠퍼스 학식(전체 식당 아침·점심·저녁) 조회 | `"$SNU" portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|breakfast\|lunch\|dinner]` |
 
 ## 6. 수강편람 & 실시간 여석 (`snu sugang`) 핵심 명령
