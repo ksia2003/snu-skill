@@ -108,6 +108,47 @@ def _wait_for_site(browser: Any, *, ticks: int = 25) -> str:
     )
 
 
+_CAPTURE_PREFIX = ".krsv_capture."
+_LATE_WRITE_WAIT_SEC = 60.0
+_STALE_CAPTURE_SEC = 600.0
+_CAPTURE_FAILED_MESSAGE = (
+    "브라우저가 좌석 예약 사이트 로그인 상태를 제때 넘겨주지 못했어(서버가 바쁠 때 생겨). "
+    "로그인이 풀린 건 아니니 잠시 뒤에 다시 해 줘."
+)
+
+
+def _read_capture(fp: Path, *, wait_sec: float, sleep_fn: Callable[[float], None] = time.sleep) -> dict[str, Any] | None:
+    """Read a browser state dump, waiting for a write that lands after the save call gave up.
+
+    When `state save` times out, the browser keeps dumping and writes the file later; reading
+    the still-empty file would look like a lost login, and removing it first would leave the late
+    copy (with session cookies) behind. Returns None when no valid dump arrives in time.
+    """
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    while True:
+        if paths.is_valid_browser_state_file(fp):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                return data
+        if time.monotonic() >= deadline:
+            return None
+        sleep_fn(1.0)
+
+
+def _remove_stale_captures(data_dir: Path, *, max_age_sec: float = _STALE_CAPTURE_SEC) -> None:
+    """Delete capture files a late browser write left behind; they hold session cookies."""
+    now = time.time()
+    for fp in data_dir.glob(f"{_CAPTURE_PREFIX}*.tmp"):
+        try:
+            if fp.is_file() and not fp.is_symlink() and now - fp.stat().st_mtime > max_age_sec:
+                fp.unlink()
+        except OSError:
+            pass
+
+
 def _establish_cookies() -> list[dict[str, Any]]:
     from .adapters.browser import get_browser_adapter
 
@@ -123,12 +164,13 @@ def _establish_cookies() -> list[dict[str, Any]]:
             _wait_for_site(browser)
             data_dir = paths.get_data_dir()
             data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".krsv_capture.", suffix=".tmp")
+            _remove_stale_captures(data_dir)
+            fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=_CAPTURE_PREFIX, suffix=".tmp")
             os.close(fd)
             tmp_fp = Path(tmp_name)
             try:
-                browser.save_state(tmp_fp)
-                st = json.loads(tmp_fp.read_text(encoding="utf-8") or "{}")
+                saved = bool(browser.save_state(tmp_fp))
+                st = _read_capture(tmp_fp, wait_sec=0.0 if saved else _LATE_WRITE_WAIT_SEC)
             finally:
                 try:
                     tmp_fp.unlink()
@@ -136,6 +178,8 @@ def _establish_cookies() -> list[dict[str, Any]]:
                     pass
         finally:
             browser.close()
+    if st is None:
+        raise auth.AuthRequiredError(_CAPTURE_FAILED_MESSAGE)
     cookies = [c for c in (st.get("cookies") or []) if isinstance(c, dict) and _is_session_cookie(c)]
     if not any(str(c.get("name")) == "JSESSIONID" for c in cookies):
         raise auth.AuthRequiredError(RELOGIN_MESSAGE)
@@ -1113,7 +1157,8 @@ def _booking_public(b: dict[str, Any]) -> dict[str, Any]:
     }
     if _s(b.get("RETURNTIME")):
         d["returned_at"] = _s(b.get("RETURNTIME"))
-    if _s(b.get("EXPIREREASON_NAME")):
+    if st not in (1, 2, 3) and _s(b.get("EXPIREREASON_NAME")):
+        # The site fills this field for live bookings too ("사용중"); it only means why a booking ended.
         d["ended_by"] = _s(b.get("EXPIREREASON_NAME"))
     return d
 

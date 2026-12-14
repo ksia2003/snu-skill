@@ -619,5 +619,94 @@ class ToolsAndCliTest(_Clock):
         self.assertIn("그룹스터디룸(가상분관)", out.getvalue())
 
 
+class CaptureTest(unittest.TestCase):
+    """A browser state dump that arrives late must neither look like a lost login nor be left on disk."""
+
+    STATE = {"cookies": [{"name": "JSESSIONID", "value": "x", "domain": "k-rsv.snu.ac.kr"}]}
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self._dir = tempfile.TemporaryDirectory()
+        self.dir = Path(self._dir.name)
+        self.addCleanup(self._dir.cleanup)
+
+    def test_read_capture_waits_for_late_write(self):
+        fp = self.dir / ".krsv_capture.a.tmp"
+        fp.write_text("", encoding="utf-8")
+        self.assertIsNone(ls._read_capture(fp, wait_sec=0.0))
+        state = self.STATE
+
+        def late_write(_sec):
+            fp.write_text(json.dumps(state), encoding="utf-8")
+
+        self.assertEqual(ls._read_capture(fp, wait_sec=30.0, sleep_fn=late_write), state)
+
+    def test_ended_by_only_for_ended_bookings(self):
+        live = ls._booking_public({"BSEQNO": "1", "STATUS": "2", "EXPIREREASON_NAME": "사용중"})
+        self.assertNotIn("ended_by", live)
+        done = ls._booking_public({"BSEQNO": "1", "STATUS": "7", "EXPIREREASON_NAME": "취소완료"})
+        self.assertEqual(done["ended_by"], "취소완료")
+
+    def test_stale_captures_removed_fresh_kept(self):
+        import os
+        import time
+
+        old = self.dir / ".krsv_capture.old.tmp"
+        fresh = self.dir / ".krsv_capture.new.tmp"
+        other = self.dir / "browser_state.json"
+        for fp in (old, fresh, other):
+            fp.write_text("{}", encoding="utf-8")
+        past = time.time() - 3600
+        os.utime(old, (past, past))
+        os.utime(other, (past, past))
+        ls._remove_stale_captures(self.dir)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(other.exists())
+
+    def _establish(self, write_on_save, saved):
+        import contextlib
+
+        state_fp = self.dir / "browser_state.json"
+        state_fp.write_text(json.dumps(self.STATE), encoding="utf-8")
+        state = self.STATE
+
+        class Browser:
+            def load_state(self, fp):
+                return True
+
+            def open_url(self, url, wait_sec=0):
+                pass
+
+            def save_state(self, fp):
+                if write_on_save:
+                    fp.write_text(json.dumps(state), encoding="utf-8")
+                return saved
+
+            def close(self):
+                pass
+
+        with mock.patch("snu_core.adapters.browser.get_browser_adapter", return_value=Browser()), \
+                mock.patch.object(ls.paths, "browser_state_file", return_value=state_fp), \
+                mock.patch.object(ls.paths, "get_data_dir", return_value=self.dir), \
+                mock.patch.object(ls.paths, "browser_operation_lock", contextlib.nullcontext), \
+                mock.patch.object(ls, "_wait_for_site", return_value="https://k-rsv.snu.ac.kr/x"), \
+                mock.patch.object(ls, "_LATE_WRITE_WAIT_SEC", 0.0):
+            return ls._establish_cookies()
+
+    def test_establish_reports_slow_browser_not_lost_login(self):
+        with self.assertRaises(auth.AuthRequiredError) as ctx:
+            self._establish(write_on_save=False, saved=False)
+        self.assertIn("잠시 뒤", str(ctx.exception))
+        self.assertEqual(list(self.dir.glob(".krsv_capture.*")), [])
+
+    def test_establish_uses_dump_even_when_save_call_gave_up(self):
+        cookies = self._establish(write_on_save=True, saved=False)
+        self.assertEqual([c["name"] for c in cookies], ["JSESSIONID"])
+        self.assertEqual(list(self.dir.glob(".krsv_capture.*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
