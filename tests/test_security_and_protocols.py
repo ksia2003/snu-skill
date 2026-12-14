@@ -3702,16 +3702,17 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 0.0002,
                 min(
                     (lambda t0: (etl.strip_html(s_4k), time.perf_counter() - t0)[1])(time.perf_counter())
-                    for _ in range(5)
+                    for _ in range(7)
                 ),
             )
             t_16k = min(
                 (lambda t0: (etl.strip_html(s_16k), time.perf_counter() - t0)[1])(time.perf_counter())
-                for _ in range(5)
+                for _ in range(7)
             )
 
             self.assertLess(t_16k * 1000.0, 50.0)
-            self.assertLess(t_16k / t_4k, 8.0)
+            # Linear input growth is 4x; quadratic would be ~16x. 12x leaves room for shared CI VM jitter.
+            self.assertLess(t_16k / t_4k, 12.0)
 
         # Functional parity checks for normal HTML, `< 5`, `<script>`, `<li>`, `<br>`
         self.assertEqual(

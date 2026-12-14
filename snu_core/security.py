@@ -20,6 +20,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -344,7 +345,10 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                     pass
             raise
 
-        new_req = super().redirect_request(req, fp, code, msg, headers, abs_new)
+        # Python 3.10's base handler predates 308 support and raises HTTPError for it;
+        # 308 keeps the method like 307, so let the base class treat it as 307 there.
+        base_code = 307 if (code == 308 and sys.version_info < (3, 11)) else code
+        new_req = super().redirect_request(req, fp, base_code, msg, headers, abs_new)
         if new_req is None:
             return None
         if old_orig != new_orig:
