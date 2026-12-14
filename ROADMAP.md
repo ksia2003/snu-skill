@@ -27,8 +27,13 @@ the screen structure first. Act features are on the same list.
    Still open: the interactive map site (map.snu.ac.kr) refuses scripted
    clients, so buildings come from the official printed map index (no
    coordinates); weekend and holiday service is not published.
-3. mySNU grades, graduation requirements and enrollment status
-   (`full` mode only, never `public`).
+3. mySNU grades, graduation requirements and enrollment status: done
+   (`snu mysnu grades`, `snu mysnu graduation`, `snu mysnu record`;
+   personal-read and full modes, never public). Read through SHINE's JSON
+   calls with a cached session opened once from the SSO login. Still open:
+   running the graduation simulation again (an act that overwrites the
+   stored result; today the tool flags a stale result instead), and a live
+   check of the graduate-student graduation table.
 4. Course registration: sub-major filter, timetable clash check, credit
    totals, seasonal terms, interest-course basket, and the actual
    register/change/drop acts.

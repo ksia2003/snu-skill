@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, campus, dept_notices, etl, library, portal, sugang
+from . import auth, campus, dept_notices, etl, library, mysnu, portal, sugang
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -790,6 +790,47 @@ TOOLS: list[ToolSpec] = [
         handler=lambda a: campus.campus_building(a.get("query", "")),
         read_only=True,
         access_tier="public",
+    ),
+    ToolSpec(
+        name="mysnu_grades",
+        summary="내 성적: 전체·학기별 평점, 이수학점, 과목별 성적, 이수구분별 학점 (마이스누, 본인 모드)",
+        description="마이스누 나의성적을 읽어 전체 평점(4.3 만점)·백분율·총 이수학점, 전공별 학점·평점, 학기별(정규·여름·겨울) 이수학점·평점(4.0/4.5 환산 포함)과 과목별 학점·등급·이수구분(교양/전필/전선)·재수강 여부, F·U를 뺀 이수구분별 학점 합계, 교류·학점인정 학점을 돌려줍니다. `year`, `term`(1, 2, 여름, 겨울), `course`(과목명·코드 일부)로 좁힐 수 있고 `include_courses=false`면 학기 요약만 줍니다. 저장된 서울대 통합 로그인 세션이 필요하고, 만료되면 재로그인 안내를 돌려줍니다. 읽기만 합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "year": {"type": "integer", "minimum": 0, "maximum": 2100, "default": 0, "description": "학년도 (예: 2025; 0이면 전체)"},
+                "term": {"type": "string", "enum": ["", "1", "2", "여름", "겨울"], "default": "", "description": "학기 (생략하면 전체)"},
+                "course": {"type": "string", "maxLength": 60, "default": "", "description": "과목명·과목 코드 일부"},
+                "include_courses": {"type": "boolean", "default": True, "description": "false면 학기별 요약만"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: mysnu.mysnu_grades(
+            year=a.get("year", 0),
+            term=a.get("term", ""),
+            course=a.get("course", ""),
+            include_courses=a.get("include_courses", True),
+        ),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_graduation",
+        summary="내 졸업요건 충족 현황: 기준·취득 학점, 영역별 학점, 전공 필수/선택, 못 채운 조건 (마이스누, 본인 모드)",
+        description="마이스누 졸업시뮬레이션 결과를 읽어 졸업 기준학점과 취득학점, 부족 학점, 교양·전공필수·전공선택·일반선택 등 영역별 학점, 전공별 필수/선택 기준과 이수 학점·전공 평점·판정, 아직 못 채운 졸업 조건 목록(조건, 영역, 부족 내용)을 돌려줍니다. 결과는 학생이 마이스누에서 시뮬레이션을 마지막으로 실행한 시점의 기록이므로, 지금 성적표 학점과 비교해 오래됐으면 `stale`과 이유를 함께 줍니다. 시뮬레이션을 새로 실행하지는 않습니다(마이스누 기록을 바꾸는 동작). 읽기만 합니다.",
+        schema={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=lambda a: mysnu.mysnu_graduation(),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_record",
+        summary="내 학적: 재학/휴학 상태, 학년, 등록 학기 수, 소속·전공, 지도교수, 휴학·복학 신청 내역, 지금 열린 학적 신청, 학사경고 (마이스누, 본인 모드)",
+        description="마이스누 기본정보·휴학/복학 신청·학사경고 화면을 읽어 이름·학번·단과대·학과·전공·과정, 학적 상태(재학/휴학과 휴학 종류), 학년, 등록 학기 수, 휴학 횟수, 재학연한, 전공 목록(복수·부전공 포함), 지도교수 이름, 휴학·복학 등 학적 변동 신청 내역과 처리 상태, 지금 신청 창이 열려 있는 학적 변동(휴학·복학·자퇴 등)과 안내문, 학사경고 내역을 돌려줍니다. 주민등록번호·생년월일·성별·국적은 돌려주지 않습니다. 읽기만 합니다.",
+        schema={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=lambda a: mysnu.mysnu_record(),
+        read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="portal_dining",

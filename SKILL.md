@@ -6,6 +6,7 @@ description: >-
   서울대 강의 사이트 New eTL(`snu etl`)의 수강 과목·과제 및 퀴즈 마감 대시보드·과목 공지·주차별 강의자료 다운로드 및 슬라이드 열람,
   캠퍼스 생활·마이스누 포털(`snu portal`)의 학사일정·통합 공지·학식 메뉴 조회,
   관악캠퍼스(`snu campus`)의 셔틀 다음 차 시간·건물 번호/이름/강의실 찾기,
+  마이스누(`snu mysnu`)의 내 성적·평점·졸업요건 충족 현황·학적(재학/휴학, 학년, 휴학·복학 신청 내역) 조회,
   그리고 수강편람(`snu sugang`)의 강좌 검색·강의계획서·실시간 수강여석·장바구니 경쟁률 확인 및 첨부 계획서 열람을 수행할 때 사용한다.
 ---
 
@@ -111,6 +112,17 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 시흥캠퍼스 셔틀, 정류장을 지나는 시내·마을버스, 장애학생 지원 차량 | `"$SNU" campus shuttle 시흥` / `"$SNU" campus shuttle 5511` / `"$SNU" campus shuttle 장애` |
 | 건물 번호·강의실·이름·별명·편의시설로 건물 찾기 (예: "26-B101 어디야?", "학관이 몇 동이야?", "약국 어디 있어?") | `"$SNU" campus building "<301\|26-B101\|학관\|약국>"` |
 
+### 마이스누 내 성적·졸업요건·학적 (`snu mysnu`, 로그인 필요, 읽기만)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 평점·이수학점·학기별 과목 성적 (예: "내 평점 얼마야?", "지난 겨울학기 성적 보여줘") | `"$SNU" mysnu grades [--year 2025] [--term 1\|2\|여름\|겨울] [--course 과목명] [--summary]` |
+| 졸업까지 남은 학점·못 채운 졸업 조건 (예: "졸업하려면 뭐 더 들어야 돼?") | `"$SNU" mysnu graduation` |
+| 재학/휴학 상태·학년·등록 학기 수·전공·지도교수·휴학/복학 신청 내역·지금 열린 학적 신청·학사경고 | `"$SNU" mysnu record` |
+
+- `graduation`은 학생이 마이스누에서 마지막으로 돌린 졸업 시뮬레이션 결과다. `stale`이 참이면 지금 성적과 다를 수 있다고 함께 말한다.
+- 종료 코드 3(`[재로그인 필요]`)이면 사용자에게 `snu auth login` 후 `snu auth save`를 부탁한다.
+
 ## 6. 수강편람 & 실시간 여석 (`snu sugang`) 핵심 명령
 
 | 작업 | 실행 명령 |
@@ -127,6 +139,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 - 강의 사이트(New eTL · SNUON · e-Class) 및 eTL 액세스 토큰 안내: [references/etl.md](references/etl.md)
 - 캠퍼스 생활·마이스누 학사일정·공지·학식 메뉴 안내: [references/portal.md](references/portal.md)
 - 캠퍼스 셔틀 시간표·건물 찾기 안내: [references/campus.md](references/campus.md)
+- 마이스누 내 성적·졸업요건·학적 안내: [references/mysnu.md](references/mysnu.md)
 - 수강편람 강좌·강의계획서·실시간 여석·도서관 교재 연동 안내: [references/sugang.md](references/sugang.md)
 - 웹사이트 AI 플러그인/커넥터(`snu serve`) 및 로컬 MCP(`snu mcp`): [references/connectors.md](references/connectors.md)
 - 차기 서울대 서비스 모듈 확장 규약: [references/extending.md](references/extending.md)

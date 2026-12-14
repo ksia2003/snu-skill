@@ -420,43 +420,58 @@ def build_cookie_opener_from_state(
     *,
     require_https: bool = False,
 ) -> urllib.request.OpenerDirector:
-    jar = http.cookiejar.CookieJar(policy=StrictHostCookiePolicy())
     sf = state_file if state_file is not None else paths.browser_state_file()
+    cookies: list[Any] = []
     if sf.exists() and not paths._is_link_or_junction(sf):
         try:
-            st = json.loads(sf.read_text(encoding="utf-8"))
-            for c in st.get("cookies") or []:
-                domain = str(c.get("domain") or "").strip()
-                name = str(c.get("name") or "").strip()
-                value = str(c.get("value") or "")
-                if not domain or not name:
-                    continue
-                is_wildcard = domain.startswith(".")
-                exp = c.get("expires")
-                expires = int(exp) if isinstance(exp, (int, float)) and exp > 0 else None
-                jar.set_cookie(
-                    http.cookiejar.Cookie(
-                        version=0,
-                        name=name,
-                        value=value,
-                        port=None,
-                        port_specified=False,
-                        domain=domain.lower(),
-                        domain_specified=is_wildcard,
-                        domain_initial_dot=is_wildcard,
-                        path=c.get("path") or "/",
-                        path_specified=True,
-                        secure=bool(c.get("secure")),
-                        expires=expires,
-                        discard=expires is None,
-                        comment=None,
-                        comment_url=None,
-                        rest={},
-                        rfc2109=False,
-                    )
-                )
+            cookies = list(json.loads(sf.read_text(encoding="utf-8")).get("cookies") or [])
         except Exception:
-            pass
+            cookies = []
+    return build_cookie_opener_from_cookies(cookies, require_https=require_https)
+
+
+def build_cookie_opener_from_cookies(
+    cookies: list[Any],
+    *,
+    require_https: bool = False,
+) -> urllib.request.OpenerDirector:
+    """Build a DNS-pinned opener holding storage-state style cookie dicts (`domain`, `name`, `value`, ...)."""
+    jar = http.cookiejar.CookieJar(policy=StrictHostCookiePolicy())
+    for c in cookies or []:
+        try:
+            if not isinstance(c, dict):
+                continue
+            domain = str(c.get("domain") or "").strip()
+            name = str(c.get("name") or "").strip()
+            value = str(c.get("value") or "")
+            if not domain or not name:
+                continue
+            is_wildcard = domain.startswith(".")
+            exp = c.get("expires")
+            expires = int(exp) if isinstance(exp, (int, float)) and exp > 0 else None
+            jar.set_cookie(
+                http.cookiejar.Cookie(
+                    version=0,
+                    name=name,
+                    value=value,
+                    port=None,
+                    port_specified=False,
+                    domain=domain.lower(),
+                    domain_specified=is_wildcard,
+                    domain_initial_dot=is_wildcard,
+                    path=c.get("path") or "/",
+                    path_specified=True,
+                    secure=bool(c.get("secure")),
+                    expires=expires,
+                    discard=expires is None,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                    rfc2109=False,
+                )
+            )
+        except Exception:
+            continue
     return security.build_safe_opener(
         urllib.request.HTTPCookieProcessor(jar), require_https=require_https
     )

@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, dept_notices, etl, library, mcp_server, portal, registry, security, sugang
+from . import auth, campus, dept_notices, etl, library, mcp_server, mysnu, portal, registry, security, sugang
 
 
 def _ensure_utf8_streams() -> None:
@@ -1193,6 +1193,115 @@ def build_parser() -> argparse.ArgumentParser:
             print("(못 읽은 쪽: " + ", ".join(f["page"] for f in d["failed_sources"]) + ")")
 
     sp_cbd.set_defaults(func=lambda a: _emit(campus.campus_building(a.query), a.json, _fmt_cbd))
+
+    # 6-2. snu mysnu (personal academic records)
+    p_my = top.add_parser("mysnu", help="마이스누 내 성적·졸업요건 충족 현황·학적 정보 (로그인 필요, 읽기만)")
+    my_sub = p_my.add_subparsers(dest="action", required=True)
+
+    sp_myg = my_sub.add_parser("grades", help="전체·학기별 평점, 이수학점, 과목별 성적")
+    sp_myg.add_argument("--year", type=int, default=0, help="학년도 (예: 2025)")
+    sp_myg.add_argument("--term", default="", choices=["", "1", "2", "여름", "겨울"], help="학기")
+    sp_myg.add_argument("--course", default="", help="과목명·과목 코드 일부")
+    sp_myg.add_argument("--summary", action="store_true", help="과목 없이 학기별 요약만")
+    sp_myg.add_argument("--json", action="store_true")
+
+    def _fmt_num(v: Any) -> str:
+        return "-" if v is None else str(v)
+
+    def _fmt_myg(d: dict[str, Any]) -> None:
+        o = d.get("overall") or {}
+        print(f"[내 성적] 전체 평점 {_fmt_num(o.get('gpa'))}/4.3, 백분율 {_fmt_num(o.get('percent'))}, 이수 {_fmt_num(o.get('credits'))}학점 ({d.get('term_count', 0)}개 학기)")
+        for m in d.get("by_major", []):
+            print(f"- {m.get('kind') or '전공'} {m.get('department')}: {_fmt_num(m.get('credits'))}학점, 평점 {_fmt_num(m.get('gpa'))}")
+        cats = d.get("credits_by_category") or {}
+        if cats:
+            print("- 이수구분별(F·U 제외): " + ", ".join(f"{k} {v}" for k, v in cats.items()))
+        for t in d.get("terms", []):
+            extra = f", 비고: {t['remark']}" if t.get("remark") else ""
+            print(f"\n{t['term']}: {_fmt_num(t.get('credits'))}학점, 평점 {_fmt_num(t.get('gpa'))}{extra}")
+            for co in t.get("courses", []):
+                tags = [co.get("category") or ""]
+                if co.get("retake"):
+                    tags.append("재수강")
+                tag_s = ", ".join(x for x in tags if x)
+                print(f"   {co['grade'] or '-':<3} {co['name']} ({_fmt_num(co.get('credits'))}학점, {tag_s})")
+        for k, label in (("exchange_credits", "교류 이수"), ("recognized_credits", "학점 인정")):
+            for x in d.get(k, []):
+                print(f"- {label}: {x.get('term', '')} {x.get('name', '')} {_fmt_num(x.get('credits'))}학점".strip())
+        if d.get("note"):
+            print(d["note"])
+        for n in d.get("notes", [])[2:]:
+            print(f"※ {n}")
+
+    sp_myg.set_defaults(
+        func=lambda a: _emit(
+            mysnu.mysnu_grades(year=a.year, term=a.term, course=a.course, include_courses=not a.summary),
+            a.json,
+            _fmt_myg,
+        )
+    )
+
+    sp_myd = my_sub.add_parser("graduation", help="졸업요건 충족 현황 (졸업 시뮬레이션 결과)")
+    sp_myd.add_argument("--json", action="store_true")
+
+    def _fmt_myd(d: dict[str, Any]) -> None:
+        sim = d.get("simulation")
+        if not sim:
+            print("[졸업요건] 졸업 시뮬레이션 기록이 없어.")
+        else:
+            print(
+                f"[졸업요건] {sim.get('verdict') or '판정 없음'}: 기준 {_fmt_num(sim.get('required_credits'))}학점 중 "
+                f"{_fmt_num(sim.get('earned_credits'))}학점 취득, {_fmt_num(sim.get('credits_short'))}학점 부족 "
+                f"(시뮬레이션 실행일 {sim.get('run_on') or '-'})"
+            )
+            areas = sim.get("by_area") or {}
+            if areas:
+                print("- 영역별: " + ", ".join(f"{k} {v}" for k, v in areas.items()))
+        for m in d.get("majors", []):
+            rq, el = m.get("required_courses") or {}, m.get("elective_courses") or {}
+            print(
+                f"- {m.get('kind')} {m.get('department')}: 전공필수 {_fmt_num(rq.get('done'))}/{_fmt_num(rq.get('needed'))}, "
+                f"전공선택 {_fmt_num(el.get('done'))}/{_fmt_num(el.get('needed'))}, 전공 평점 {_fmt_num(m.get('major_gpa'))}, 판정 {m.get('verdict') or '-'}"
+            )
+        if d.get("unmet"):
+            print("못 채운 조건:")
+            for u in d["unmet"]:
+                area = f" [{u['area']}]" if u.get("area") else ""
+                print(f"   · {u['condition']}{area}: {u['detail']}")
+        live = d.get("live_credits") or {}
+        if live.get("total") is not None:
+            cats = ", ".join(f"{k} {v}" for k, v in (live.get("by_category") or {}).items())
+            print(f"- 지금 성적표 기준: 총 {live['total']}학점" + (f" ({cats})" if cats else ""))
+        if d.get("stale"):
+            print(f"주의: 오래된 결과일 수 있어. {d.get('stale_reason', '')}")
+        for n in d.get("notes", []):
+            print(f"※ {n}")
+
+    sp_myd.set_defaults(func=lambda a: _emit(mysnu.mysnu_graduation(), a.json, _fmt_myd))
+
+    sp_myr = my_sub.add_parser("record", help="학적 상태·학년·전공·지도교수·휴학/복학 신청 내역·학사경고")
+    sp_myr.add_argument("--json", action="store_true")
+
+    def _fmt_myr(d: dict[str, Any]) -> None:
+        st, stat = d.get("student") or {}, d.get("status") or {}
+        detail = f" ({stat['detail']})" if stat.get("detail") else ""
+        print(f"[학적] {d.get('as_of_term', '')} 기준 {stat.get('status', '-')}{detail}, {_fmt_num(stat.get('year_level'))}학년, 등록 {_fmt_num(stat.get('registered_semesters'))}학기, 휴학 {_fmt_num(stat.get('leave_count'))}회")
+        print(f"- 소속: {' '.join(x for x in (st.get('college'), st.get('department'), st.get('major')) if x)} ({st.get('program', '')})")
+        for m in d.get("majors", []):
+            cancelled = f", {m['cancelled_on']} 포기" if m.get("cancelled_on") else ""
+            print(f"- 전공: {m.get('kind', '')} {m.get('department', '')}{cancelled}")
+        if d.get("advisors"):
+            print("- 지도교수: " + ", ".join(d["advisors"]))
+        for h in d.get("status_change_history", []):
+            print(f"- 신청 내역: {h.get('applied_on', '')} {h.get('kind', '')} {h.get('content', '')} → {h.get('progress', '')}".rstrip(" →"))
+        for o in d.get("open_applications", []):
+            print(f"- 지금 신청 가능: {o.get('kind', '')} ({o.get('window', '')})")
+        for w in d.get("academic_warnings", []):
+            print(f"- {w.get('kind') or '학사경고'}: {w.get('term', '')} 평점 {_fmt_num(w.get('gpa'))}")
+        for n in d.get("notes", []):
+            print(f"※ {n}")
+
+    sp_myr.set_defaults(func=lambda a: _emit(mysnu.mysnu_record(), a.json, _fmt_myr))
 
     # 7. snu sugang
     p_sug = top.add_parser("sugang", help="서울대 수강편람 강좌 검색·강의계획서·실시간 여석·첨부 계획서 열람")
