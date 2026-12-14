@@ -4694,12 +4694,20 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertIn("https://lib.snu.ac.kr/login/", err_out["error"])
         self.assertIn("https://lib.snu.ac.kr/a'b/c/d", err_out["error"])
         self.assertIn("(https://lib.snu.ac.kr/a),<local-path>", err_out["error"])
-        self.assertIn(
-            "https://libproxy.snu.ac.kr/_Lib_Proxy_Url/https://ieeexplore.ieee.org/document/123",
-            security.sanitize_error_text(
-                "https://libproxy.snu.ac.kr/_Lib_Proxy_Url/https://ieeexplore.ieee.org/document/123"
+        for raw_case, expected_case in (
+            ("https://lib.snu.ac.kr:/Users/Student/auth.json", "https://lib.snu.ac.kr:<local-path>"),
+            ("https://lib.snu.ac.kr:C:\\Users\\Student\\auth.json", "https://lib.snu.ac.kr:<local-path>"),
+            ("https://lib.snu.ac.kr/a,\\Users\\Student\\auth.json", "https://lib.snu.ac.kr/a,<local-path>"),
+            ("https://lib.snu.ac.kr/a,/auth.json", "https://lib.snu.ac.kr/a,<local-path>"),
+            ("https://lib.snu.ac.kr/a;/b/c", "https://lib.snu.ac.kr/a;/b/c"),
+            ("https://lib.snu.ac.kr/a,/b/c", "https://lib.snu.ac.kr/a,/b/c"),
+            ("https://lib.snu.ac.kr:8443/login/", "https://lib.snu.ac.kr:8443/login/"),
+            (
+                "https://libproxy.snu.ac.kr/_Lib_Proxy_Url/https://ieeexplore.ieee.org/document/123",
+                "https://libproxy.snu.ac.kr/_Lib_Proxy_Url/https://ieeexplore.ieee.org/document/123",
             ),
-        )
+        ):
+            self.assertEqual(security.sanitize_error_text(raw_case), expected_case, msg=raw_case)
         self.assertIn("https://lib.snu.ac.kr/a;b/c,d/e?path=<local-path>", err_out["error"])
         self.assertIn("https://example.org/files/3;jsessionid=<redacted>/home/sub", err_out["error"])
         self.assertNotIn("SECRET_JSESS", err_out["error"])

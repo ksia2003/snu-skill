@@ -1707,6 +1707,45 @@ def sanitize_urls_in_text(text: str) -> str:
 
 
 _HTTP_SCHEME_RE = re.compile(r"(?:https?|ftp)://", re.I)
+_LOCAL_FILE_EXT_PAT = (
+    r"(?:json|txt|key|pem|p12|pfx|cer|crt|der|db|sqlite|sqlite3|log|lock|env|ini|cfg|conf|"
+    r"toml|yaml|yml|bak|tmp|part|pdf|png|jpg|jpeg|docx|doc|hwp|hwpx|pptx|ppt|xlsx|xls|csv|"
+    r"zip|tar|gz|py|sh|cmd|bat)"
+)
+_ADJACENT_POSIX_LOCAL_PATH_RE = re.compile(
+    r"/(?!/)(?:"
+    r"(?:Users|home|var|tmp|etc|opt|private|Volumes|mnt|root|srv|proc|sys|dev|run|usr|"
+    r"Library|System|Applications|ProgramData|Windows|AppData)/[A-Za-z0-9가-힣._\-\[\]()]"
+    r"|\.[A-Za-z0-9_-][A-Za-z0-9._-]*"
+    r"|(?:[A-Za-z0-9가-힣._\-\[\]()]{1,48}/){0,4}(?!openapi\.json\b)[A-Za-z0-9가-힣._\-\[\]()]{1,96}\."
+    + _LOCAL_FILE_EXT_PAT
+    + r"(?:$|[\s\"'`<>?#,;:)\]])"
+    r")",
+    re.I,
+)
+_SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])[/\\](?:\.[A-Za-z0-9_-][A-Za-z0-9._-]*|"
+    r"(?!openapi\.json\b)[A-Za-z0-9가-힣._\-\[\]()]+\."
+    + _LOCAL_FILE_EXT_PAT
+    + r")(?=$|[^A-Za-z0-9._-])",
+    re.I,
+)
+
+
+def _looks_like_adjacent_local_path(s: str, idx: int) -> bool:
+    n = len(s)
+    if idx >= n:
+        return False
+    c0 = s[idx]
+    if c0 == "\\":
+        return True
+    if idx + 2 < n and c0.isalpha() and s[idx + 1] == ":" and s[idx + 2] in ("/", "\\"):
+        return True
+    if s[idx : idx + 12] == "<local-path>":
+        return True
+    if c0 == "/":
+        return _ADJACENT_POSIX_LOCAL_PATH_RE.match(s, idx) is not None
+    return False
 
 
 def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
@@ -1717,15 +1756,36 @@ def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
     paren_depth = 0
     bracket_depth = 0
     seen_path_slash = False
+    seen_authority_port = False
 
     while i < n:
         ch = s[i]
-        if ch.isspace() or ch in ('"', "`", ">", "?", "#"):
+        if ch.isspace() or ch in ('"', "`", ">", "?", "#", "\\"):
             break
         if ch == "/":
             seen_path_slash = True
             i += 1
             continue
+        if not seen_path_slash and bracket_depth == 0 and ch == ":":
+            nxt = i + 1
+            p_end = nxt
+            while p_end < n and (p_end - nxt) < 6 and s[p_end].isdigit():
+                p_end += 1
+            is_valid_port = (
+                p_end > nxt
+                and (p_end - nxt) <= 5
+                and (not seen_authority_port)
+                and (
+                    p_end >= n
+                    or s[p_end].isspace()
+                    or s[p_end] in ("/", "?", "#", '"', "'", "`", "<", ">", ")", "]", ",", ";", ":")
+                )
+            )
+            if is_valid_port:
+                seen_authority_port = True
+                i = p_end
+                continue
+            break
         if ch == "<":
             if s[i : i + 10].lower() == "<redacted>":
                 i += 10
@@ -1737,7 +1797,7 @@ def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
             if (
                 i + 1 >= n
                 or s[i + 1].isspace()
-                or s[i + 1] in ('"', "`", "<", ">", "?", "#", ",", ";", ")", "]")
+                or s[i + 1] in ('"', "`", "<", ">", "?", "#", ",", ";", ")", "]", "\\")
             ):
                 break
             i += 1
@@ -1763,18 +1823,7 @@ def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
             i += 1
             continue
         if ch in (",", ";") or (ch == ":" and seen_path_slash):
-            nxt = i + 1
-            is_single_slash = nxt < n and s[nxt] == "/" and (nxt + 1 >= n or s[nxt + 1] != "/")
-            if nxt < n and (
-                s[nxt] == "\\"
-                or (s[nxt] == "/" and (ch != ":" or is_single_slash))
-                or (
-                    nxt + 2 < n
-                    and s[nxt].isalpha()
-                    and s[nxt + 1] == ":"
-                    and s[nxt + 2] in ("/", "\\")
-                )
-            ):
+            if _looks_like_adjacent_local_path(s, i + 1):
                 break
             i += 1
             continue
@@ -1792,10 +1841,16 @@ def _redact_local_paths_segment(seg: str) -> str:
         seg,
     )
     seg = re.sub(
+        r"(?:\\[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
+        "<local-path>",
+        seg,
+    )
+    seg = re.sub(
         r"(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
         "<local-path>",
         seg,
     )
+    seg = _SINGLE_ROOT_LOCAL_FILE_RE.sub("<local-path>", seg)
     return seg
 
 
