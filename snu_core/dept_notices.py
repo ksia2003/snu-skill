@@ -7,8 +7,12 @@ One reader per board engine, one data line per board (see ``dept_boards.BOARDS``
 - ``kboard``: WordPress KBoard plugin (``?mod=document&uid=N``). Search with ``keyword=&target=title``.
 - ``gnuboard``: Gnuboard (``bo_table=..&wr_id=N``). Search with ``sfl=wr_subject&stx=``.
 - ``egov``: eGovFrame boards (``view.do?boardId=N``). Search with ``searchCondition=1&searchKeyword=``.
-- ``rhymix`` / ``cse`` / ``career`` / ``phpboard`` / ``anthro`` / ``vid`` / ``mse``: single-site
-  layouts read by the same link-and-date row reader.
+- ``wp_html``: WordPress sites with the feed switched off. List page rows, ``/page/N/`` paging.
+- ``nac``: the medical campus CMS (``goToDetail('N')`` rows, read as plain detail links).
+- ``psir`` / ``daae`` / ``gspa``: sites whose list comes from a small JSON call. Only the
+  title, the date and the post id are read from it.
+- ``rhymix`` / ``cse`` / ``career`` / ``phpboard`` / ``anthro`` / ``vid`` / ``mse`` / ``artwp`` /
+  ``asp``: single-site layouts read by the same link-and-date row reader.
 
 Output keeps only the title, the date, the link and which board it came from. Posters'
 names are never read out, because board rows often show a staff member's name.
@@ -24,7 +28,9 @@ import concurrent.futures as cf
 import datetime as dt
 import difflib
 import html
+import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,7 +38,7 @@ import urllib.request
 from typing import Any, Callable
 
 from . import security
-from .dept_boards import ABBREVIATIONS, BOARDS
+from .dept_boards import ABBREVIATIONS, BOARDS, PROXY_REASONS
 
 KST = dt.timezone(dt.timedelta(hours=9))
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) snu-skill/0.4"
@@ -54,7 +60,7 @@ ENGINES: dict[str, dict[str, Any]] = {
     "bbsidx": {"link": r"[?&]bbsidx=\d+", "search": lambda q: {"sc": "y", "qt": "t", "q": q}, "page": "page"},
     "bbsidx_nosearch": {"link": r"[?&]bbsidx=\d+", "search": _no_search, "page": "page"},
     "kboard": {"link": r"[?&](?:mod=document&.*\buid=\d+|uid=\d+&.*\bmod=document)", "search": lambda q: {"mod": "list", "keyword": q, "target": "title"}, "page": "pageid"},
-    "gnuboard": {"link": r"[?&]wr_id=\d+", "search": lambda q: {"sfl": "wr_subject", "stx": q}, "page": "page"},
+    "gnuboard": {"link": r"board\.php\?[^#]*\bwr_id=\d+", "search": lambda q: {"sfl": "wr_subject", "stx": q}, "page": "page"},
     "egov": {"link": r"view\.do\?boardId=\d+", "search": lambda q: {"searchCondition": "1", "searchKeyword": q}, "page": "pageIndex"},
     "rhymix": {"link": r"/notice/\d+$", "search": lambda q: {"search_target": "title", "search_keyword": q}, "page": "page"},
     "cse": {"link": r"/community/notice/\d+$", "search": _no_search, "page": None},
@@ -63,7 +69,35 @@ ENGINES: dict[str, dict[str, Any]] = {
     "anthro": {"link": r"[?&]mode=view&.*\bNo=\d+", "search": _no_search, "page": "page"},
     "vid": {"link": r"[?&]vid=\d+", "search": _no_search, "page": "pageid"},
     "mse": {"link": r"^https://mse\.snu\.ac\.kr/(?!snumse-main/|category/|tag/|feed)[^?#]+/$", "search": _no_search, "page": None},
+    # WordPress with the feed switched off: post permalinks are one path segment.
+    "wp_html": {
+        "link": r"^https://{host}/(?!category/|tag/|page/|wp-|feed|author/)[^?#/]+/$",
+        "search": lambda q: {"s": q},
+        "page": "path",
+    },
+    # College of Fine Arts: WordPress custom post type "notice".
+    "artwp": {
+        "link": r"^https://{host}/notice/(?!page/)[^?#/]+/",
+        "search": _no_search,  # its search form needs a one-time token
+        "page": "path",
+        "drop": ("cate", "catemenu", "type"),
+    },
+    # 독어교육과: classic ASP board (answers only with a same-site Referer, which every request sends).
+    "asp": {"link": r"view\.asp\?key=\d+", "search": _no_search, "page": "page"},
+    # Medical campus CMS (의과대학, 치의학대학원).
+    "nac": {"parse": "nac", "search": lambda q: {"searchKeyword": q}, "page": "pageIndex"},
+    # JSON list calls.
+    "psir": {"json": "psir", "search": _no_search, "page": "pnum"},
+    "daae": {"json": "daae", "search": lambda q: {"search": q}, "page": "page"},
+    "gspa": {"json": "gspa", "search": _no_search, "page": None},
 }
+
+# Hosts that hand back a stale copy of another page when asked twice within a second.
+# Requests to them are spaced out (and run one at a time).
+PACED_HOSTS: dict[str, float] = {"snudorm.snu.ac.kr": 1.6}
+_HOST_LOCKS: dict[str, threading.Lock] = {}
+_HOST_LAST: dict[str, float] = {}
+_HOST_LOCKS_GUARD = threading.Lock()
 
 
 def _board_dicts() -> list[dict[str, Any]]:
@@ -107,17 +141,37 @@ def match_boards(dept: str) -> list[dict[str, Any]]:
         if key == _norm(short):
             key = _norm(full)
             break
+    by_id = [b for b in BOARD_LIST if b["board_id"] == dept.strip().lower()]
+    if by_id:
+        return by_id
+    exact = [b for b in BOARD_LIST if any(_norm(n) == key for n in _unit_names(b))]
+    if exact:
+        return exact
     hits = []
     for b in BOARD_LIST:
-        if b["board_id"] == dept.strip().lower():
-            hits.append(b)
-            continue
         for name in _unit_names(b):
             n = _norm(name)
             if n and (key in n or (len(n) >= 3 and n in key)):
                 hits.append(b)
                 break
     return hits
+
+
+def _proxied(dept: str, boards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The asked-for unit when it has no readable board of its own, and the boards shown instead."""
+    key = _norm(dept)
+    for short, full in ABBREVIATIONS.items():
+        if key == _norm(short):
+            key = _norm(full)
+            break
+    out = []
+    for unit, reason in PROXY_REASONS.items():
+        if _norm(unit) != key:
+            continue
+        shown = [f"{b['org']} {b['label']}" for b in boards if unit in b["aliases"]]
+        if shown:
+            out.append({"unit": unit, "boards": shown, "reason": reason})
+    return out
 
 
 def _suggest(dept: str) -> list[str]:
@@ -156,24 +210,48 @@ def _decode(raw: bytes, content_type: str) -> str:
         return raw.decode("utf-8", "replace")
 
 
-def _http_get(url: str) -> tuple[str, str]:
-    """GET one board page. HTTPS only, board host only, 4 MiB cap. Returns (text, final_url)."""
+def _http_get(url: str, body: bytes | None = None) -> tuple[str, str]:
+    """Fetch one board page (GET, or POST of a small JSON body for list calls).
+
+    HTTPS only, board host only, 4 MiB cap. Returns (text, final_url).
+    """
     url = _quote_url(url)
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
     if parts.scheme != "https" or host not in BOARD_HOSTS:
         raise RuntimeError("등록된 학과 게시판 주소가 아니야.")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.6"},
-    )
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.6",
+        # Some old boards only answer when the visit comes from their own site.
+        "Referer": f"https://{host}/",
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json;charset=UTF-8"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
     try:
-        return _http_get_once(req, url, host)
+        return _paced(host, lambda: _http_get_once(req, url, host))
     except RuntimeError as exc:
         if "reset" not in str(exc).lower() and "timed out" not in str(exc).lower():
             raise
         time.sleep(1.0)
-        return _http_get_once(req, url, host)
+        return _paced(host, lambda: _http_get_once(req, url, host))
+
+
+def _paced(host: str, call: Callable[[], tuple[str, str]]) -> tuple[str, str]:
+    gap = PACED_HOSTS.get(host)
+    if not gap:
+        return call()
+    with _HOST_LOCKS_GUARD:
+        lock = _HOST_LOCKS.setdefault(host, threading.Lock())
+    with lock:
+        wait = _HOST_LAST.get(host, 0.0) + gap - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return call()
+        finally:
+            _HOST_LAST[host] = time.monotonic()
 
 
 def _http_get_once(req: urllib.request.Request, url: str, host: str) -> tuple[str, str]:
@@ -307,9 +385,10 @@ _ANCHOR = re.compile(r"<a\b([^>]*)>(.*?)</a\s*>", re.S | re.I)
 _HREF = re.compile(r"""href\s*=\s*(["'])(.*?)\1""", re.S | re.I)
 
 
-def parse_link_rows(page: str, base_url: str, link_pattern: str) -> list[dict[str, str]]:
+def parse_link_rows(page: str, base_url: str, link_pattern: str, drop: tuple[str, ...] = ()) -> list[dict[str, str]]:
     """Read board rows: each link to a post, its title and the nearest date after it."""
-    link_re = re.compile(link_pattern)
+    host = re.escape((urllib.parse.urlsplit(base_url).hostname or "").lower())
+    link_re = re.compile(link_pattern.replace("{host}", host))
     hits: list[tuple[int, int, str, str]] = []
     for m in _ANCHOR.finditer(page):
         hm = _HREF.search(m.group(1))
@@ -334,7 +413,7 @@ def parse_link_rows(page: str, base_url: str, link_pattern: str) -> list[dict[st
         date, kind = _find_date_kind(after)
         if not date:
             date, kind = _find_date_kind(_text(page[max(0, start - 600) : start])[-120:])
-        key = _canonical(url)
+        key = _canonical(url, drop)
         if not date or key in seen:  # rows with no date are menus or banners, not posts
             continue
         seen.add(key)
@@ -350,9 +429,13 @@ _PINNED = re.compile(r"bo_notice|notice_icon|kboard-list-notice|class=\"[^\"]*\b
 _DROP_PARAMS = {"page", "pageid", "paged", "pageIndex", "keyword", "target", "q", "qt", "sc", "stx", "sfl", "searchKeyword", "searchCondition", "search_target", "search_keyword", "s", "cidx", "CSRFToken", "csrftoken"}
 
 
-def _canonical(url: str) -> str:
+def _canonical(url: str, drop: tuple[str, ...] = ()) -> str:
     parts = urllib.parse.urlsplit(url)
-    q = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k not in _DROP_PARAMS]
+    q = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if k not in _DROP_PARAMS and k not in drop
+    ]
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(q), fragment=""))
 
 
@@ -385,6 +468,79 @@ def parse_rss(feed: str) -> list[dict[str, str]]:
     return rows
 
 
+_NAC_ROW = re.compile(
+    r"goToDetail\('(\d+)'\).*?<span[^>]*class=\"subject[^\"]*\"[^>]*>(.*?)</span>\s*<span[^>]*class=\"date\"[^>]*>(.*?)</span>",
+    re.S | re.I,
+)
+
+
+def parse_nac(page: str, base_url: str) -> list[dict[str, str]]:
+    """Medical campus CMS rows: ``goToDetail('N')`` + subject + date. Detail pages open by GET."""
+    parts = urllib.parse.urlsplit(base_url)
+    bbs = dict(urllib.parse.parse_qsl(parts.query)).get("bbsId", "")
+    if not re.fullmatch(r"\w{1,40}", bbs):
+        return []
+    rows = []
+    seen: set[str] = set()
+    for m in _NAC_ROW.finditer(page):
+        title = _clean_title(_text(m.group(2)))
+        date = find_date(_text(m.group(3)))
+        url = f"{parts.scheme}://{parts.netloc}/fnt/nac/selectNoticeDetail.do?bbsId={bbs}&nttId={m.group(1)}"
+        if title and date and url not in seen:
+            seen.add(url)
+            rows.append({"title": title, "date": date, "url": url})
+    return rows
+
+
+def _json_rows(kind: str, text: str, base_url: str) -> list[dict[str, str]]:
+    """Read a JSON list. Only title, date and post id are used; poster fields are never read."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise RuntimeError("게시판이 목록 대신 다른 응답을 줬어.") from None
+    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(base_url))
+    rows = []
+    if kind == "psir":
+        items = list(data.get("headerlist") or []) + list(data.get("list") or [])
+        for it in items:
+            pid = str(it.get("pid") or "")
+            if re.fullmatch(r"[A-Za-z0-9]{1,40}", pid):
+                rows.append({"title": it.get("title") or "", "date": find_date(str(it.get("regDate") or "")), "url": f"{origin}/event/{pid}"})
+    elif kind == "daae":
+        for it in data.get("list") or []:
+            if it.get("category") not in (None, "", "notice"):
+                continue
+            idx = str(it.get("idx") or it.get("id") or "")
+            if idx.isdigit():
+                rows.append({"title": it.get("title") or "", "date": find_date(str(it.get("post_date") or "")), "url": f"{origin}/post/{idx}"})
+    elif kind == "gspa":
+        for it in data.get("ListBoardInfo") or []:
+            idx = str(it.get("Idx") or "")
+            if idx.isdigit():
+                rows.append({"title": it.get("Title") or "", "date": find_date(str(it.get("RegDate") or "")), "url": f"{origin}/kr/Board/Detail/Notice/{idx}"})
+    out = []
+    for r in rows:
+        r["title"] = _clean_title(_text(str(r["title"])))
+        if r["title"] and r["date"]:
+            out.append(r)
+    return out
+
+
+def _json_request(board: dict[str, Any], query: str, page: int) -> tuple[str, bytes | None]:
+    kind = ENGINES[board["engine"]]["json"]
+    parts = urllib.parse.urlsplit(board["url"])
+    origin = f"{parts.scheme}://{parts.netloc}"
+    if kind == "psir":
+        board_type = "04" if "grad" in parts.path else "01"
+        return f"{origin}/event/listProc?" + urllib.parse.urlencode({"pnum": page, "type": board_type}), None
+    if kind == "daae":
+        body = {"page": page, "category": "notice", "search": query}
+        return f"{origin}/rest/activities/getPosts", json.dumps(body, ensure_ascii=False).encode("utf-8")
+    if kind == "gspa":
+        return f"{origin}/kr/Rest/Board/List/Notice", json.dumps({"PageNo": page, "Category": ""}).encode("utf-8")
+    raise RuntimeError("알 수 없는 게시판 형식이야.")
+
+
 # ── per-board read ──────────────────────────────────────────────────────────
 
 
@@ -405,10 +561,25 @@ def _page_urls(board: dict[str, Any], query: str, pages: int) -> list[str]:
     urls = []
     for p in range(1, min(pages, MAX_PAGES) + 1):
         pp = dict(params)
-        if p > 1:
+        url = base
+        if p > 1 and page_key == "path":
+            parts = urllib.parse.urlsplit(base)
+            url = urllib.parse.urlunsplit(parts._replace(path=parts.path.rstrip("/") + f"/page/{p}/"))
+        elif p > 1:
             pp[page_key] = str(p)
-        urls.append(_with_params(base, pp))
+        urls.append(_with_params(url, pp))
     return urls
+
+
+def _requests(board: dict[str, Any], query: str, pages: int) -> list[tuple[str, bytes | None]]:
+    eng = ENGINES[board["engine"]]
+    if not eng.get("json"):
+        return [(u, None) for u in _page_urls(board, query, pages)]
+    if query and not eng["search"](query):
+        pages = max(pages, 2)
+    if not eng.get("page"):
+        pages = 1
+    return [_json_request(board, query, p) for p in range(1, min(pages, MAX_PAGES) + 1)]
 
 
 def read_board(board: dict[str, Any], query: str = "", pages: int = 1, fetch: Callable[[str], tuple[str, str]] | None = None) -> list[dict[str, Any]]:
@@ -416,9 +587,16 @@ def read_board(board: dict[str, Any], query: str = "", pages: int = 1, fetch: Ca
     eng = ENGINES[board["engine"]]
     rows: list[dict[str, str]] = []
     seen: set[str] = set()
-    for u in _page_urls(board, query, pages):
-        text, final_url = fetch(u)
-        got = parse_rss(text) if eng.get("rss") else parse_link_rows(text, final_url, eng["link"])
+    for u, body in _requests(board, query, pages):
+        text, final_url = fetch(u) if body is None else fetch(u, body)
+        if eng.get("rss"):
+            got = parse_rss(text)
+        elif eng.get("json"):
+            got = _json_rows(eng["json"], text, final_url)
+        elif eng.get("parse") == "nac":
+            got = parse_nac(text, final_url)
+        else:
+            got = parse_link_rows(text, final_url, eng["link"], tuple(eng.get("drop", ())))
         for r in got:
             if r["url"] not in seen:
                 seen.add(r["url"])
@@ -507,6 +685,12 @@ def dept_notices(
             uniq[key] = it
     ordered = sorted(uniq.values(), key=lambda it: (it["date"] or "0000-00-00", it["title"]), reverse=True)
     failed.sort(key=lambda f: f["board_id"])
+    proxied = _proxied(dept, boards) if dept else []
+    note = "검색어는 글 제목에서 찾아. 작성자 이름은 싣지 않아."
+    if proxied:
+        note += " " + " ".join(
+            f"{p['unit']}는 {p['reason']} 대신 {', '.join(p['boards'])} 글을 보여 줘." for p in proxied
+        )
     return {
         "ok": True,
         "dept": dept,
@@ -517,5 +701,6 @@ def dept_notices(
         "count": min(len(ordered), limit),
         "total_found": len(ordered),
         "notices": ordered[:limit],
-        "note": "검색어는 글 제목에서 찾아. 작성자 이름은 싣지 않아.",
+        "proxied_for": proxied,
+        "note": note,
     }

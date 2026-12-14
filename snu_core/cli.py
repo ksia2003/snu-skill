@@ -1020,6 +1020,8 @@ def build_parser() -> argparse.ArgumentParser:
         print(f"[학과·단과대 공지: {scope}{q_s}] 게시판 {d['boards_searched']}곳에서 {d['total_found']}건, {d['count']}건 표시")
         if d["dept"] and len(d.get("boards", [])) <= 6:
             print("- 게시판: " + ", ".join(d["boards"]))
+        for px in d.get("proxied_for", []):
+            print(f"- {px['unit']}: {px['reason']} 대신 {', '.join(px['boards'])} 글을 보여 줘.")
         for idx, it in enumerate(d["notices"], 1):
             print(f"{idx}. {it['date'] or '날짜 미상'} [{it['board']}] {it['title']}")
             print(f"   {it['url']}")

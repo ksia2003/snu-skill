@@ -16,16 +16,28 @@ college list at https://www.snu.ac.kr/academics/undergraduate/colleges .
 
 from __future__ import annotations
 
+# CALS departments post on the college board; their own sites show that same list.
+_CALS_DEPTS = (
+    "식물생산과학부",
+    "산림과학부",
+    "응용생물화학부",
+    "식품·동물생명공학부",
+    "바이오시스템·소재학부",
+    "조경·지역시스템공학부",
+    "스마트시스템과학과",
+)
+_DORM = ("기숙사", "관악사", "생활관", "학생생활관")
+
 BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     # ── 단과대학 ────────────────────────────────────────────────────────────
-    ("humanities", "인문대학", "인문대학", "공지사항", "https://humanities.snu.ac.kr/community/notice", "bbsidx", ("철학과", "고고미술사학과")),
-    ("social", "사회과학대학", "사회과학대학", "공지사항", "https://social.snu.ac.kr/공지사항/", "kboard", ("정치외교학부", "지리학과", "사회복지학과")),
+    ("humanities", "인문대학", "인문대학", "공지사항", "https://humanities.snu.ac.kr/community/notice", "bbsidx", ("철학과", "고고미술사학과", "불어불문학과")),
+    ("social", "사회과학대학", "사회과학대학", "공지사항", "https://social.snu.ac.kr/공지사항/", "kboard", ("지리학과", "사회복지학과")),
     ("science", "자연과학대학", "자연과학대학", "공지", "https://science.snu.ac.kr/news/announcement", "bbsidx", ()),
     ("nursing", "간호대학", "간호대학", "공지사항", "https://nursing.snu.ac.kr/board/notice", "bbsidx", ("간호학과",)),
     ("cba", "경영대학", "경영대학", "공지사항", "https://cba.snu.ac.kr/newsroom/notice", "bbsidx", ("경영학과",)),
-    ("eng", "공과대학", "공과대학", "공지사항", "https://eng.snu.ac.kr/communication/notice/notice", "bbsidx_nosearch", ("건축학과",)),
+    ("eng", "공과대학", "공과대학", "공지사항", "https://eng.snu.ac.kr/communication/notice/notice", "bbsidx_nosearch", ()),
     ("cals", "농업생명과학대학", "농업생명과학대학", "공지사항", "https://cals.snu.ac.kr/board/notice", "bbsidx",
-     ("식물생산과학부", "산림과학부", "응용생물화학부", "식품·동물생명공학부", "바이오시스템·소재학부", "조경·지역시스템공학부", "농경제사회학부", "스마트시스템과학과")),
+     _CALS_DEPTS),
     ("edu", "사범대학", "사범대학", "공지사항", "https://edu.snu.ac.kr/category/board_17_gn_ldca7if5_20201130072915/", "wp", ()),
     ("che", "생활과학대학", "생활과학대학", "공지사항", "https://che.snu.ac.kr/category/board-35-GN-EKIrl47t-20210226142951/", "wp", ()),
     ("vet", "수의과대학", "수의과대학", "공지사항", "https://vet.snu.ac.kr/category/board-3-BL-8Piv9u51-20211029154329/", "wp", ("수의예과", "수의학과")),
@@ -35,6 +47,11 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("cls", "자유전공학부", "자유전공학부", "공지사항", "https://cls.snu.ac.kr/notice/", "kboard", ()),
     ("snuti", "첨단융합학부", "첨단융합학부", "일반공지", "https://snuti.snu.ac.kr/category/board-215-GN-IWAuloKV-20230830171309/", "wp", ()),
     ("snuti-scholar", "첨단융합학부", "첨단융합학부", "장학공지", "https://snuti.snu.ac.kr/category/board-215-GN-OcL5Jdr2-20240910123644/", "wp", ()),
+    ("cals-scholar", "농업생명과학대학", "농업생명과학대학", "장학 공지", "https://cals.snu.ac.kr/board/scholarship", "bbsidx", _CALS_DEPTS),
+    ("art", "미술대학", "미술대학", "공지사항", "https://art.snu.ac.kr/notice/?catemenu=Notice&type=Events", "artwp",
+     ("동양화과", "서양화과", "조소과", "공예과", "디자인과", "디자인학부", "영상매체예술")),
+    ("medicine", "의과대학", "의과대학", "공지사항", "https://medicine.snu.ac.kr/fnt/nac/selectNoticeList.do?bbsId=BBSMSTR_000000000001", "nac",
+     ("의예과", "의학과", "의과학과")),
     ("snuc", "학부대학", "학부대학", "공지", "https://snuc.snu.ac.kr/category/board-305-GN-j3Nd1kX5-20250121171836/", "wp", ("자유전공학부",)),
     ("snuc-interdisc", "학부대학 연합·연계전공", "학부대학", "연합·연계전공 공지사항", "https://snuc.snu.ac.kr/학부대학-주관-연합·연계전공-공지사항/", "kboard",
      ("글로벌환경경영학", "과학기술의학", "러시아학", "유럽지역학", "일본학", "연합전공", "연계전공")),
@@ -43,6 +60,24 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("career", "경력개발센터", "본부", "공지사항", "https://career.snu.ac.kr/center/community/notice", "career", ("취업", "진로")),
     ("oga", "국제협력본부", "본부", "General Notice", "https://oga.snu.ac.kr/general_notice-board/", "kboard", ("국제처", "교환학생", "OGA")),
     ("oga-incoming", "국제협력본부", "본부", "Incoming Notice", "https://oga.snu.ac.kr/incoming_notice-board/", "kboard", ("국제처", "교환학생", "OGA")),
+    ("dorm", "관악학생생활관", "본부", "일반공지", "https://snudorm.snu.ac.kr/category/board-19-GN-40tYq8hB-20210204014859/", "wp", _DORM),
+    ("dorm-move", "관악학생생활관", "본부", "입주/퇴거 공지(학생생활관)", "https://snudorm.snu.ac.kr/category/board-19-GN-lS0SHWs7-20210124080024/", "wp", _DORM),
+    ("dorm-move-family", "관악학생생활관", "본부", "입주/퇴거 공지(가족생활관)", "https://snudorm.snu.ac.kr/category/board-19-GN-7ArnwTjQ-20210204014820/", "wp", _DORM),
+    ("dorm-move-bk", "관악학생생활관", "본부", "입주/퇴거 공지(BK생활관)", "https://snudorm.snu.ac.kr/category/board-19-GN-L0coM4V7-20210204014840/", "wp", _DORM),
+    ("dorm-regular", "관악학생생활관", "본부", "정기공지", "https://snudorm.snu.ac.kr/category/board-39-GN-r5musyF0-20220329092115/", "wp", _DORM),
+    ("dorm-work", "관악학생생활관", "본부", "작업공지", "https://snudorm.snu.ac.kr/category/board-39-GN-zO08Ei5j-20220329091819/", "wp", _DORM),
+    ("dorm-discipline", "관악학생생활관", "본부", "상벌 공지", "https://snudorm.snu.ac.kr/category/board-19-GN-anCE04V0-20210204014801/", "wp", _DORM),
+    # ── 전문·특수대학원 ──────────────────────────────────────────────────────
+    ("dentistry", "치의학대학원", "치의학대학원", "공지사항", "https://dentistry.snu.ac.kr/fnt/nac/selectNoticeList.do?bbsId=BBS_0000000000001", "nac", ("치의학과", "치의학전문대학원", "치과대학")),
+    ("law", "법학전문대학원", "법학전문대학원", "게시판", "https://law.snu.ac.kr/bbs/board.php?bo_table=normal_board", "gnuboard", ("법학대학원", "로스쿨")),
+    ("law-scholar", "법학전문대학원", "법학전문대학원", "장학게시판", "https://law.snu.ac.kr/bbs/board.php?bo_table=scholarship_board", "gnuboard", ("법학대학원", "로스쿨")),
+    ("gspa", "행정대학원", "행정대학원", "알림광장", "https://gspa.snu.ac.kr/kr/Board/List/Notice", "gspa", ("행정학과", "GSPA")),
+    ("gsis", "국제대학원", "국제대학원", "NOTICE", "https://gsis.snu.ac.kr/category/board-286-gn-ote7xxxo-20240612113904/", "wp", ("국제학과", "GSIS")),
+    ("gsis-scholar", "국제대학원", "국제대학원", "Scholarship Notice", "https://gsis.snu.ac.kr/category/board-286-gn-qvkpjm7f-20240711114311/", "wp", ("국제학과", "GSIS")),
+    ("gses", "환경대학원", "환경대학원", "공지사항", "https://gses.snu.ac.kr/news/notice/notice", "bbsidx", ("환경계획학과", "환경조경학과", "환경관리학과", "도시계획학과")),
+    ("convergence", "융합과학기술대학원", "융합과학기술대학원", "학사공지", "https://convergence.snu.ac.kr/category/notice_academic/", "wp", ("응용바이오공학과", "지능정보융합학과", "융합대학원")),
+    ("convergence-notice", "융합과학기술대학원", "융합과학기술대학원", "공지", "https://convergence.snu.ac.kr/category/notice/", "wp", ("응용바이오공학과", "지능정보융합학과", "융합대학원")),
+    ("gsds", "데이터사이언스대학원", "데이터사이언스대학원", "공지사항", "https://gsds.snu.ac.kr/news/announcement/", "wp", ("데이터사이언스학과", "GSDS")),
     # ── 인문대학 학과 ────────────────────────────────────────────────────────
     ("korean", "국어국문학과", "인문대학", "공지사항", "https://korean.snu.ac.kr/category/board-3-ap-obxlbulr-20201229150418/", "wp", ()),
     ("snucll", "중어중문학과", "인문대학", "공지사항", "https://snucll.snu.ac.kr/category/board-270-GN-F78Oz5PD-20240624143825/", "wp", ()),
@@ -62,6 +97,8 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("sociology", "사회학과", "사회과학대학", "학부 공지사항", "https://sociology.snu.ac.kr/category/undergraduate/", "wp", ()),
     ("sociology-grad", "사회학과", "사회과학대학", "대학원 공지사항", "https://sociology.snu.ac.kr/category/graduate/", "wp", ()),
     ("anthropology", "인류학과", "사회과학대학", "학부 공지", "https://www.anthropology.or.kr/04_notice/notice01.htm", "anthro", ()),
+    ("psir", "정치외교학부", "사회과학대학", "학부 공지", "https://psir.snu.ac.kr/event/notice", "psir", ("정치학전공", "외교학전공")),
+    ("psir-grad", "정치외교학부", "사회과학대학", "대학원 공지", "https://psir.snu.ac.kr/event/grad-notice", "psir", ("정치학전공", "외교학전공")),
     ("psych", "심리학과", "사회과학대학", "공지사항", "https://psych.snu.ac.kr/category/notice/", "wp", ("뇌-마음-행동",)),
     ("communication", "언론정보학과", "사회과학대학", "공지사항", "https://communication.snu.ac.kr/category/board_7_GN_13vY9brE_20201130092750/", "wp", ()),
     # ── 자연과학대학 학과 ────────────────────────────────────────────────────
@@ -78,6 +115,7 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("aerospace", "항공우주공학과", "공과대학", "공지사항", "https://aerospace.snu.ac.kr/board/notice", "bbsidx", ()),
     ("mse", "재료공학부", "공과대학", "공지사항", "https://mse.snu.ac.kr/snumse-main/notice/notice/all/", "mse", ()),
     ("ece", "전기·정보공학부", "공과대학", "공지사항", "https://ece.snu.ac.kr/haedong/notice", "bbsidx", ()),
+    ("architecture", "건축학과", "공과대학", "공지사항", "https://architecture.snu.ac.kr/posts/notice", "daae", ("건축학전공", "건축공학전공")),
     ("cse", "컴퓨터공학부", "공과대학", "공지사항", "https://cse.snu.ac.kr/ko/community/notice", "cse", ()),
     ("cbe", "화학생물공학부", "공과대학", "공지사항", "https://cbe.snu.ac.kr/cbe/bbs/BMSR00058/list.do?menuNo=300052", "egov", ()),
     ("cbe-ug", "화학생물공학부", "공과대학", "학부 공지", "https://cbe.snu.ac.kr/cbe/bbs/BMSR00059/list.do?menuNo=300053", "egov", ()),
@@ -96,6 +134,7 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("histoedu", "역사교육과", "사범대학", "공지사항", "https://histoedu.snu.ac.kr/category/board-226-GN-uBTzB056-20231120132156/", "wp", ()),
     ("histoedu-academic", "역사교육과", "사범대학", "학사공지", "https://histoedu.snu.ac.kr/category/board-226-GN-pDJgUjNN-20231120132923/", "wp", ()),
     ("geoedu", "지리교육과", "사범대학", "학부 게시판", "https://geoedu.snu.ac.kr/category/학부-게시판/", "wp", ()),
+    ("germanedu", "독어교육과", "사범대학", "공지사항", "https://germanedu.snu.ac.kr/notice01/list.asp", "asp", ()),
     ("ethics", "윤리교육과", "사범대학", "소식", "https://ethics.snu.ac.kr/sub_notice/board01.php", "phpboard", ()),
     ("mathed", "수학교육과", "사범대학", "공지사항", "https://mathed.snu.ac.kr/category/board-255-gn-3a9gntr6-20231221224058/", "wp", ()),
     ("physed", "물리교육과", "사범대학", "공지사항", "https://physed.snu.ac.kr/category/board-227-GN-qJ5IA05I-20231207222837/", "wp", ()),
@@ -106,8 +145,12 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("sports-scholar", "체육교육과", "사범대학", "장학 공지사항", "https://sports.snu.ac.kr/category/board-185-GN-duSk47Lw-20230828174816/", "wp", ()),
     # ── 생활과학대학 학과 ────────────────────────────────────────────────────
     ("consumer", "소비자아동학부(소비자학전공)", "생활과학대학", "공지사항", "https://consumer.snu.ac.kr/category/board-53-GN-1NnY9kzC-20221202110423/", "wp", ("소비자아동학부", "소비자학과")),
+    ("childfamily", "소비자아동학부(아동가족학전공)", "생활과학대학", "학사일반", "https://childfamily.snu.ac.kr/category/board1/", "wp", ("소비자아동학부", "아동가족학과")),
+    ("childfamily-scholar", "소비자아동학부(아동가족학전공)", "생활과학대학", "장학", "https://childfamily.snu.ac.kr/category/board3/", "wp", ("소비자아동학부", "아동가족학과")),
     ("foodnutrition", "식품영양학과", "생활과학대학", "공지사항", "https://foodnutrition.snu.ac.kr/공지사항/", "kboard", ()),
     ("clothing", "의류학과", "생활과학대학", "공지사항", "https://clothing.snu.ac.kr/공지사항/", "kboard", ()),
+    # ── 농업생명과학대학 학과 ────────────────────────────────────────────────
+    ("aerd", "농경제사회학부", "농업생명과학대학", "공지사항", "https://aerd.snu.ac.kr/category/notice/", "wp_html", ("농업경제학", "지역정보학")),
     # ── 연합·연계전공 및 학부대학 소속 전공 ──────────────────────────────────
     ("mot", "기술경영", "연합전공", "공지사항", "https://mot.snu.ac.kr/announcement/", "kboard", ()),
     ("isc", "정보문화학", "연합전공", "공지게시판", "https://isc.snu.ac.kr/category/notice/", "wp", ()),
@@ -123,6 +166,23 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("retail", "리테일", "연합전공", "공지게시판", "https://retail.snu.ac.kr/category/board-358-GN-pNnUzmHz-20251001094313/", "wp", ()),
     ("performingarts", "공연예술학", "연합전공", "공지사항", "https://performingarts.snu.ac.kr/category/board_3_GN_44WyCJtw_20201202131822/", "wp", ()),
 )
+
+# Units with no board this tool can read, shown their college's board instead, and why.
+# Output says so whenever one of these is asked for.
+PROXY_REASONS: dict[str, str] = {
+    "철학과": "학과 사이트가 오류 페이지로 넘겨서",
+    "고고미술사학과": "학과 사이트에 연결이 안 돼서",
+    "불어불문학과": "학과 공지가 브라우저에서만 열리는 방식이라",
+    "지리학과": "학과 사이트가 사람 확인 화면을 띄워서",
+    "사회복지학과": "학과 사이트가 바깥 접속을 막아서",
+    "스마트시스템과학과": "학과 사이트가 보안 연결(HTTPS)을 지원하지 않아서",
+    "식물생산과학부": "학과 사이트가 단과대 공지를 그대로 보여 줘서",
+    "산림과학부": "학과 사이트가 단과대 공지를 그대로 보여 줘서",
+    "응용생물화학부": "학과 사이트가 단과대 공지를 그대로 보여 줘서",
+    "식품·동물생명공학부": "학과 사이트가 단과대 공지를 그대로 보여 줘서",
+    "바이오시스템·소재학부": "학과 사이트가 단과대 공지를 그대로 보여 줘서",
+    "조경·지역시스템공학부": "학과 사이트가 단과대 공지를 그대로 보여 줘서",
+}
 
 # Short names students use. Matching also tries the plain name, so this only needs the
 # short forms that are not part of the full name.
@@ -173,4 +233,20 @@ ABBREVIATIONS: dict[str, str] = {
     "심리": "심리학과",
     "식영": "식품영양학과",
     "국제처": "국제협력본부",
+    "미대": "미술대학",
+    "의대": "의과대학",
+    "치대": "치의학대학원",
+    "치전원": "치의학대학원",
+    "법전원": "법학전문대학원",
+    "행정대학원": "행정대학원",
+    "행대원": "행정대학원",
+    "국제대학원": "국제대학원",
+    "환경대학원": "환경대학원",
+    "환대원": "환경대학원",
+    "융대원": "융합과학기술대학원",
+    "데사대": "데이터사이언스대학원",
+    "농경제": "농경제사회학부",
+    "건축": "건축학과",
+    "아동가족": "아동가족학과",
+    "독교": "독어교육과",
 }
