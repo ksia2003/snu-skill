@@ -1706,6 +1706,23 @@ def sanitize_urls_in_text(text: str) -> str:
     return san
 
 
+_HTTP_URL_PATH_PREFIX_RE = re.compile(r"https?://[^\s\"'<>`?#,;)]+", re.I)
+
+
+def _redact_local_paths_segment(seg: str) -> str:
+    seg = re.sub(
+        r"(?:(?<![A-Za-z0-9+.-])[A-Za-z]:(?:\\|/(?!/))|\\\\)[A-Za-z0-9가-힣._\-\\/\[\]()]+(?: [A-Za-z0-9가-힣._\-\\/\[\]()]+)*",
+        "<local-path>",
+        seg,
+    )
+    seg = re.sub(
+        r"(?<!:)(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
+        "<local-path>",
+        seg,
+    )
+    return seg
+
+
 def _redact_local_paths_in_string(text: str) -> str:
     s = str(text or "")
     for known_p in (
@@ -1717,16 +1734,16 @@ def _redact_local_paths_in_string(text: str) -> str:
         kp = (known_p or "").strip()
         if len(kp) > 3 and kp in s:
             s = s.replace(kp, "<local-path>")
-    s = re.sub(
-        r"(?:(?<![A-Za-z0-9+.-])[A-Za-z]:(?:\\|/(?!/))|\\\\)[A-Za-z0-9가-힣._\-\\/\[\]()]+(?: [A-Za-z0-9가-힣._\-\\/\[\]()]+)*",
-        "<local-path>",
-        s,
-    )
-    s = re.sub(
-        r"(?<!:)(?:/[A-Za-z0-9가-힣._\-\[\]()]+(?: [A-Za-z0-9가-힣._\-\[\]()]+)*){2,}",
-        "<local-path>",
-        s,
-    )
+    out_parts: list[str] = []
+    pos = 0
+    for m in _HTTP_URL_PATH_PREFIX_RE.finditer(s):
+        if m.start() > pos:
+            out_parts.append(_redact_local_paths_segment(s[pos : m.start()]))
+        out_parts.append(m.group(0))
+        pos = m.end()
+    if pos < len(s):
+        out_parts.append(_redact_local_paths_segment(s[pos:]))
+    s = "".join(out_parts)
     return re.sub(r"(?:<local-path>[/\\]?)+", "<local-path>", s)
 
 

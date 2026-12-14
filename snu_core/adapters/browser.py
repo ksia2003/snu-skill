@@ -44,11 +44,18 @@ _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_WS_HANDSHAKE_BYTES = 16_384
 MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024
 _COOKIE_HOST_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+_VALID_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
 
 
 def _is_safe_cookie_host(host: str) -> bool:
     h = (host or "").strip().lstrip(".").lower()
     if not h or h == "localhost" or h.endswith(".localhost") or not _COOKIE_HOST_RE.fullmatch(h):
+        return False
+    labels = h.split(".")
+    if any(not lbl or lbl.startswith("-") or lbl.endswith("-") for lbl in labels):
+        return False
+    # Reject all WHATWG numeric/octal/hex IPv4 forms (`127.1`, `0177.0.0.1`, `0x7f.1`, etc.)
+    if not _VALID_TLD_RE.fullmatch(labels[-1]):
         return False
     try:
         ipaddress.ip_address(h)
@@ -915,8 +922,9 @@ class LocalCDPBrowserAdapter:
                     item["expires"] = exp_num
                 clean_cookies.append(item)
 
+            self._cdp_call("Network.enable")
+            self._cdp_call("Network.clearBrowserCookies")
             if clean_cookies:
-                self._cdp_call("Network.enable")
                 try:
                     self._cdp_call("Network.setCookies", {"cookies": clean_cookies})
                 except security.SecurityPolicyError:
@@ -1260,10 +1268,14 @@ class ServerBrowserAdapter:
                 if _is_core_snu_cookie_domain(dom):
                     core_cmds.append(cmd)
 
+            clear_cmd: list[str] = ["cookies", "clear"]
             if not all_cmds:
-                return True
+                proc_clear = self._run(["cookies", "clear"], timeout=15)
+                return proc_clear.returncode == 0
             proc = self._run(
-                ["batch"], timeout=25, stdin_text=json.dumps(all_cmds, ensure_ascii=False)
+                ["batch"],
+                timeout=25,
+                stdin_text=json.dumps([clear_cmd, *all_cmds], ensure_ascii=False),
             )
             if (
                 proc.returncode == 0
@@ -1273,7 +1285,9 @@ class ServerBrowserAdapter:
                 return True
             if core_cmds:
                 proc_core = self._run(
-                    ["batch"], timeout=25, stdin_text=json.dumps(core_cmds, ensure_ascii=False)
+                    ["batch"],
+                    timeout=25,
+                    stdin_text=json.dumps([clear_cmd, *core_cmds], ensure_ascii=False),
                 )
                 return (
                     proc_core.returncode == 0

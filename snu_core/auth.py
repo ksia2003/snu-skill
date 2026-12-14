@@ -200,23 +200,51 @@ def _is_interactive_nsso_login_page(browser: Any, cur_url: str, *, nsso_ticks: i
             )
             if has_prompt is True:
                 return True
+        except security.SecurityPolicyError:
+            raise
         except Exception:
             pass
         return False
     return True
 
 
+def _is_verified_same_snu_account(
+    primo_payload: dict[str, Any], etl_profile: dict[str, Any]
+) -> bool:
+    """Return True only when an existing valid Primo JWT and refreshed eTL profile belong to the same user."""
+    if not isinstance(primo_payload, dict) or not isinstance(etl_profile, dict):
+        return False
+    p_uid = str(primo_payload.get("user") or "").strip()
+    p_name = str(primo_payload.get("userName") or "").strip()
+    e_name = str(etl_profile.get("name") or "").strip()
+    if not p_uid or p_uid.lower() == "guest" or not p_name or not e_name:
+        return False
+
+    etl_ids = [
+        str(etl_profile.get(k) or "").strip()
+        for k in ("sis_user_id", "login_id", "integration_id")
+        if str(etl_profile.get(k) or "").strip()
+    ]
+    if etl_ids:
+        if p_uid not in etl_ids:
+            return False
+    return p_name == e_name or e_name.startswith(f"{p_name} (") or e_name.startswith(f"{p_name}(")
+
+
 def refresh_user_jwt(*, state_file: Path | None = None) -> str:
     source_state = state_file if state_file is not None else paths.browser_state_file()
-    if state_file is not None and not state_file.exists():
-        raise AuthRequiredError("브라우저 로그인 후보 세션 파일이 존재하지 않아.")
+    if not source_state.exists():
+        raise AuthRequiredError(
+            "서울대 통합 로그인 세션이 없거나 만료됐어. "
+            "`snu auth login` 명령(또는 `auth_login` 도구)으로 브라우저 로그인을 진행해 줘."
+        )
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         wait_fn = getattr(browser, "wait", time.sleep)
         try:
             loaded = browser.load_state(source_state)
-            if state_file is not None and not loaded:
-                raise AuthRequiredError("브라우저 로그인 후보 세션을 불러오지 못했어.")
+            if not loaded:
+                raise AuthRequiredError("저장된 브라우저 로그인 세션을 복원하지 못했어. `snu auth login`으로 다시 로그인해 줘.")
             browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
 
             clicked_sso = False
@@ -562,7 +590,10 @@ def verify_etl_cookie_opener(opener: urllib.request.OpenerDirector) -> dict[str,
 
 
 def _verify_and_persist_browser_etl_session(
-    browser: Any, *, invalidate_primo_jwt: bool = True
+    browser: Any,
+    *,
+    invalidate_primo_jwt: bool = True,
+    preserve_primo_if_same_user: bool = False,
 ) -> dict[str, Any] | None:
     """Save browser cookies to a private temp file, verify live on `myetl.snu.ac.kr`, then commit atomically."""
     data_dir = paths.get_data_dir()
@@ -577,7 +608,17 @@ def _verify_and_persist_browser_etl_session(
         )
         if profile is None:
             return None
-        if not paths.commit_etl_browser_state(tmp_path, invalidate_primo_jwt=invalidate_primo_jwt):
+        effective_invalidate = invalidate_primo_jwt
+        if preserve_primo_if_same_user:
+            cached_primo = paths.read_private_json(paths.auth_file()) or {}
+            primo_tok = cached_primo.get("jwt")
+            primo_payload = (
+                decode_jwt_payload(primo_tok)
+                if isinstance(primo_tok, str) and is_jwt_valid(primo_tok, require_user=True)
+                else {}
+            )
+            effective_invalidate = not _is_verified_same_snu_account(primo_payload, profile)
+        if not paths.commit_etl_browser_state(tmp_path, invalidate_primo_jwt=effective_invalidate):
             return None
         return {"userName": profile.get("name"), "userId": profile.get("id")}
     finally:
@@ -586,7 +627,8 @@ def _verify_and_persist_browser_etl_session(
 
 def refresh_etl_session() -> dict[str, Any]:
     """Refresh `myetl.snu.ac.kr` Canvas session cookies using saved SNU SSO cookies in headless browser."""
-    if not paths.browser_state_file().exists():
+    state_fp = paths.browser_state_file()
+    if not state_fp.exists():
         raise AuthRequiredError(
             "서울대 eTL 인증 정보가 없어. "
             "`snu auth login --url https://myetl.snu.ac.kr`로 로그인하거나 `snu auth etl-token`으로 액세스 토큰을 등록해 줘."
@@ -595,7 +637,11 @@ def refresh_etl_session() -> dict[str, Any]:
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         wait_fn = getattr(browser, "wait", time.sleep)
         try:
-            browser.load_state(paths.browser_state_file())
+            if not browser.load_state(state_fp):
+                raise AuthRequiredError(
+                    "저장된 서울대 브라우저 쿠키 세션을 복원하지 못했어. "
+                    "`snu auth login --url https://myetl.snu.ac.kr` 또는 `snu auth etl-token`을 사용해 줘."
+                )
             browser.open_url(f"{MYETL_HOST}/", wait_sec=3.0)
             nsso_ticks = 0
             for _ in range(12):
@@ -625,7 +671,9 @@ def refresh_etl_session() -> dict[str, Any]:
                     and not (parsed_cur.path or "").startswith("/login")
                 ):
                     verified = _verify_and_persist_browser_etl_session(
-                        browser, invalidate_primo_jwt=False
+                        browser,
+                        invalidate_primo_jwt=True,
+                        preserve_primo_if_same_user=True,
                     )
                     if verified is not None:
                         return verified

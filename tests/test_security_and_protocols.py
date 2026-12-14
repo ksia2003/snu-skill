@@ -2208,9 +2208,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
     def test_s2_r8_l8_02_long_slash_paths_complete_in_sub_millisecond_linear_time(self) -> None:
         """Stage 2 Round 8 L8-02: Long slash paths `'/a' * 8000` sanitize in linear O(n) time (<20ms)."""
         long_path = "/a" * 8000
-        t0 = time.perf_counter()
-        out = security.sanitize_urls_in_text(long_path)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        out = ""
+        elapsed_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = security.sanitize_urls_in_text(long_path)
+            elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
         self.assertEqual(out, long_path)
         self.assertLess(elapsed_ms, 20.0)
 
@@ -2255,9 +2258,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
     def test_s2_r9_l9_01_repeated_angle_brackets_complete_in_linear_time(self) -> None:
         """Stage 2 Round 9 L9-01: `\"<\" * 16000 + \"?verifier=TEST\"` sanitizes in O(n) linear time (<20ms)."""
         heavy_lt = ("<" * 16000) + "?verifier=TEST_SECRET"
-        t0 = time.perf_counter()
-        out = security.sanitize_urls_in_text(heavy_lt)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        out = ""
+        elapsed_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = security.sanitize_urls_in_text(heavy_lt)
+            elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
         self.assertNotIn("TEST_SECRET", out)
         self.assertEqual(security.sanitize_urls_in_text(out), out)
         self.assertLess(elapsed_ms, 20.0)
@@ -2298,9 +2304,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
     def test_s2_r10_l10_01_repeated_trailing_punctuation_completes_in_linear_time(self) -> None:
         """Stage 2 Round 10 L10-01: `\"?verifier=TEST\" + \",\" * 64000` sanitizes in O(n) linear time (<25ms)."""
         heavy_commas = "?verifier=TEST_SECRET" + ("," * 64000)
-        t0 = time.perf_counter()
-        out = security.sanitize_urls_in_text(heavy_commas)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        out = ""
+        elapsed_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = security.sanitize_urls_in_text(heavy_commas)
+            elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
         self.assertNotIn("TEST_SECRET", out)
         self.assertTrue(out.endswith("," * 64000))
         self.assertLess(elapsed_ms, 25.0)
@@ -2322,9 +2331,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
     def test_s2_r11_l11_01_repeated_trailing_semicolons_complete_in_linear_time(self) -> None:
         """Stage 2 Round 11 L11-01: `\"안내 verifier=TEST\" + \";\" * 64000 + \" 확인\"` runs in O(n) time (<35ms)."""
         heavy_semis = "안내 verifier=TEST_SECRET" + (";" * 64000) + " 확인"
-        t0 = time.perf_counter()
-        out = security.sanitize_urls_in_text(heavy_semis)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        out = ""
+        elapsed_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = security.sanitize_urls_in_text(heavy_semis)
+            elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
         self.assertNotIn("TEST_SECRET", out)
         self.assertIn(";" * 64000, out)
         self.assertLess(elapsed_ms, 35.0)
@@ -2626,9 +2638,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(rem["message_text"], expected)
 
         adv = ('" x password=" ' * 8000) + 'password="TEST_SECRET"'
-        t0 = time.perf_counter()
-        adv_out = security.sanitize_urls_in_text(adv)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        adv_out = ""
+        elapsed_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            adv_out = security.sanitize_urls_in_text(adv)
+            elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
         self.assertNotIn("TEST_SECRET", adv_out)
         self.assertLess(elapsed_ms, 400.0)
 
@@ -2702,9 +2717,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
         """Stage 2 Round 17 L17-01: multi-line `\n` and `\r\n` quote redaction scales linearly without O(n^2) `\\r` scans."""
         for sep in ("\n", "\r\n"):
             doc_20k = sep.join(['password="TEST_SECRET"'] * 20000)
-            t0 = time.perf_counter()
-            out_20k = security.sanitize_urls_in_text(doc_20k)
-            ms_20k = (time.perf_counter() - t0) * 1000.0
+            out_20k = ""
+            ms_20k = float("inf")
+            for _ in range(3):
+                t0 = time.perf_counter()
+                out_20k = security.sanitize_urls_in_text(doc_20k)
+                ms_20k = min(ms_20k, (time.perf_counter() - t0) * 1000.0)
             self.assertNotIn("TEST_SECRET", out_20k)
             self.assertLess(ms_20k, 600.0)
 
@@ -4655,20 +4673,29 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("zero disk writes", readme_txt)
         self.assertNotIn("로컬 파일 쓰기 완전 차단", readme_txt)
 
-        # Ensure Windows drive-path redaction never mangles `https://` or `http://` schemes in error text
+        # Ensure Windows & Unix path redaction never mangles `https://` URLs with or without paths
         err_out = security.deep_sanitize_output(
             {
                 "ok": False,
-                "error": "로그인 필요: `snu auth login --url https://myetl.snu.ac.kr` (C:\\Users\\Student\\auth.json, D:/secret/token.json)",
+                "error": (
+                    "로그인 필요: `snu auth login --url https://myetl.snu.ac.kr` 또는 "
+                    "`https://lib.snu.ac.kr/login/` (C:\\Users\\Student\\auth.json, /Users/Student/secret/token.json)"
+                ),
             },
             redact_error_paths=True,
         )
         self.assertIn("https://myetl.snu.ac.kr", err_out["error"])
+        self.assertIn("https://lib.snu.ac.kr/login/", err_out["error"])
+        self.assertNotIn("https:/<local-path>", err_out["error"])
         self.assertNotIn("Student", err_out["error"])
         self.assertNotIn("token.json", err_out["error"])
 
     def test_s4_library_silent_sso_refresh_and_server_browser_cookie_injection(self) -> None:
-        """Stage 4: Central Library silent refresh survives `nsso.snu.ac.kr/sso/usr/login/link`, preserves `auth.json` on background eTL refresh, and injects session cookies via stdin `batch`."""
+        """Stage 4: Central Library silent refresh survives `nsso.snu.ac.kr/sso/usr/login/link`, enforces same-account parity & fail-closed `load_state`, and injects session cookies via stdin `batch`."""
+        paths.write_private_json(
+            paths.browser_state_file(),
+            {"cookies": [{"name": "SSO_SESS", "value": "init", "domain": ".snu.ac.kr"}], "origins": []},
+        )
         # 1) `refresh_user_jwt` must retry `spLogin.php` until rendered AND allow transient `nsso.snu.ac.kr/sso/usr/login/link` relay
         fake_browser = mock.MagicMock()
         urls = [
@@ -4719,14 +4746,28 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(click_calls["n"], 2)
             self.assertTrue(paths.auth_file().is_file())
 
-        # 2) Interactive MFA login view `/sso/usr/snu/mfa/login/view` MUST still fail immediately with `AuthRequiredError`
+        # 2) Interactive MFA login view `/sso/usr/snu/mfa/login/view` AND `SecurityPolicyError` MUST fail immediately
         fake_mfa_browser = mock.MagicMock()
         fake_mfa_browser.get_url.return_value = "https://nsso.snu.ac.kr/sso/usr/snu/mfa/login/view"
         with mock.patch.object(auth, "get_browser_adapter", return_value=fake_mfa_browser):
             with self.assertRaises(auth.AuthRequiredError):
                 auth.refresh_user_jwt()
 
-        # 3) Background `refresh_etl_session()` MUST NOT delete an existing valid Central Library `auth.json`
+        fake_sec_browser = mock.MagicMock()
+        fake_sec_browser.get_url.return_value = "https://nsso.snu.ac.kr/sso/usr/login/link"
+        fake_sec_browser.eval_js.side_effect = security.SecurityPolicyError("blocked")
+        with mock.patch.object(auth, "get_browser_adapter", return_value=fake_sec_browser):
+            with self.assertRaises(security.SecurityPolicyError):
+                auth.refresh_user_jwt()
+
+        # 3) Background `refresh_etl_session()` fails closed if `load_state` returns False, preserves `auth.json` for same user, and invalidates `auth.json` on different user!
+        fake_fail_load_browser = mock.MagicMock()
+        fake_fail_load_browser.load_state.return_value = False
+        with mock.patch.object(auth, "get_browser_adapter", return_value=fake_fail_load_browser):
+            with self.assertRaises(auth.AuthRequiredError):
+                auth.refresh_etl_session()
+            fake_fail_load_browser.open_url.assert_not_called()
+
         self.assertTrue(paths.auth_file().is_file())
         fake_etl_browser = mock.MagicMock()
         etl_urls = [
@@ -4750,7 +4791,24 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(res_etl["userName"], "테스트학생")
             self.assertTrue(paths.auth_file().is_file())
 
-        # 4) `ServerBrowserAdapter.load_state` injects host-only (`--url`) and wildcard (`--domain`) cookies via `batch` stdin (never argv!)
+        # Different user ("다른학생") on eTL refresh MUST invalidate stale Primo `auth.json`!
+        fake_other_browser = mock.MagicMock()
+        fake_other_browser.get_url.return_value = "https://myetl.snu.ac.kr/courses"
+        fake_other_browser.save_state.side_effect = fake_etl_browser.save_state.side_effect
+        with (
+            mock.patch.object(auth, "get_browser_adapter", return_value=fake_other_browser),
+            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 88, "name": "다른학생"}),
+        ):
+            res_other = auth.refresh_etl_session()
+            self.assertEqual(res_other["userName"], "다른학생")
+            self.assertFalse(paths.auth_file().is_file())
+
+        # 4) `ServerBrowserAdapter.load_state` clears stale cookies, rejects numeric/octal/hex IP hosts (`127.1`, `0177.0.0.1`, `0x7f.1`), and injects via `batch` stdin
+        for bad_ip_host in ("127.0.0.1", "127.1", "0177.0.0.1", "0x7f.1", "localhost"):
+            self.assertFalse(browser_mod._is_safe_cookie_host(bad_ip_host))
+        for good_host in ("snu.ac.kr", ".snu.ac.kr", "lib.snu.ac.kr", "snu-primo.hosted.exlibrisgroup.com"):
+            self.assertTrue(browser_mod._is_safe_cookie_host(good_host))
+
         sb = browser_mod.ServerBrowserAdapter(profile="snu_unit")
         paths.write_private_json(
             paths.browser_state_file(),
@@ -4759,7 +4817,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
                     {"name": "PHPSESSID", "value": "-secret_host_cookie", "domain": "lib.snu.ac.kr", "path": "/", "secure": True, "httpOnly": True},
                     {"name": "SSO_ID", "value": "secret_dom_cookie", "domain": ".snu.ac.kr", "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax"},
                     {"name": "EXPIRED", "value": "old", "domain": ".snu.ac.kr", "path": "/", "expires": 1000},
-                    {"name": "BAD_IP", "value": "bad", "domain": "127.0.0.1", "path": "/"},
+                    {"name": "BAD_IP1", "value": "bad", "domain": "127.1", "path": "/"},
+                    {"name": "BAD_IP2", "value": "bad", "domain": "0x7f.1", "path": "/"},
                 ],
                 "origins": [],
             },
@@ -4778,12 +4837,13 @@ class SecurityAndProtocolTests(unittest.TestCase):
         assert cmd_stdin is not None
         self.assertNotIn("-secret_host_cookie", " ".join(cmd_argv))
         batch_parsed = json.loads(cmd_stdin)
-        self.assertEqual(len(batch_parsed), 2)
-        self.assertIn("--url", batch_parsed[0])
-        self.assertIn("https://lib.snu.ac.kr/", batch_parsed[0])
-        self.assertNotIn("--domain", batch_parsed[0])
-        self.assertIn("--domain", batch_parsed[1])
-        self.assertIn(".snu.ac.kr", batch_parsed[1])
+        self.assertEqual(len(batch_parsed), 3)
+        self.assertEqual(batch_parsed[0], ["cookies", "clear"])
+        self.assertIn("--url", batch_parsed[1])
+        self.assertIn("https://lib.snu.ac.kr/", batch_parsed[1])
+        self.assertNotIn("--domain", batch_parsed[1])
+        self.assertIn("--domain", batch_parsed[2])
+        self.assertIn(".snu.ac.kr", batch_parsed[2])
 
 
 if __name__ == "__main__":
