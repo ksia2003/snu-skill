@@ -21,5 +21,34 @@ class SugangCleanLineTests(unittest.TestCase):
         self.assertEqual(sugang._clean_line("A~F&lt;br&gt;(S/U)"), "A~F (S/U)")
 
 
+
+class EtlDisplayRegressionTests(unittest.TestCase):
+    def test_courses_grouped_by_term_with_honest_label(self):
+        import contextlib, io
+        from snu_core import cli
+        d = {"state": "active", "count": 3, "courses": [
+            {"name": "A", "course_id": 1, "term": "2026년 1학기", "teachers": ["X"]},
+            {"name": "B", "course_id": 2, "term": "2026년 1학기"},
+            {"name": "C", "course_id": 3, "term": "2022년 2학기"},
+        ]}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli._fmt_etl_courses(d)
+        out = buf.getvalue()
+        self.assertIn("지난 학기 포함", out)
+        self.assertEqual(out.count("■ 2026년 1학기"), 1)
+        self.assertIn("■ 2022년 2학기", out)
+        self.assertIn("3. C (ID: 3)", out)
+
+    def test_upcoming_names_skipped_courses(self):
+        from snu_core import cli
+        lines = cli._skipped_course_lines({
+            "skipped_courses": [{"course_id": 5, "name": "막힌 과목", "reason": "restricted"}],
+            "unchecked_courses": [{"course_id": 6, "name": "옛 과목", "reason": "course_cap"}],
+        })
+        self.assertEqual(len(lines), 2)
+        self.assertIn("막힌 과목 (ID: 5, 접근 제한)", lines[0])
+        self.assertIn("옛 과목 (ID: 6, 조회 과목 수 상한)", lines[1])
+
 if __name__ == "__main__":
     unittest.main()

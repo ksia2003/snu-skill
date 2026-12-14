@@ -50,6 +50,45 @@ def _pcal_month_heading(calendar_year: Any, month_label: str) -> str:
     return f"{calendar_year}년 {label}"
 
 
+_COURSE_STATE_LABELS = {
+    "active": "eTL 활성 등록, 지난 학기 포함",
+    "completed": "종료된 과목",
+    "all": "전체",
+}
+
+_SKIP_REASON_LABELS = {
+    "restricted": "접근 제한",
+    "course_cap": "조회 과목 수 상한",
+}
+
+
+def _fmt_etl_courses(d: dict[str, Any]) -> None:
+    """eTL 과목 목록. 학교 eTL은 지난 학기 과목도 'active'로 남겨 두므로 학기별로 묶어 보여 준다."""
+    state = d.get("state", "")
+    label = _COURSE_STATE_LABELS.get(state, state)
+    print(f"[내 eTL 수강 과목 ({label})] 총 {d['count']}과목")
+    cur_term: Any = object()
+    for i, c in enumerate(d["courses"], 1):
+        term = c.get("term") or "학기 정보 없음"
+        if term != cur_term:
+            print(f"■ {term}")
+            cur_term = term
+        print(
+            f"{i}. {c['name']} (ID: {c['course_id']}"
+            + (f", 교수: {', '.join(c['teachers'])}" if c.get("teachers") else "")
+            + ")"
+        )
+
+
+def _skipped_course_lines(d: dict[str, Any]) -> list[str]:
+    """마감 조회에서 빠진 과목을 이름과 이유로 보여 준다."""
+    lines = []
+    for c in [*(d.get("skipped_courses") or []), *(d.get("unchecked_courses") or [])]:
+        reason = _SKIP_REASON_LABELS.get(c.get("reason", ""), c.get("reason", ""))
+        lines.append(f"    - {c.get('name', '')} (ID: {c.get('course_id', '')}, {reason})")
+    return lines
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="snu", description="서울대학교(SNU) 범용 AI 스킬·MCP·웹 커넥터 도구")
     top = p.add_subparsers(dest="module", required=True)
@@ -642,18 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
         func=lambda a: _emit(
             etl.etl_courses(state=a.state, query=a.query, limit=a.limit),
             a.json,
-            lambda d: (
-                print(f"[내 eTL 수강 과목 ({d['state']})] 총 {d['count']}과목"),
-                *[
-                    print(
-                        f"{i}. {c['name']} (ID: {c['course_id']}"
-                        + (f", 학기: {c['term']}" if c.get("term") else "")
-                        + (f", 교수: {', '.join(c['teachers'])}" if c.get("teachers") else "")
-                        + ")"
-                    )
-                    for i, c in enumerate(d["courses"], 1)
-                ],
-            ),
+            _fmt_etl_courses,
         )
     )
 
@@ -672,6 +700,8 @@ def build_parser() -> argparse.ArgumentParser:
                 f"  [주의] 일부 과목 또는 항목이 접근 제한·조회 상한으로 생략됐어(제외 과목 {skipped_n}개). "
                 "특정 과목은 `--course`로 직접 확인해 줘."
             )
+            for line in _skipped_course_lines(d):
+                print(line)
         if not d["items"]:
             if d.get("partial") or d.get("truncated"):
                 print("조회된 범위 내에서는 미제출 마감 일정이 없어(생략된 과목은 개별 조회 권장).")
