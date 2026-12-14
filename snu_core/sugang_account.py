@@ -40,7 +40,9 @@ from .mysnu import _sso_fingerprint
 SUGANG_ORIGIN = "https://sugang.snu.ac.kr"
 SUGANG_HOST = "sugang.snu.ac.kr"
 SUGANG_MAIN = f"{SUGANG_ORIGIN}/sugang/co/co010.action"
-SSO_LOGIN_URL = f"https://sso.snu.ac.kr/snu/ssologin.jsp?si_redirect_address={SUGANG_MAIN}"
+# The site's own login button posts its form to /SSOService.do, which relays to nsso.snu.ac.kr and back.
+SSO_LOGIN_URL = f"{SUGANG_ORIGIN}/SSOService.do"
+_SSO_RELAY_PATH = "/SSOService.do"
 SESSION_PROBE_PATH = "/sugang/cc/cc210.action"
 SESSION_RENEW_PATH = "/sugang/session/sessionRenewal.action"
 SECURITY_IMAGE_PATH = "/sugang/ca/number.action"
@@ -98,7 +100,7 @@ def _wait_for_sugang(browser: Any, *, ticks: int = 25) -> str:
                 raise auth.AuthRequiredError(RELOGIN_MESSAGE)
             wait_fn(1.0)
             continue
-        if parsed.scheme == "https" and host == SUGANG_HOST:
+        if parsed.scheme == "https" and host == SUGANG_HOST and sso_ticks and parsed.path != _SSO_RELAY_PATH:
             return cur
         wait_fn(1.0)
     raise auth.AuthRequiredError(RELOGIN_MESSAGE)

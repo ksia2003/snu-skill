@@ -450,10 +450,16 @@ class ClientTest(_TmpData):
         with mock.patch.object(auth, "_is_interactive_nsso_login_page", return_value=True):
             with self.assertRaises(auth.AuthRequiredError):
                 sugang_account._wait_for_sugang(Browser(["https://nsso.snu.ac.kr/sso/login"]))
-        url = sugang_account._wait_for_sugang(
-            Browser(["https://sso.snu.ac.kr/snu/ssologin.jsp", "https://sugang.snu.ac.kr/sugang/co/co010.action"])
-        )
-        self.assertTrue(url.startswith("https://sugang.snu.ac.kr/"))
+        with mock.patch.object(auth, "_is_interactive_nsso_login_page", return_value=False):
+            url = sugang_account._wait_for_sugang(
+                Browser(["https://sugang.snu.ac.kr/SSOService.do", "https://nsso.snu.ac.kr/sso/usr/login/link",
+                         "https://sugang.snu.ac.kr/sugang/co/co010.action"])
+            )
+            self.assertEqual(url, "https://sugang.snu.ac.kr/sugang/co/co010.action")
+            # Still on the site's own relay page: not logged in yet.
+            with self.assertRaises(auth.AuthRequiredError):
+                sugang_account._wait_for_sugang(Browser(["https://sugang.snu.ac.kr/SSOService.do"]), ticks=3)
+        self.assertEqual(sugang_account.SSO_LOGIN_URL, "https://sugang.snu.ac.kr/SSOService.do")
 
 
 class ToolsTest(unittest.TestCase):

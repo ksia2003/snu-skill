@@ -30,6 +30,7 @@
 - **Campus Notices (`snu portal notices`)**: Dates from all three boards are shown as `YYYY-MM-DD`, and the combined (`all`) list is sorted newest first, so months-old pinned course-registration posts no longer sit above today's notices.
 
 ### Fixed
+- **Course Registration Login (`snu sugang my` / `act`)**: The registration site session now opens through the site's own login relay (`/SSOService.do` → nsso.snu.ac.kr), as its login button does; the old SSO address no longer resolves.
 - **SHINE File Upload (`snu_core/mysnu.py`)**: The SHINE client can now send multipart file uploads with the same session retry as its JSON calls, for application attachments.
 - **Academic Calendar Future Year (`snu portal calendar --year`)**: Asking for a year the school site has not published yet now says so plainly (and that the current year already covers the next January–February) instead of a "blocked redirect" security error.
 - **Course Search Listing**: Sections with no teacher or no class time yet show "담당 미정" and "수업시간: 미정 (수강편람에 아직 없음)" instead of a bare credit count or nothing.
