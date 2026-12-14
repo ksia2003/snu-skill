@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, certificates, dept_notices, etl, etl_acts, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, scholarship, security, student_status, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, career, certificates, dept_notices, dorm, etl, etl_acts, extracurricular, facility, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, scholarship, security, sports, student_status, sugang, sugang_account, sugang_plan, tuition
 
 
 def _ensure_utf8_streams() -> None:
@@ -96,6 +96,1347 @@ def _skipped_course_lines(d: dict[str, Any]) -> list[str]:
         reason = _SKIP_REASON_LABELS.get(c.get("reason", ""), c.get("reason", ""))
         lines.append(f"    - {c.get('name', '')} (ID: {c.get('course_id', '')}, {reason})")
     return lines
+
+
+# ---- stage 9: extracurricular ----
+def _extra_answers(a: argparse.Namespace) -> dict[str, Any]:
+    """--answers-json '{...}' plus repeated --answer KEY=VALUE (the same key twice makes a list, for CHECK)."""
+    out: dict[str, Any] = {}
+    if getattr(a, "answers_json", ""):
+        raw = a.answers_json
+        if raw.startswith("@"):
+            with open(raw[1:], encoding="utf-8") as fh:
+                raw = fh.read()
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise security.InputValidationError("--answers-json이 올바른 JSON이 아니야.") from None
+        if not isinstance(data, dict):
+            raise security.InputValidationError("--answers-json은 {질문: 답} 객체여야 해.")
+        out.update(data)
+    for item in getattr(a, "answer", None) or []:
+        key, sep, val = item.partition("=")
+        if not sep:
+            raise security.InputValidationError("--answer는 질문=답 모양이야 (예: --answer 0=가능).")
+        key = key.strip()
+        if key in out:
+            prev = out[key]
+            out[key] = (prev if isinstance(prev, list) else [prev]) + [val]
+        else:
+            out[key] = val
+    return out
+
+
+def _fmt_extra_period(p: Any) -> str:
+    if not isinstance(p, dict) or not (p.get("start") or p.get("end")):
+        return "-"
+    return f"{p.get('start', '')} ~ {p.get('end', '')}"
+
+
+def _fmt_extra_programs(d: dict[str, Any]) -> None:
+    print(f"비교과 프로그램 {d['page']}/{d['last_page']}쪽 ({d['count']}개)")
+    if d.get("default_status_note"):
+        print(f"  ({d['default_status_note']})")
+    for p in d["programs"]:
+        cnt = f"신청 {p.get('applied')}" + (f"/{p['capacity']}" if p.get("capacity") else " (정원 없음)") + (f", 대기 {p['waitlist']}" if p.get("waitlist") else "")
+        print(f"- [{p['status']}{' ' + p['d_day'] if p.get('d_day') else ''}] {p['title']} ({p['id']})")
+        print(f"    {p.get('department', '')} | {p.get('category', '')} | {cnt}")
+        print(f"    신청 {_fmt_extra_period(p.get('apply_period'))} | 활동 {_fmt_extra_period(p.get('activity_period'))}")
+
+
+def _fmt_extra_codes(d: dict[str, Any]) -> None:
+    for k, v in d.items():
+        if k == "ok":
+            continue
+        print(f"{k}: " + ", ".join(f"{c}={n}" for c, n in v.items()))
+
+
+def _fmt_extra_program(d: dict[str, Any]) -> None:
+    print(f"{d['title']} ({d['id']})")
+    print(f"  신청 {_fmt_extra_period(d.get('apply_period'))} | 활동 {_fmt_extra_period(d.get('activity_period'))}")
+    print(f"  인원: 신청 {d.get('applied')} / 정원 {d.get('capacity') or '-'} | 선정: {d.get('selection_method') or '-'} | 수료증: {d.get('certificate') or '-'}")
+    el = d.get("eligibility") or {}
+    if el:
+        print("  대상: " + " | ".join(f"{k} {', '.join(v) if isinstance(v, list) else v}" for k, v in el.items() if v))
+    if d.get("competencies"):
+        print(f"  역량: {', '.join(d['competencies'])}")
+    print(f"  운영: {d.get('department', '')} {d.get('year', '')} {d.get('term', '')} | 문의: {d.get('contact_phone', '')} {d.get('contact_email', '')}")
+    print(f"  신청 상태: {(d.get('apply') or {}).get('state', '')}")
+    for s in d.get("sessions") or []:
+        print(f"  [{s['no']}회] {s['name']} | {s['place']} | {_fmt_extra_period(s.get('period'))} | {s['instructor']}")
+    for f in d.get("attachments") or []:
+        print(f"  첨부: {f['name']} {f['url']}")
+    if d.get("content"):
+        print()
+        print(d["content"][:3000])
+
+
+def _fmt_extra_notices(d: dict[str, Any]) -> None:
+    print(f"비교과 {d['board_name']} {d['page']}/{d['last_page']}쪽")
+    for p in d["posts"]:
+        extra = (" [첨부]" if p.get("has_attachment") else "") + (f" [댓글 {p['comments']}]" if p.get("comments") else "")
+        cat = f"[{p['category']}] " if p.get("category") else ""
+        print(f"- {p['date']} {cat}{p['title']}{extra} (id {p['id']}, {p.get('author', '')}, 조회 {p.get('views')})")
+
+
+def _fmt_extra_notice(d: dict[str, Any]) -> None:
+    print(f"{d['title']} | {d.get('author', '')} | {d.get('date', '')}")
+    print()
+    print(d.get("body", ""))
+    for f in d.get("attachments") or []:
+        print(f"  첨부: {f['name']} {f['url']}")
+
+
+def _fmt_extra_deadlines(d: dict[str, Any]) -> None:
+    if d["view"] == "week":
+        for day in d["days"]:
+            print(f"{day['date']} ({day['d_day']})" + ("" if day["events"] else " 없음"))
+            for e in day["events"]:
+                print(f"  [{e['kind']}] {e['title']} ({e['id']})")
+    else:
+        print(f"{d['month']} 신청 시작·마감 {d['count']}건")
+        for e in d["events"]:
+            print(f"  {e['date']} [{e['kind']}] {e['title']}")
+
+
+def _fmt_extra_summary(d: dict[str, Any]) -> None:
+    print(f"비교과 {d.get('programs')}건 | 튜터링 {d.get('tutoring')}건 | 학생자율교육 {d.get('self_directed')}건 | 상담 {d.get('counselling')}건")
+    print(f"안 읽은 알림 {d.get('unread_alerts')} | 관심 프로그램 {d.get('scraps')}")
+
+
+def _fmt_extra_history(d: dict[str, Any]) -> None:
+    print(f"내 비교과 신청내역 {d['page']}/{d['last_page']}쪽 ({d['count']}건)")
+    for p in d["programs"]:
+        print(f"- [{p.get('status', '')}] {p.get('title', '')} ({p.get('id', '-')}) 신청 {p.get('applied_on', '')}")
+        print(f"    활동 {_fmt_extra_period(p.get('activity_period'))} | 활동시간 {p.get('activity_hours', '-')} | 수료증 {p.get('certificate', '-')}")
+        if p.get("actions"):
+            print(f"    할 수 있는 것: {', '.join(p['actions'])}")
+
+
+def _fmt_extra_table(d: dict[str, Any]) -> None:
+    print(f"{d['title']} {d['page']}/{d['last_page']}쪽 ({d['count']}건)")
+    for r in d["rows"]:
+        print("- " + " | ".join(f"{k} {v}" for k, v in r.items() if v not in ("", None)))
+    if d.get("rule"):
+        print(f"  {d['rule']}")
+
+
+def _fmt_extra_form(d: dict[str, Any]) -> None:
+    print(f"{d.get('title', '')} ({d.get('id', '')}) 신청 {_fmt_extra_period(d.get('apply_period'))} | 신청 {d.get('applied')}/{d.get('capacity') or '-'}")
+    if d.get("message"):
+        print(f"  {d['message']}")
+    for q in d.get("questions") or []:
+        req = "필수" if q.get("required") else "선택"
+        lim = f", {q['max_bytes']}바이트" if q.get("max_bytes") else ""
+        cond = f" (질문 {q['shown_only_if']['question_index']}에서 {','.join(q['shown_only_if']['option_ids'])} 고를 때만)" if q.get("shown_only_if") else ""
+        print(f"[{q['index']}] ({q['type']}, {req}{lim}){cond} {q['question']}")
+        for o in q.get("options") or []:
+            print(f"      {o['id']} = {o['label']}")
+    for c in d.get("consents") or []:
+        print(f"동의 [{c['id']}] {'필수' if c['required'] else '선택'}: {c['title']}")
+    for n in d.get("ai_notices") or []:
+        print(f"안내: {n}")
+    for p in d.get("problems") or []:
+        print(f"  - {p if isinstance(p, str) else p.get('message')}")
+
+
+def _fmt_extra_act(d: dict[str, Any]) -> None:
+    head = {
+        "preview": "[미리 보기, 아직 안 보냄]", "not_ready": "[아직 못 보냄]", "needs_confirmation": "[학생 확인 필요, 안 보냄]",
+        "applied": "[신청됨]", "cancelled": "[취소됨]", "booked": "[예약됨]", "done": "[완료]", "full": "[정원 마감]",
+        "refused": "[거절됨]", "taken": "[이미 예약된 시간]", "no_change": "[바꿀 것 없음]", "unclear": "[확인 필요]",
+    }.get(d.get("status", ""), "")
+    what = d.get("title") or " ".join(x for x in (d.get("kind", ""), d.get("date", ""), d.get("time", ""), d.get("counsellor", "")) if x) or d.get("booking_id", "")
+    print(f"{head} {d.get('action', '')} {what}")
+    for p in d.get("problems") or []:
+        print(f"  - {p}")
+    for c in d.get("consents") or []:
+        print(f"  확인 항목 [{c['id']}] {c.get('title') or c.get('statement')}")
+    if d.get("missing_confirmations"):
+        print(f"  --confirm으로 넘길 id: {', '.join(d['missing_confirmations'])}")
+    for w in d.get("warnings") or []:
+        print(f"  주의: {w}")
+    if d.get("warning"):
+        print(f"  주의: {d['warning']}")
+    if d.get("notice"):
+        print(f"  공지: {d['notice'][:1500]}")
+    for n in d.get("ai_notices") or []:
+        print(f"  안내: {n}")
+    ws = d.get("would_send")
+    if ws and d.get("status") in ("preview", "needs_confirmation"):
+        print(f"  보낼 곳: {ws['method']} {ws['url']}")
+        for k, v in ws["form"]:
+            if k.endswith(".childVal") or k == "oriReq":
+                continue
+            print(f"    {k} = {v[:200]}")
+    if d.get("message"):
+        print(f"  {d['message']}")
+
+
+def _add_extra_parser(top: Any) -> None:
+    p_ex = top.add_parser("extra", help="서울대 비교과(extra.snu.ac.kr) 프로그램 검색·상세·신청·취소·스크랩·상담 예약")
+    ex_sub = p_ex.add_subparsers(dest="extra_action", required=True)
+
+    e = ex_sub.add_parser("programs", help="프로그램 목록·검색 (로그인 불필요)")
+    e.add_argument("--status", action="append", default=None, help="open|closing|closed|waiting|all (여러 번)")
+    e.add_argument("--category", action="append", default=None)
+    e.add_argument("--competency", action="append", default=None)
+    e.add_argument("--keyword", default="")
+    e.add_argument("--exclude", default="")
+    e.add_argument("--hashtag", action="append", default=None)
+    e.add_argument("--period", default="")
+    e.add_argument("--from", dest="date_from", default="")
+    e.add_argument("--to", dest="date_to", default="")
+    e.add_argument("--date-basis", default="")
+    e.add_argument("--campus", action="append", default=None)
+    e.add_argument("--target", action="append", default=None)
+    e.add_argument("--enrollment", action="append", default=None)
+    e.add_argument("--grade", action="append", default=None)
+    e.add_argument("--degree", action="append", default=None)
+    e.add_argument("--department", default="")
+    e.add_argument("--sort", default="latest", choices=["latest", "deadline", "popular"])
+    e.add_argument("--page", type=int, default=1)
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(
+        func=lambda a: _emit(
+            extracurricular.extra_programs(
+                status=a.status, category=a.category or "", competency=a.competency, keyword=a.keyword, exclude=a.exclude,
+                hashtags=a.hashtag, period=a.period, date_from=a.date_from, date_to=a.date_to, date_basis=a.date_basis,
+                campus=a.campus, target=a.target, enrollment=a.enrollment, grade=a.grade, degree=a.degree,
+                department=a.department, sort=a.sort, page=a.page,
+            ),
+            a.json,
+            _fmt_extra_programs,
+        )
+    )
+
+    e = ex_sub.add_parser("codes", help="검색 조건 코드표")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_codes(), a.json, _fmt_extra_codes))
+
+    e = ex_sub.add_parser("program", help="프로그램 상세")
+    e.add_argument("program_id")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_program(a.program_id), a.json, _fmt_extra_program))
+
+    e = ex_sub.add_parser("notices", help="공지사항·자료실 목록")
+    e.add_argument("--board", default="notice", choices=["notice", "library"])
+    e.add_argument("--query", default="")
+    e.add_argument("--search-in", default="title_content", choices=["title_content", "title", "author"])
+    e.add_argument("--page", type=int, default=1)
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(
+        func=lambda a: _emit(
+            extracurricular.extra_notices(board=a.board, query=a.query, search_in=a.search_in, page=a.page), a.json, _fmt_extra_notices
+        )
+    )
+
+    e = ex_sub.add_parser("notice", help="공지·자료실 글 본문")
+    e.add_argument("post_id")
+    e.add_argument("--board", default="notice", choices=["notice", "library"])
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_notice(a.post_id, board=a.board), a.json, _fmt_extra_notice))
+
+    e = ex_sub.add_parser("deadlines", help="이번 주(또는 한 달) 신청 시작·마감 달력")
+    e.add_argument("--month", default="", help="YYYY-MM")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(
+        func=lambda a: _emit(extracurricular.extra_deadlines(view="month" if a.month else "week", month=a.month), a.json, _fmt_extra_deadlines)
+    )
+
+    e = ex_sub.add_parser("me", help="내 비교과 활동 건수 (로그인)")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_my_summary(), a.json, _fmt_extra_summary))
+
+    e = ex_sub.add_parser("history", help="내 비교과 신청내역·활동이력 (로그인)")
+    e.add_argument("--page", type=int, default=1)
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_my_programs(page=a.page), a.json, _fmt_extra_history))
+
+    e = ex_sub.add_parser("my", help="내 튜터링·학생자율교육·상담·BK·스크랩·메시지·선발·역량진단·학습유형 목록 (로그인)")
+    e.add_argument("kind", choices=list(extracurricular.MY_LISTS))
+    e.add_argument("--page", type=int, default=1)
+    e.add_argument("--query", default="")
+    e.add_argument("--from", dest="date_from", default="")
+    e.add_argument("--to", dest="date_to", default="")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(
+        func=lambda a: _emit(
+            extracurricular.extra_my_list(a.kind, page=a.page, query=a.query, date_from=a.date_from, date_to=a.date_to), a.json, _fmt_extra_table
+        )
+    )
+
+    e = ex_sub.add_parser("apply-form", help="신청 양식 질문·동의 항목 보기 (로그인, 안 보냄)")
+    e.add_argument("program_id")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_apply_form(a.program_id), a.json, _fmt_extra_form))
+
+    e = ex_sub.add_parser("apply", help="프로그램 신청 (기본 미리 보기)")
+    e.add_argument("program_id")
+    e.add_argument("--answer", action="append", default=[], help="질문=답 (질문은 index나 id, CHECK는 여러 번)")
+    e.add_argument("--answers-json", default="", help="{질문: 답} JSON 또는 @파일")
+    e.add_argument("--confirm", action="append", default=[], help="학생이 동의한 항목 id (예: privacy)")
+    e.add_argument("--execute", action="store_true", help="실제로 신청")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(
+        func=lambda a: _emit(
+            extracurricular.extra_apply(a.program_id, answers=_extra_answers(a), confirm=a.confirm, execute=a.execute), a.json, _fmt_extra_act
+        )
+    )
+
+    e = ex_sub.add_parser("cancel", help="신청 취소 (기본 미리 보기, 취소하면 재신청 불가)")
+    e.add_argument("program_id")
+    e.add_argument("--execute", action="store_true", help="실제로 취소")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_cancel(a.program_id, execute=a.execute), a.json, _fmt_extra_act))
+
+    e = ex_sub.add_parser("scrap", help="관심 프로그램 스크랩 추가·해제 (기본 미리 보기)")
+    e.add_argument("program_id")
+    e.add_argument("--off", action="store_true", help="스크랩 해제")
+    e.add_argument("--execute", action="store_true")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_scrap(a.program_id, on=not a.off, execute=a.execute), a.json, _fmt_extra_act))
+
+    def _fmt_slots(d: dict[str, Any]) -> None:
+        print(f"{d['kind']} {d['week_of']} 주 ({d['count']}칸)")
+        if len(d.get("subtypes") or []) > 1:
+            print("  종류: " + ", ".join(f"{s['code']}={s['name']}" for s in d["subtypes"]))
+        for s in d["slots"]:
+            mark = "예약가능" if s["bookable"] else s.get("label") or s["status"]
+            print(f"- {s['date']} {s['time']} {s['counsellor']} [{mark}] {s.get('slot', '')}")
+        for n in d.get("notes") or []:
+            print(f"  {n}")
+
+    e = ex_sub.add_parser("counsel-slots", help="학습상담·글쓰기상담 예약 가능 시간 (로그인)")
+    e.add_argument("kind", nargs="?", default="learning", choices=["learning", "writing"])
+    e.add_argument("--date", default="")
+    e.add_argument("--subtype", default="")
+    e.add_argument("--free", action="store_true", help="예약 가능한 칸만")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(
+        func=lambda a: _emit(
+            extracurricular.extra_counsel_slots(a.kind, date=a.date, subtype=a.subtype, only_bookable=a.free), a.json, _fmt_slots
+        )
+    )
+
+    e = ex_sub.add_parser("counsel-book", help="상담 예약 (기본 미리 보기)")
+    e.add_argument("kind", choices=["learning", "writing"])
+    e.add_argument("slot")
+    e.add_argument("--answer", action="append", default=[], help="칸이름=내용 (예: counslDmndCtnt=...)")
+    e.add_argument("--confirm", action="append", default=[], help="학생이 확인한 항목 id (예: check01)")
+    e.add_argument("--subtype", default="")
+    e.add_argument("--execute", action="store_true", help="실제로 예약")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(
+        func=lambda a: _emit(
+            extracurricular.extra_counsel_book(
+                a.kind, a.slot, answers={k: (v if isinstance(v, str) else "\n".join(v)) for k, v in _extra_answers(a).items()},
+                confirm=a.confirm, subtype=a.subtype, execute=a.execute,
+            ),
+            a.json,
+            _fmt_extra_act,
+        )
+    )
+
+    e = ex_sub.add_parser("counsel-cancel", help="상담 예약 취소 (기본 미리 보기)")
+    e.add_argument("booking_id")
+    e.add_argument("--execute", action="store_true")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=lambda a: _emit(extracurricular.extra_counsel_cancel(a.booking_id, execute=a.execute), a.json, _fmt_extra_act))
+
+
+# ---- stage 9: career ----
+def _career_answers(items: list[str]) -> dict[str, Any]:
+    """--answer KEY=VALUE (repeat a key for several checkbox choices)."""
+    out: dict[str, Any] = {}
+    for it in items or []:
+        if "=" not in it:
+            raise security.InputValidationError(f"--answer는 문항=답 형태로 줘: {it}")
+        k, v = it.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k in out:
+            out[k] = (out[k] if isinstance(out[k], list) else [out[k]]) + [v]
+        else:
+            out[k] = v
+    return out
+
+
+def _career_csv(values: list[str]) -> list[str]:
+    return [x.strip() for v in values or [] for x in v.split(",") if x.strip()]
+
+
+def _fmt_career_notices(d: dict[str, Any]) -> None:
+    print(f"[경력개발센터 공지] 총 {d.get('total')}건 · {d['page']}/{d.get('last_page')}쪽")
+    for i in d["items"]:
+        pin = "[고정] " if i["pinned"] else ""
+        print(f"- {pin}{i['title']} ({i['date']}, 조회 {i['views']}) no={i['no']}")
+
+
+def _fmt_career_notice(d: dict[str, Any]) -> None:
+    print(f"[{d['title']}] {d['date']} · {d['author']} · 조회 {d['views']}")
+    print(d["url"])
+    print(d["body"])
+    for f in d.get("attachments") or []:
+        print(f"  첨부: {f['name']} {f['url']}")
+
+
+def _fmt_career_events(d: dict[str, Any]) -> None:
+    def line(e: dict[str, Any]) -> str:
+        who = e.get("company") or e.get("title") or ""
+        extra = ", ".join(x for x in (e.get("target", ""), e.get("time", ""), e.get("place", "")) if x)
+        return f"  [{e.get('type', '')}] {who}" + (f" ({extra})" if extra else "")
+
+    if "date" in d:
+        print(f"[{d['calendar']}] {d['date']} {d['count']}건")
+        for e in d["events"]:
+            print(line(e))
+        return
+    print(f"[{d['calendar']}] {d['month']} {d['count']}건")
+    for day in d["days"]:
+        print(f"■ {day['date']}")
+        for e in day["events"]:
+            print(line(e))
+
+
+def _fmt_career_stats(d: dict[str, Any]) -> None:
+    print(f"[취업 현황 {d['level']}] {d['year']}년 ({d['survey']})")
+    if d.get("departments"):
+        r = (d.get("college_rates") or {}).get("all") or {}
+        print(f"■ {d['college']}: 취업 {r.get('employed_pct')}% · 진학 {r.get('further_study_pct')}% · 기타 {r.get('other_pct')}%")
+        for x in d["departments"]:
+            print(f"  - {x['department']}: 졸업 {x['graduates']}, 취업 {x['employed']}({x['employed_pct']}%), 진학 {x['further_study']}({x['further_study_pct']}%), 기타 {x['other']}")
+    else:
+        print("단과대학: " + (", ".join(d["colleges"]) or "없음"))
+        if d.get("message"):
+            print(f"※ {d['message']}")
+
+
+def _fmt_career_jobs(d: dict[str, Any]) -> None:
+    print(f"[{d['board_label']}] 총 {d.get('total')}건 · {d['page']}/{d.get('last_page')}쪽" + (f" · 필터 {d['filters']}" if d["filters"] else ""))
+    for i in d["items"]:
+        comp = i.get("기업명", "")
+        print(f"- [{i['id']}] {i['title']} · {comp} · {i['company_class']} · 마감 {i['deadline']}")
+    for n in d.get("notes") or []:
+        print(f"※ {n}")
+
+
+def _fmt_career_job(d: dict[str, Any]) -> None:
+    print(f"[{d.get('company', '')}] {d.get('title', '')}")
+    for k in ("company_class", "business_type", "job_type", "work_style", "region", "posted", "deadline", "how_to_apply", "apply_url", "apply_email"):
+        if d.get(k):
+            print(f"  {k}: {d[k]}")
+    print(d.get("body", ""))
+    for f in d.get("attachments") or []:
+        print(f"  첨부: {f['name']} {f['url']}")
+
+
+def _fmt_career_filters(d: dict[str, Any]) -> None:
+    for k, opts in d["filters"].items():
+        print(f"■ {k}: " + ", ".join(f"{o['code']}={o['name']}" for o in opts))
+
+
+def _fmt_career_programs(d: dict[str, Any]) -> None:
+    print("[경력개발센터 프로그램] 지금 신청 가능: " + (", ".join(d["open_now"]) or "없음"))
+    for p in d["programs"]:
+        where = f" → {p['apply_at']}" if p.get("apply_at") else (f" ({p['calendar']})" if p.get("calendar") else "")
+        print(f"- {p['group']} {p['name']}: {p['status_text']}{where}")
+        if p.get("description") and len(d["programs"]) == 1:
+            print(p["description"])
+
+
+def _fmt_career_slots(d: dict[str, Any]) -> None:
+    print(f"[{d['calendar']}] {d.get('date', d['month'])} 빈 칸 {d['free_count']} · 마감 {d['full_count']}")
+    mark = {"available": "O", "full": "X 마감", "unavailable": "- 불가"}
+    for day in d["days"]:
+        cells = [f"{s['time']}({s['time_code']}{'/' + s['room'] if s.get('room') else ''}) {mark.get(s['status'], s['status'])}" for s in day["slots"]]
+        print(f"  {day['date']}: " + ", ".join(cells))
+
+
+def _fmt_career_my(d: dict[str, Any]) -> None:
+    print(f"[{d['title']}] {len(d['rows'])}건")
+    if not d["rows"] and d.get("text"):
+        print(d["text"][:500])
+    for r in d["rows"]:
+        print("- " + " · ".join(f"{k}: {v}" for k, v in r.items() if k not in ("link",)))
+    for n in d.get("notes") or []:
+        print(f"※ {n}")
+
+
+def _fmt_career_mentors(d: dict[str, Any]) -> None:
+    print(f"[동문 멘토] 총 {d.get('total')}명 · {d['page']}/{d.get('last_page')}쪽")
+    for m in d["mentors"]:
+        print(f"- [{m['mentor_no']}] {m.get('company', '')} {m.get('position', '')} ({m.get('category', '')}) {m.get('name', '')}")
+
+
+def _fmt_career_mentor(d: dict[str, Any]) -> None:
+    m = d["mentor"]
+    print(f"[멘토 {m['mentor_no']}] {m.get('company', '')} {m.get('position', '')} {m.get('name', '')}")
+    for k, v in m.items():
+        if k not in ("mentor_no", "company", "position", "name", "previous_career"):
+            print(f"  {k}: {v}")
+    for c in m.get("previous_career") or []:
+        print(f"  이전 경력: {c['company']} {c['department']} ({c['joined']})")
+
+
+def _fmt_career_act(d: dict[str, Any]) -> None:
+    print(f"[{d.get('action')}] {d.get('status')}: {d.get('message', '')}")
+    if d.get("slot"):
+        s = d["slot"]
+        print(f"  칸: {s['date']} {s.get('time', s['time_code'])}" + (f" {s.get('room_name', s.get('room'))}" if s.get("room") else ""))
+    for q in d.get("questions") or []:
+        req = "*" if q["required"] else ""
+        opts = ", ".join(f"{o['value']}={o['label']}" for o in q.get("options", [])[:15])
+        print(f"  - {q['name']}{req}: {q['question']}" + (f" [{opts}]" if opts else "") + (" (본인 정보)" if q.get("personal") else ""))
+    for m in d.get("missing") or []:
+        print(f"  빠짐: {m}")
+    for p in d.get("problems") or []:
+        print(f"  문제: {p}")
+    for c in d.get("needs_confirmation") or []:
+        print(f"  학생 동의 필요 (--confirm {c['id']}): {c['statement']}")
+    if d.get("reason"):
+        print(f"  사이트 거절 이유: {d['reason']} ({d.get('site_message', '')})")
+    for n in d.get("notes") or []:
+        print(f"※ {n}")
+
+
+def _add_career_parser(top) -> None:
+    p_car = top.add_parser("career", help="경력개발센터: 공지·채용 행사·취업 현황·채용정보·프로그램 신청·상담/VR 예약·동문 멘토링")
+    car = p_car.add_subparsers(dest="action", required=True)
+    boards = ["open", "recommend", "internship", "alba", "service"]
+
+    sp = car.add_parser("notices", help="공지사항 목록·검색 (비로그인)")
+    sp.add_argument("--page", type=int, default=1)
+    sp.add_argument("--query", default="")
+    sp.add_argument("--field", choices=["all", "title", "author", "content"], default="all")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_notices(a.page, keyword=a.query, field=a.field), a.json, _fmt_career_notices))
+
+    sp = car.add_parser("notice", help="공지 하나 (본문·첨부)")
+    sp.add_argument("no")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_notice(a.no), a.json, _fmt_career_notice))
+
+    sp = car.add_parser("events", help="채용설명회·채용상담(recruit) / 센터 행사(center) 달력")
+    sp.add_argument("kind", nargs="?", choices=["recruit", "center"], default="recruit")
+    sp.add_argument("--month", default="")
+    sp.add_argument("--date", default="")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_events(a.kind, month=a.month, date=a.date), a.json, _fmt_career_events))
+
+    sp = car.add_parser("stats", help="졸업생 취업·진학 현황 (단과대·학과별)")
+    sp.add_argument("level", nargs="?", choices=["univ", "grad"], default="univ")
+    sp.add_argument("--year", default="")
+    sp.add_argument("--college", default="")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_job_stats(a.level, year=a.year, college=a.college), a.json, _fmt_career_stats))
+
+    sp = car.add_parser("jobs", help="채용정보 검색 (공개채용·추천채용·인턴십·아르바이트·기타)")
+    sp.add_argument("board", nargs="?", choices=boards, default="open")
+    sp.add_argument("--page", type=int, default=1)
+    sp.add_argument("--query", default="")
+    sp.add_argument("--search-field", choices=["all", "title", "company"], default="all")
+    for opt in ("region", "business-type", "job-type", "company-class", "work-style"):
+        sp.add_argument(f"--{opt}", default="")
+    sp.add_argument("--deadline-type", choices=["", "until_filled", "rolling"], default="")
+    sp.add_argument("--open", action="store_true", help="마감일이 지난 공고 빼기")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_jobs(
+        a.board, page=a.page, keyword=a.query, search_field=a.search_field, region=a.region, deadline_type=a.deadline_type,
+        business_type=a.business_type, job_type=a.job_type, company_class=a.company_class, work_style=a.work_style, only_open=a.open,
+    ), a.json, _fmt_career_jobs))
+
+    sp = car.add_parser("job", help="채용 공고 하나 (기업 정보·본문·첨부·지원 링크)")
+    sp.add_argument("board", choices=boards)
+    sp.add_argument("job_id", type=int)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_job(a.board, a.job_id), a.json, _fmt_career_job))
+
+    sp = car.add_parser("job-filters", help="채용정보 필터 코드 전체")
+    sp.add_argument("board", nargs="?", choices=boards, default="open")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_job_filters(a.board), a.json, _fmt_career_filters))
+
+    sp = car.add_parser("programs", help="프로그램(G01~G11) 지금 신청 가능 여부와 안내")
+    sp.add_argument("group", nargs="?", default="")
+    sp.add_argument("--text", action="store_true", help="안내 본문까지")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_programs(a.group, include_text=a.text), a.json, _fmt_career_programs))
+
+    sp = car.add_parser("slots", help="개인상담(G02)·진로검사 해석상담(G01)·VR 면접(G11) 예약 달력")
+    sp.add_argument("group", nargs="?", default="G02")
+    sp.add_argument("--month", default="")
+    sp.add_argument("--date", default="")
+    sp.add_argument("--free", action="store_true", help="빈 칸만")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_slots(a.group, month=a.month, date=a.date, only_free=a.free), a.json, _fmt_career_slots))
+
+    sp = car.add_parser("my", help="내 신청 내역 (program, vr, mentoring_questions, mentoring_answers, mentor)")
+    sp.add_argument("kind", nargs="?", choices=list(career.MY_PAGES), default="program")
+    sp.add_argument("--year", default="")
+    sp.add_argument("--term", choices=["", "1", "2"], default="")
+    sp.add_argument("--program-code", default="")
+    sp.add_argument("--query", default="")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_my(a.kind, year=a.year, term=a.term, program_code=a.program_code, keyword=a.query), a.json, _fmt_career_my))
+
+    sp = car.add_parser("mentors", help="온라인 동문 멘토 목록·검색")
+    sp.add_argument("--page", type=int, default=1)
+    sp.add_argument("--query", default="")
+    sp.add_argument("--field", choices=["all", "name", "company", "department", "major"], default="all")
+    sp.add_argument("--category", default="")
+    sp.add_argument("--page-size", type=int, choices=[12, 20, 30, 50], default=12)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_mentors(a.page, keyword=a.query, field=a.field, category=a.category, page_size=a.page_size), a.json, _fmt_career_mentors))
+
+    sp = car.add_parser("mentor", help="동문 멘토 한 명")
+    sp.add_argument("mentor_no", type=int)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_mentor(a.mentor_no), a.json, _fmt_career_mentor))
+
+    sp = car.add_parser("apply", help="프로그램 신청·상담/VR 면접 예약 (기본 미리 보기, --execute로 보냄)")
+    sp.add_argument("group")
+    sp.add_argument("--date", default="")
+    sp.add_argument("--time", default="", help="달력의 time_code (예: TB60, VT10) 또는 시작 시각")
+    sp.add_argument("--room", default="", help="VR 방 1 또는 2")
+    sp.add_argument("--answer", action="append", default=[], help="문항=답 (여러 번; 체크박스는 같은 문항을 여러 번)")
+    for opt in ("year-level", "gender", "phone", "mobile", "email", "birth-date"):
+        sp.add_argument(f"--{opt}", default="")
+    sp.add_argument("--term", choices=["", "1", "2"], default="")
+    sp.add_argument("--attach", action="append", default=[], help="첨부 파일 경로 (여러 번)")
+    sp.add_argument("--confirm", action="append", default=[], help="학생이 동의한 항목 id (여러 번 또는 쉼표)")
+    sp.add_argument("--execute", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_program_apply(
+        a.group, date=a.date, time_code=a.time, room=a.room, answers=_career_answers(a.answer), year_level=a.year_level, term=a.term,
+        gender=a.gender, phone=a.phone, mobile=a.mobile, email=a.email, birth_date=a.birth_date, confirm=_career_csv(a.confirm),
+        attachments=a.attach, execute=a.execute, allow_arbitrary_local=True,
+    ), a.json, _fmt_career_act))
+
+    sp = car.add_parser("edit", help="내 프로그램 신청 내용 수정 (기본 미리 보기)")
+    sp.add_argument("application_id", type=int)
+    sp.add_argument("--answer", action="append", default=[])
+    sp.add_argument("--attach", action="append", default=[])
+    sp.add_argument("--execute", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_program_edit(
+        a.application_id, answers=_career_answers(a.answer), attachments=a.attach, execute=a.execute, allow_arbitrary_local=True,
+    ), a.json, _fmt_career_act))
+
+    sp = car.add_parser("cancel", help="내 프로그램 신청·VR 예약 취소 (기본 미리 보기)")
+    sp.add_argument("application_id", type=int)
+    sp.add_argument("--vr", action="store_true", help="VR 면접 예약 취소")
+    sp.add_argument("--execute", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_program_cancel(a.application_id, kind="vr" if a.vr else "program", execute=a.execute), a.json, _fmt_career_act))
+
+    sp = car.add_parser("ask", help="동문 멘토에게 질문 올리기 (기본 미리 보기)")
+    sp.add_argument("mentor_no", type=int)
+    sp.add_argument("--title", default="")
+    sp.add_argument("--content", default="", help="본문 (문단은 빈 줄로)")
+    sp.add_argument("--content-file", default="", help="본문을 읽을 텍스트 파일")
+    for opt in ("interests", "business-type", "job-type", "topic"):
+        sp.add_argument(f"--{opt}", default="")
+    sp.add_argument("--attach", action="append", default=[])
+    sp.add_argument("--execute", action="store_true")
+    sp.add_argument("--json", action="store_true")
+
+    def _cmd_career_ask(a: argparse.Namespace) -> int:
+        content = a.content
+        if a.content_file:
+            with open(a.content_file, encoding="utf-8") as fh:
+                content = fh.read(80_000)
+        return _emit(career.career_mentoring_ask(
+            a.mentor_no, title=a.title, content=content, interests=a.interests, business_type=a.business_type, job_type=a.job_type,
+            topic=a.topic, attachments=a.attach, execute=a.execute, allow_arbitrary_local=True,
+        ), a.json, _fmt_career_act)
+
+    sp.set_defaults(func=_cmd_career_ask)
+
+    sp = car.add_parser("ask-delete", help="내 멘토링 질문 삭제 (기본 미리 보기)")
+    sp.add_argument("question_no", type=int)
+    sp.add_argument("--execute", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=lambda a: _emit(career.career_mentoring_delete(a.question_no, execute=a.execute), a.json, _fmt_career_act))
+
+
+# ---- stage 9: dorm ----
+def _dorm_split(v: str) -> list[str]:
+    return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+
+def _fmt_dorm_info(d: dict[str, Any]) -> None:
+    for pg in d.get("pages") or []:
+        print(f"[{pg.get('title', '')}] {pg.get('source_url', '')}")
+        for s in pg.get("sections") or []:
+            if s.get("heading"):
+                print(f"  ■ {s['heading']}")
+            for line in s.get("lines") or []:
+                print(f"    {line}")
+            for t in s.get("tables") or []:
+                for row in t:
+                    print("    | " + " | ".join(str(c) for c in row) + " |")
+        print()
+    for e in d.get("errors") or []:
+        print(f"못 읽음: {e.get('topic', '')} ({e.get('error', '')})")
+    if d.get("outing_note"):
+        print(f"참고: {d['outing_note']}")
+
+
+def _fmt_dorm_fees(d: dict[str, Any]) -> None:
+    for key, title in (("undergraduate", "학부생활관"), ("graduate", "대학원생활관")):
+        print(f"[{title}]")
+        for r in d.get(key) or []:
+            print(f"- {r['building']} {r['dongs']} {r['room']}: 월 {r['monthly_fee']:,}원, 보증금 {r['deposit']:,}원, 첫 납부 {r['first_payment_total']:,}원")
+    for key, title in (("proration", "중도 입주 징수 기준"), ("refund", "환불 기준")):
+        if d.get(key):
+            print(f"[{title}]")
+            for r in d[key]:
+                print("- " + ", ".join(f"{k}: {v}" for k, v in r.items()))
+    for key, title in (("payment", "납부"), ("notes", "참고")):
+        for line in d.get(key) or []:
+            print(f"{title}: {line}")
+
+
+def _fmt_dorm_menu(d: dict[str, Any]) -> None:
+    print(f"[기숙사 식당 {d.get('date', '')} {d.get('day_name', '')}]")
+    names = {"breakfast": "아침", "lunch": "점심", "dinner": "저녁"}
+    for c in d.get("cafeterias") or []:
+        print(f"- {c['name']}")
+        for k, label in names.items():
+            m = c.get(k)
+            if not m:
+                continue
+            if not m.get("available"):
+                print(f"  {label}: 없음")
+                continue
+            hrs = f" ({m['hours']})" if m.get("hours") else ""
+            print(f"  {label}{hrs}: {' / '.join(m.get('menus') or [])}")
+    if not d.get("cafeterias"):
+        print("메뉴가 없어.")
+
+
+def _fmt_dorm_status(d: dict[str, Any]) -> None:
+    print("[입사신청 기간]")
+    for w in d.get("apply_windows") or []:
+        print(f"- {w['dorm']} {w['term']}: {'열림' if w.get('open') else '닫힘'}")
+    print("[내 신청]")
+    for a in d.get("applications") or []:
+        print(f"- {a['dorm']} {a['term']} ({a.get('student_type', '')}): {a.get('status', '')}")
+        if a.get("scores"):
+            print("  점수: " + ", ".join(f"{k} {v}" for k, v in a["scores"].items()))
+        if a.get("passed_building"):
+            print(f"  합격: {a['passed_building']} {a.get('passed_room_type', '')}")
+        for x in a.get("assignment") or []:
+            print(f"  배정: {x['building']} {x['room']} {x.get('seat', '')}")
+        for h in a.get("health_documents") or []:
+            print(f"  서류: {h['name']} {'제출' if h.get('submitted') else '미제출'}")
+    if not d.get("applications"):
+        print("- 없음")
+    for r in d.get("residence") or []:
+        print(f"[{r['dorm']} 거주]")
+        for s in r.get("stays") or []:
+            print(f"- {s['term']} {s['building']} {s['room']} {s.get('seat', '')} {s.get('status', '')}")
+        for f in r.get("fees") or []:
+            print(f"  관리비 {f['term']}-{f['month']} {f['item']} {f['amount']:,}원 {'납부' if f.get('paid') else '미납'}")
+        print(f"  CMS 자동이체: {'등록됨' if r.get('cms_auto_debit_registered') else '없음'}")
+    names = {"room_option": "호실선택사항", "full_checkout": "완전퇴거", "temporary_checkout": "임시퇴거", "abandon": "입주포기"}
+    print("[신청 기간]")
+    for k, label in names.items():
+        w = (d.get("windows") or {}).get(k) or {}
+        per = w.get("period") or {}
+        span = f" {per.get('from', '')} ~ {per.get('to', '')}" if per else ""
+        last = f" (퇴거 가능 마지막 날 {w['latest_checkout_date']})" if w.get("latest_checkout_date") else ""
+        print(f"- {label}: {'열림' if w.get('open') else '닫힘'}{span}{last}")
+    for e in d.get("errors") or []:
+        print(f"못 읽음: {e}")
+    if d.get("outing_note"):
+        print(f"참고: {d['outing_note']}")
+
+
+def _fmt_dorm_codes(d: dict[str, Any]) -> None:
+    for kind, t in (d.get("tables") or {}).items():
+        print(f"[{t.get('label', kind)}] ({kind})")
+        for c in t.get("codes") or []:
+            print(f"- {c['code']} {c['name']}")
+
+
+def _fmt_dorm_act(d: dict[str, Any]) -> None:
+    head = {"preview": "[미리 보기]", "blocked": "[못 보냄]", "needs_input": "[입력 필요]", "needs_confirmation": "[확인 필요]",
+            "account_check_failed": "[계좌 인증 실패, 안 보냄]", "sent": "[보냄]", "sent_unverified": "[보냄, 확인 안 됨]"}.get(d.get("status", ""), "")
+    print(f"{head} {d.get('label', '')}".strip())
+    for k, v in (d.get("summary") or {}).items():
+        if v in ("", None, [], {}):
+            continue
+        if isinstance(v, list):
+            v = ", ".join(str(x) for x in v)
+        elif isinstance(v, dict):
+            v = ", ".join(f"{a}={b}" for a, b in v.items() if b)
+        print(f"  {k}: {v}")
+    for b in d.get("blockers") or []:
+        print(f"  막힘: {b}")
+    for m in d.get("missing") or []:
+        print(f"  필요: {m}")
+    for w in d.get("warnings") or []:
+        print(f"  참고: {w}")
+    for c in d.get("needs_confirmation") or []:
+        print(f"  확인 [{c['id']}]{'' if c.get('required', True) else ' (선택)'}: {str(c['text'])[:200]}")
+    if d.get("message"):
+        print(d["message"])
+
+
+def _add_dorm_parser(top) -> None:
+    dp = top.add_parser("dorm", help="관악학생생활관: 안내, 관리비, 식단, 내 현황, 입주신청·호실선택·입주포기·퇴거 (외박은 온라인 신청 없음)")
+    ds = dp.add_subparsers(dest="dorm_cmd", required=True)
+
+    def conf(a) -> list[str]:
+        return [x for c in a.confirm for x in _dorm_split(c)]
+
+    s = ds.add_parser("info", help="입주·퇴거 안내 페이지")
+    s.add_argument("topic", nargs="?", default="all", help="all, eligibility, apply, selection, registration, fees, move_in, abandon, move_out, checkout_how, refund (쉼표로 여러 개)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_info(topic=a.topic), a.json, _fmt_dorm_info))
+
+    s = ds.add_parser("fees", help="관리비·보증금·환불 기준")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_fees(), a.json, _fmt_dorm_fees))
+
+    s = ds.add_parser("menu", help="기숙사 식당 식단 (901동·919동)")
+    s.add_argument("date", nargs="?", default="", help="YYYY-MM-DD, 오늘/내일/어제")
+    s.add_argument("--meal", default="all", help="all, 아침, 점심, 저녁")
+    s.add_argument("--query", default="")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_menu(date=a.date, meal=a.meal, query=a.query), a.json, _fmt_dorm_menu))
+
+    s = ds.add_parser("status", help="내 신청·합격·배정·거주·관리비·퇴거 현황과 신청 기간")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_status(), a.json, _fmt_dorm_status))
+
+    s = ds.add_parser("codes", help="신청에 쓰는 학교 코드표")
+    s.add_argument("kind", nargs="?", default="all", help="all, bank, relation, checkout_reason_detail ... (쉼표로 여러 개)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_codes(kind=a.kind), a.json, _fmt_dorm_codes))
+
+    def acts(p) -> None:
+        p.add_argument("--confirm", action="append", default=[], help="학생이 확인한 항목 id (여러 번 또는 쉼표)")
+        p.add_argument("--execute", action="store_true")
+        p.add_argument("--json", action="store_true")
+
+    def refund(p) -> None:
+        p.add_argument("--refund-bank", default="")
+        p.add_argument("--refund-account", default="", help="환불 계좌번호 (저장·출력 안 함)")
+        p.add_argument("--refund-change-reason", default="")
+
+    s = ds.add_parser("apply", help="관악사·LnL 입주신청/취소 (기본 미리 보기)")
+    s.add_argument("--program", choices=["gwanak", "lnl"], default="gwanak")
+    s.add_argument("--cancel", action="store_true", help="저장된 신청 취소")
+    for opt in ("building", "phone", "email", "zip-code", "address", "address-detail", "priority", "disability-type",
+                "disability-grade", "disability-detail", "income-bracket", "blood-type", "note", "refund-holder",
+                "emergency-relation", "emergency-name", "emergency-phone"):
+        s.add_argument(f"--{opt}", default="")
+    s.add_argument("--guardian", action="append", default=[],
+                   help="보호자: 관계,이름,우편번호,주소,상세주소,전화,휴대전화 (두 번: 부, 모)")
+    s.add_argument("--parent-insurance-total", type=int, default=None)
+    s.add_argument("--wheelchair", action="store_true")
+    s.add_argument("--next-term-researcher", action="store_true")
+    s.add_argument("--integrated-phd", action="store_true")
+    refund(s)
+    acts(s)
+
+    def guardians(a) -> list[dict[str, str]] | None:
+        keys = ("relation", "name", "zip_code", "address", "address_detail", "phone", "mobile")
+        out = [dict(zip(keys, [x.strip() for x in g.split(",")])) for g in a.guardian]
+        return out or None
+
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_apply(
+        program=a.program, action="cancel" if a.cancel else "apply", building=a.building, phone=a.phone, email=a.email,
+        zip_code=a.zip_code, address=a.address, address_detail=a.address_detail, guardians=guardians(a), priority=a.priority,
+        disability_type=a.disability_type, disability_grade=a.disability_grade, disability_detail=a.disability_detail,
+        wheelchair=a.wheelchair, parent_insurance_total=a.parent_insurance_total, income_bracket=a.income_bracket,
+        blood_type=a.blood_type, note=a.note, refund_bank=a.refund_bank, refund_account=a.refund_account,
+        refund_change_reason=a.refund_change_reason, refund_holder=a.refund_holder, emergency_relation=a.emergency_relation,
+        emergency_name=a.emergency_name, emergency_phone=a.emergency_phone, next_term_researcher=a.next_term_researcher,
+        integrated_phd=a.integrated_phd, confirmations=conf(a), execute=a.execute), a.json, _fmt_dorm_act))
+
+    s = ds.add_parser("room-option", help="호실선택사항 신청 (기본 미리 보기)")
+    s.add_argument("option", choices=["none", "unfix", "roommate", "female_only", "early_sleeper"])
+    s.add_argument("--roommate", default="", help="룸메이트 학번")
+    acts(s)
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_room_option(
+        option=a.option, roommate_student_id=a.roommate, confirmations=conf(a), execute=a.execute), a.json, _fmt_dorm_act))
+
+    s = ds.add_parser("abandon", help="입주포기 신청 (기본 미리 보기)")
+    s.add_argument("--reason", default="")
+    s.add_argument("--dorm", default="")
+    refund(s)
+    acts(s)
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_abandon(
+        reason=a.reason, dorm=a.dorm, refund_bank=a.refund_bank, refund_account=a.refund_account,
+        refund_change_reason=a.refund_change_reason, confirmations=conf(a), execute=a.execute), a.json, _fmt_dorm_act))
+
+    s = ds.add_parser("checkout", help="완전퇴거 신청/취소 (기본 미리 보기)")
+    s.add_argument("--date", default="", help="퇴거일 YYYY-MM-DD")
+    s.add_argument("--reason", default="")
+    s.add_argument("--reason-detail", default="")
+    s.add_argument("--reason-text", default="")
+    s.add_argument("--dorm", default="")
+    s.add_argument("--cancel", action="store_true", help="접수된 퇴거신청 취소")
+    refund(s)
+    acts(s)
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_checkout(
+        date=a.date, reason=a.reason, reason_detail=a.reason_detail, reason_text=a.reason_text,
+        action="cancel" if a.cancel else "apply", dorm=a.dorm, refund_bank=a.refund_bank, refund_account=a.refund_account,
+        refund_change_reason=a.refund_change_reason, confirmations=conf(a), execute=a.execute), a.json, _fmt_dorm_act))
+
+    s = ds.add_parser("temp-checkout", help="임시퇴거 신청 (취소 불가, 기본 미리 보기)")
+    s.add_argument("--date", default="", help="임시퇴거일 YYYY-MM-DD")
+    s.add_argument("--dorm", default="")
+    acts(s)
+    s.set_defaults(func=lambda a: _emit(dorm.dorm_temp_checkout(
+        date=a.date, dorm=a.dorm, confirmations=conf(a), execute=a.execute), a.json, _fmt_dorm_act))
+
+
+# ---- stage 9: facility ----
+def _add_facility_parser(top: Any) -> None:
+    sp = top.add_parser("facility", help="예약하샤 공간 예약, 시설고장신고, 학생·문화 공간 대관 안내")
+    sub = sp.add_subparsers(dest="facility_action", required=True)
+
+    def _conf(vals: list[str]) -> list[str]:
+        return [x.strip() for v in vals for x in v.split(",") if x.strip()]
+
+    def _companions(vals: list[str]) -> list[dict[str, str]]:
+        out = []
+        for v in vals:
+            name, _, no = v.partition(":")
+            if not name.strip() or not no.strip():
+                raise security.InputValidationError("--member는 이름:학번 형식으로 줘.")
+            out.append({"name": name.strip(), "student_no": no.strip()})
+        return out
+
+    p = sub.add_parser("status", help="예약하샤 예약 자격·신분·소속 단체")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_status(), a.json, _fmt_facility_status))
+
+    p = sub.add_parser("rooms", help="내가 예약할 수 있는 공간, 날짜·시간·인원으로 빈 공간 찾기")
+    p.add_argument("query", nargs="?", default="")
+    p.add_argument("--date", default="")
+    p.add_argument("--start", default="")
+    p.add_argument("--end", default="")
+    p.add_argument("--people", default="")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(
+        facility.facility_rooms(date=a.date, start=a.start, end=a.end, people=a.people, query=a.query, limit=a.limit),
+        a.json, _fmt_facility_rooms))
+
+    p = sub.add_parser("room", help="공간 한 곳의 안내·빈 시간·예약 규칙")
+    p.add_argument("room")
+    p.add_argument("--date", default="")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_room_detail(room=a.room, date=a.date, days=a.days), a.json, _fmt_facility_room))
+
+    p = sub.add_parser("purposes", help="사용 목적 코드")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_purposes(), a.json, _fmt_facility_purposes))
+
+    p = sub.add_parser("my", help="내 예약하샤 예약")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_my_reservations(limit=a.limit), a.json, _fmt_facility_my))
+
+    p = sub.add_parser("book", help="공간 예약 신청 (미리 보기, --execute로 신청)")
+    p.add_argument("room")
+    p.add_argument("--date", required=True)
+    p.add_argument("--start", required=True)
+    p.add_argument("--end", required=True)
+    p.add_argument("--purpose", default="")
+    p.add_argument("--title", default="")
+    p.add_argument("--content", default="")
+    p.add_argument("--member", action="append", default=[], help="함께 쓰는 학내 구성원 이름:학번 (여러 번)")
+    p.add_argument("--no-self", action="store_true", help="신청자 본인은 사용자 명단에서 빼기")
+    p.add_argument("--outside", type=int, default=0, help="학외 인원 수")
+    p.add_argument("--group", default="")
+    p.add_argument("--phone", default="")
+    p.add_argument("--email", default="")
+    p.add_argument("--attach", action="append", default=[], help="첨부 파일 경로 (공문 등, 여러 번)")
+    p.add_argument("--confirm", action="append", default=[], help="학생이 확인한 항목 id (여러 번 또는 쉼표)")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(
+        facility.facility_book(
+            room=a.room, date=a.date, start=a.start, end=a.end, purpose=a.purpose, title=a.title, content=a.content,
+            companions=_companions(a.member), include_self=not a.no_self, outside_people=a.outside, group_name=a.group,
+            phone=a.phone, email=a.email, attachments=a.attach, confirmations=_conf(a.confirm), execute=a.execute,
+            allow_arbitrary_local=True,
+        ),
+        a.json, _fmt_facility_act))
+
+    p = sub.add_parser("cancel", help="내 예약 취소 (미리 보기, --execute로 취소)")
+    p.add_argument("reservation_no")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_cancel(reservation_no=a.reservation_no, execute=a.execute), a.json, _fmt_facility_act))
+
+    p = sub.add_parser("empty", help="빈 강의실 찾기 (조회 전용)")
+    p.add_argument("query", nargs="?", default="")
+    p.add_argument("--date", default="")
+    p.add_argument("--start", default="09:00")
+    p.add_argument("--end", default="10:00")
+    p.add_argument("--min-capacity", default="")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(
+        facility.facility_empty_classrooms(date=a.date, start=a.start, end=a.end, query=a.query, min_capacity=a.min_capacity, limit=a.limit),
+        a.json, _fmt_facility_empty))
+
+    p = sub.add_parser("repair-options", help="시설고장신고 캠퍼스·분류·건물·층·호실 코드")
+    p.add_argument("query", nargs="?", default="")
+    p.add_argument("--campus", default="")
+    p.add_argument("--building", default="")
+    p.add_argument("--floor", default="")
+    p.add_argument("--limit", type=int, default=60)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(
+        facility.facility_repair_options(campus=a.campus, building=a.building, floor=a.floor, query=a.query, limit=a.limit),
+        a.json, _fmt_facility_repair_options))
+
+    p = sub.add_parser("repairs", help="내 시설고장신고")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_repair_reports(), a.json, _fmt_facility_repairs))
+
+    p = sub.add_parser("repair", help="시설고장신고 접수 (미리 보기, --execute로 접수)")
+    p.add_argument("building")
+    p.add_argument("content")
+    p.add_argument("--campus", default="11")
+    p.add_argument("--floor", default="")
+    p.add_argument("--room", default="")
+    p.add_argument("--category", default="")
+    p.add_argument("--visit-date", default="")
+    p.add_argument("--visit-time", default="")
+    p.add_argument("--phone", default="")
+    p.add_argument("--email", default="")
+    p.add_argument("--photo", action="append", default=[], help="사진 경로 (각 1.5MB 이하, 여러 번)")
+    p.add_argument("--confirm", action="append", default=[], help="학생이 확인한 항목 id (privacy, absent_entry)")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(
+        facility.facility_repair_submit(
+            campus=a.campus, building=a.building, content=a.content, floor=a.floor, room=a.room, category=a.category,
+            visit_date=a.visit_date, visit_time=a.visit_time, phone=a.phone, email=a.email, photos=a.photo,
+            confirmations=_conf(a.confirm), execute=a.execute, allow_arbitrary_local=True,
+        ),
+        a.json, _fmt_facility_act))
+
+    p = sub.add_parser("repair-cancel", help="접수 전 시설고장신고 취소 (미리 보기, --execute로 취소)")
+    p.add_argument("report_id")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_repair_cancel(report_id=a.report_id, execute=a.execute), a.json, _fmt_facility_act))
+
+    p = sub.add_parser("venues", help="두레문예관·풍산마당·파워플랜트·학생회관 등 대관 방법과 연락처")
+    p.add_argument("venue", nargs="?", default="")
+    p.add_argument("--offline", action="store_true", help="공식 페이지를 읽지 않고 저장된 안내만")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda a: _emit(facility.facility_venues(venue=a.venue, live=not a.offline), a.json, _fmt_facility_venues))
+
+
+def _fmt_facility_status(d: dict[str, Any]) -> None:
+    print("예약 가능" if d.get("can_book") else "지금 예약 불가")
+    if d.get("booking_as"):
+        print(f"  신분: {d['booking_as']}")
+    for g in d.get("groups") or []:
+        print(f"  소속 단체: {g.get('name')} ({'단체 예약 가능' if g.get('can_book_as_group') else '단체 예약 불가'})")
+    if d.get("restriction"):
+        print(f"  제한: {d['restriction']}")
+    m = d.get("my_reservations") or {}
+    print(f"  내 예약 {m.get('total', 0)}건 (진행 중 {m.get('active', 0)}건)")
+    if d.get("message"):
+        print(f"  {d['message']}")
+
+
+def _fmt_facility_room_line(r: dict[str, Any]) -> str:
+    bits = [r.get("type") or "", f"{r['capacity']}명" if r.get("capacity") else "", r.get("hours") or "", r.get("days") or ""]
+    flags = []
+    if r.get("approval_needed"):
+        flags.append("승인 필요")
+    if r.get("paid"):
+        flags.append(f"유료 {r.get('fee') or ''}".strip())
+    if r.get("official_letter_required"):
+        flags.append("공문 필요")
+    return f"{r.get('space_cd')}  {r.get('building')} {r.get('room_no') or ''} {r.get('room')}  " + " · ".join(b for b in bits + flags if b)
+
+
+def _fmt_facility_rooms(d: dict[str, Any]) -> None:
+    head = f"{d['date']} " if d.get("date") else ""
+    print(f"{head}예약할 수 있는 공간 {d.get('count', 0)}곳")
+    for r in d.get("rooms") or []:
+        print("  " + _fmt_facility_room_line(r))
+    for w in d.get("why_empty") or []:
+        print(f"  - {w}")
+
+
+def _fmt_facility_room(d: dict[str, Any]) -> None:
+    print(_fmt_facility_room_line(d.get("room") or {}))
+    if d.get("staffed_hours"):
+        print("  관리자 상주: " + ", ".join(f"{v}" for v in d["staffed_hours"].values() if v))
+    if d.get("approval_hours"):
+        print(f"  승인 처리: {d['approval_hours']}")
+    for h in d.get("holidays") or []:
+        print(f"  휴일 {h['date']} {h.get('name', '')}")
+    for b in d.get("blocked") or []:
+        print(f"  차단 {b['date']} {b.get('time', '')} {b.get('reason', '')}")
+    for f in d.get("free_slots") or []:
+        print(f"  {f['date']} 빈 시간: {', '.join(f['free']) or '없음'}")
+    for b in d.get("bookings") or []:
+        print(f"  예약됨 {b['date']} {b['time']} ({b['status']})")
+    r = d.get("booking_rules") or {}
+    if r:
+        print(f"  규칙: 신청 기간 {r.get('apply_window', '-')}, {r.get('min_hours')}~{r.get('max_hours')}시간, 승인 {'필요' if r.get('approval_needed') else '자동'}")
+    if d.get("rules_text"):
+        print("  안내: " + d["rules_text"][:600].replace("\n", "\n        "))
+
+
+def _fmt_facility_purposes(d: dict[str, Any]) -> None:
+    for p in d.get("purposes") or []:
+        print(f"  {p['code']}  {p['label']}")
+
+
+def _fmt_facility_my(d: dict[str, Any]) -> None:
+    print(d.get("message", ""))
+    for r in d.get("reservations") or []:
+        line = f"  {r.get('reservation_no')}  {r.get('room', r.get('space_cd', ''))} {r.get('date', '')} {r.get('time', '')}  {r.get('status', '')} / {r.get('payment', '')}"
+        print(line + ("  [취소 가능]" if r.get("can_cancel") else ""))
+        if r.get("cancel_note"):
+            print(f"    {r['cancel_note']}")
+
+
+def _fmt_facility_empty(d: dict[str, Any]) -> None:
+    print(f"{d.get('date')} {d.get('time')} 빈 강의실 {d.get('count', 0)}곳 (전체 {d.get('total_empty', 0)})")
+    for r in d.get("rooms") or []:
+        print(f"  {r.get('building')} {r.get('room_no')} {r.get('room')}  {r.get('type', '')} {r.get('capacity', '')}명 {r.get('hours', '')}")
+    if d.get("note"):
+        print(f"  {d['note']}")
+
+
+def _fmt_facility_repair_options(d: dict[str, Any]) -> None:
+    for key, title in (("campuses", "캠퍼스"), ("categories", "고장 분류"), ("buildings", "건물"), ("floors", "층"), ("rooms", "호실")):
+        if d.get(key):
+            print(f"{title}: " + ", ".join(f"{x['code']} {x['name']}" for x in d[key]))
+
+
+def _fmt_facility_repairs(d: dict[str, Any]) -> None:
+    print(d.get("message", ""))
+    for r in d.get("reports") or []:
+        print(f"  #{r.get('report_id') or '-'}" + ("  [취소 가능]" if r.get("can_cancel") else ""))
+        for line in r.get("details") or []:
+            print(f"    {line}")
+    if d.get("note"):
+        print(f"  {d['note']}")
+
+
+def _fmt_facility_act(d: dict[str, Any]) -> None:
+    head = {
+        "preview": "[미리 보기, 아직 안 보냄]", "needs_input": "[입력 필요]", "needs_confirmation": "[학생 확인 필요]",
+        "blocked": "[보낼 수 없음]", "done": "[완료]", "refused": "[거절됨]",
+    }.get(d.get("status", ""), "")
+    print(f"{head} {d.get('message', '')}")
+    s = d.get("summary") or d.get("reservation") or d.get("report") or {}
+    for k, v in s.items():
+        if isinstance(v, (str, int)) and v != "":
+            print(f"  {k}: {v}")
+    for key in ("missing", "blockers", "warnings", "reasons", "problems"):
+        for x in d.get(key) or []:
+            print(f"  - {x}")
+    for c in d.get("needs_confirmation") or []:
+        req = "필수" if c.get("required", True) else "선택"
+        print(f"  확인 항목 [{c['id']}] ({req}) {c.get('label', '')}")
+        if c.get("text"):
+            print("    " + c["text"][:400].replace("\n", "\n    "))
+    if d.get("after"):
+        print(f"  {d['after']}")
+
+
+def _fmt_facility_venues(d: dict[str, Any]) -> None:
+    for v in d.get("venues") or []:
+        print(f"[{v['id']}] {v['name']}")
+        for key, title in (("who", "대상"), ("how", "신청"), ("rules", "규칙"), ("booking", "예약")):
+            if v.get(key):
+                print(f"  {title}: {v[key]}")
+        for c in v.get("contacts") or []:
+            print(f"  연락처: {c}")
+        for l in v.get("links") or []:
+            print(f"  링크: {l['label']} {l['url']}")
+    for p in d.get("problems") or []:
+        print(f"  (공식 페이지를 못 읽음: {p})")
+
+
+# ---- stage 9: sports ----
+def _fmt_sports_facilities(d: dict[str, Any]) -> None:
+    print(f"[스포츠진흥원 체육시설] {d['count']}곳")
+    cur = None
+    for f in d["facilities"]:
+        if f["category"] != cur:
+            cur = f["category"]
+            print(f"■ {cur}")
+        maxm = f"최대 {f['max_minutes_per_booking']}분" if f.get("max_minutes_per_booking") else ""
+        print(f"- {f['facility']} {f['name']}: {f['open']}~{f['close']}, 최소 {f['min_people']}명, {maxm}, {f['limit']}, {f['fee']}")
+        print(f"    예약: {f['booking_cycle']} ({f['booking_window']})")
+        if f.get("notice"):
+            print("    안내: " + f["notice"].replace("\n", " ")[:200])
+    for n in d.get("notes") or []:
+        print(f"※ {n}")
+
+
+def _fmt_sports_calendar(d: dict[str, Any]) -> None:
+    print(f"[{d['facility']} {d['name']}] {d['month']} 예약 가능한 날: {', '.join(x[5:] for x in d['bookable_dates']) or '없음'}")
+    for day in d["days"]:
+        mark = "예약가능" if day["bookable"] else "예약불가"
+        times = ", ".join(f"{b['start']}~{b['end']}" for b in day["booked"])
+        print(f"  {day['date']}({day['weekday']}) {mark} · 예약 {day['booked_count']}건" + (f" [{times}]" if times else ""))
+
+
+def _fmt_sports_slots(d: dict[str, Any]) -> None:
+    flag = {True: "예약 가능한 날", False: "지금 예약할 수 없는 날", None: "예약 가능 여부 확인 못 함"}[d.get("bookable_date")]
+    print(f"[{d['facility']} {d['name']}] {d['date']} ({flag}) 빈 시간 {d['free_count']}칸")
+    for s in d["slots"]:
+        print(f"  {s['start']}~{s['end']} {'O 비어 있음' if s['free'] else 'X 예약됨'}")
+    r = d.get("rules") or {}
+    if r:
+        print(f"  규칙: 최소 {r.get('min_people')}명, 1회 최대 {r.get('max_minutes_per_booking')}분, {r.get('limit')}, 예약 기간 {r.get('booking_window')}")
+    for n in d.get("notes") or []:
+        print(f"※ {n}")
+
+
+def _fmt_sports_posco(d: dict[str, Any]) -> None:
+    for p in d["pages"]:
+        print(f"[포스코스포츠센터 · {p['title']}] {p['url']}")
+        for sec in p["sections"]:
+            if sec["heading"]:
+                print(f"■ {sec['heading']}")
+            for t in sec["tables"]:
+                for row in t["rows"]:
+                    print("  " + " | ".join(row))
+            for n in sec["notes"]:
+                print(f"  - {n}")
+    if d.get("registration_schedule"):
+        print("[강습 접수 시작일]")
+        for s in d["registration_schedule"]:
+            print(f"  {s['date']} {s['kind']} ({s['calendar']})")
+        print(f"  ※ {d['schedule_note']}")
+    print(f"※ {d['registration']}")
+
+
+def _fmt_sports_login(d: dict[str, Any]) -> None:
+    if d.get("number"):
+        print(f"휴대폰 앱에서 고를 번호: {d['number']} (3분 안에)")
+    print(d.get("message", ""))
+    if d.get("help"):
+        print(d["help"])
+
+
+def _fmt_sports_my(d: dict[str, Any]) -> None:
+    print("[내 체육시설 예약] (화면 형식 미확인)")
+    for t in d["tables"]:
+        for row in t["rows"]:
+            print("  " + " | ".join(row))
+    for c in d.get("cancel_candidates") or []:
+        print(f"  취소 가능: 예약 번호 {c['reservation']} · {' '.join(c['row'][:4])}")
+
+
+def _fmt_sports_act(d: dict[str, Any]) -> None:
+    status = d.get("status", "")
+    print(f"[{status}] {d.get('message', '')}")
+    p = d.get("plan")
+    if p:
+        print(f"  {p['facility']} {p['name']} {p['date']} {p['start']}~{p['end']} ({p['minutes']}분), 함께 쓰는 사람 {p['members_count']}명 / 최소 {p['min_people']}명")
+    for x in d.get("problems") or []:
+        print(f"  ! {x}")
+    if d.get("form_note"):
+        print(f"  ※ {d['form_note']}")
+    for c in d.get("needs_confirmation") or []:
+        need = "필수" if c.get("required") else "선택"
+        print(f"  확인 [{c['id']}] ({need}) {c['text']}")
+    if d.get("pledge_text"):
+        print("  서약 내용: " + d["pledge_text"].replace("\n", " ")[:400])
+    if d.get("request"):
+        print(f"  보낼 요청: {d['request']['method']} {d['request']['path']}")
+    if d.get("site_message"):
+        print(f"  사이트 응답: {d['site_message']}")
+
+
+def _add_sports_parser(top) -> None:
+    p_sp = top.add_parser("sports", help="스포츠진흥원 체육시설 조회·예약, 포스코스포츠센터 안내")
+    sub = p_sp.add_subparsers(dest="action", required=True)
+
+    s = sub.add_parser("facilities", help="체육시설 목록과 예약 규칙 (로그인 없이)")
+    s.add_argument("query", nargs="?", default="")
+    s.add_argument("--category", default="")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_facilities(a.category, a.query), a.json, _fmt_sports_facilities))
+
+    s = sub.add_parser("calendar", help="시설 한 곳의 달력 (예약 가능한 날, 날짜별 예약 건수)")
+    s.add_argument("facility")
+    s.add_argument("--month", default="")
+    s.add_argument("--bookable", action="store_true", help="예약 가능한 날만")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_calendar(a.facility, month=a.month, bookable_only=a.bookable), a.json, _fmt_sports_calendar))
+
+    s = sub.add_parser("slots", help="시설 한 곳의 날짜별 빈 시간")
+    s.add_argument("facility")
+    s.add_argument("--date", default="")
+    s.add_argument("--free", action="store_true", help="빈 시간만")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_slots(a.facility, date=a.date, free_only=a.free), a.json, _fmt_sports_slots))
+
+    s = sub.add_parser("posco", help="포스코스포츠센터 이용 시간·접수 일정·요금표")
+    s.add_argument("topic", nargs="?", default="hours", choices=[*sports.POSCO_TOPICS, "all"])
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_posco_info(a.topic), a.json, _fmt_sports_posco))
+
+    s = sub.add_parser("login", help="휴대폰 앱 승인으로 예약 사이트 로그인 시작 (서울대 통합 아이디)")
+    s.add_argument("user_id")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_login(a.user_id), a.json, _fmt_sports_login))
+
+    s = sub.add_parser("login-check", help="휴대폰 승인 확인, 로그인 완료")
+    s.add_argument("--wait", type=int, default=60, help="승인을 기다릴 최대 초 (최대 90)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_login_check(wait_sec=a.wait), a.json, _fmt_sports_login))
+
+    s = sub.add_parser("logout", help="저장된 예약 사이트 로그인 정보 지우기 (이 컴퓨터만)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_logout_local(), a.json, _fmt_sports_login))
+
+    s = sub.add_parser("my", help="내 체육시설 예약")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_my_reservations(), a.json, _fmt_sports_my))
+
+    s = sub.add_parser("book", help="체육시설 예약 (기본 미리 보기)")
+    s.add_argument("facility")
+    s.add_argument("--date", required=True)
+    s.add_argument("--start", required=True)
+    s.add_argument("--hours", type=float, default=1)
+    s.add_argument("--member", action="append", default=[], help="함께 쓰는 사람 '이름:학번' (여러 번)")
+    s.add_argument("--confirm", action="append", default=[], help="학생이 확인한 항목 id (여러 번)")
+    s.add_argument("--execute", action="store_true", help="실제로 예약")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(
+        func=lambda a: _emit(
+            sports.sports_book(
+                a.facility, date=a.date, start=a.start, hours=a.hours,
+                members=[{"name": m.split(":", 1)[0].strip(), "student_id": m.split(":", 1)[1].strip() if ":" in m else ""} for m in a.member],
+                confirm=a.confirm, execute=a.execute,
+            ),
+            a.json,
+            _fmt_sports_act,
+        )
+    )
+
+    s = sub.add_parser("cancel", help="내 예약 취소 (기본 미리 보기)")
+    s.add_argument("reservation")
+    s.add_argument("--execute", action="store_true", help="실제로 취소")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=lambda a: _emit(sports.sports_cancel(a.reservation, execute=a.execute), a.json, _fmt_sports_act))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1588,6 +2929,11 @@ def build_parser() -> argparse.ArgumentParser:
             print("(못 읽은 쪽: " + ", ".join(f["page"] for f in d["failed_sources"]) + ")")
 
     sp_cbd.set_defaults(func=lambda a: _emit(campus.campus_building(a.query), a.json, _fmt_cbd))
+    _add_extra_parser(top)
+    _add_career_parser(top)
+    _add_dorm_parser(top)
+    _add_facility_parser(top)
+    _add_sports_parser(top)
 
     # 6-2. snu mysnu (personal academic records)
     p_my = top.add_parser("mysnu", help="마이스누 성적·졸업요건·학적·등록금·증명서·강의평가·강좌설문 (로그인 필요)")

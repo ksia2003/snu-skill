@@ -173,6 +173,85 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 - 보안숫자는 사람이 그림을 보고 직접 읽은 숫자만 넣는다. 그림을 자동으로 읽지 않는다.
 - 수강신청 사이트는 한 계정에 세션 하나라서, `my`/`act`가 세션을 열면 사용자의 다른 수강신청 화면이 로그아웃된다. 수강신청 시간에는 이걸 먼저 알려 준다.
 
+## 6-1. 학생 생활: 비교과·경력개발·기숙사·공간·체육시설
+
+### 비교과 프로그램 (`snu extra`, extra.snu.ac.kr)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 비교과 프로그램 검색 (로그인 불필요) | `"$SNU" extra programs --keyword "<검색어>" [--status all] [--competency 자기관리역량] [--sort deadline]` |
+| 검색 조건 코드표 | `"$SNU" extra codes` |
+| 프로그램 상세 (일정·대상·회차·첨부·문의처) | `"$SNU" extra program PGM01<번호>` |
+| 이번 주 신청 시작·마감 / 한 달 달력 | `"$SNU" extra deadlines [--month YYYY-MM]` |
+| 비교과 공지사항·자료실 | `"$SNU" extra notices [--board library] [--query ...]`, 본문 `"$SNU" extra notice <id>` |
+| 내 활동 건수 / 신청내역·활동이력 (로그인) | `"$SNU" extra me`, `"$SNU" extra history` |
+| 내 튜터링·학생자율교육·상담·스크랩·메시지 등 (로그인) | `"$SNU" extra my tutoring\|self_directed\|counselling\|scraps\|messages\|bk\|selection\|competency\|learning_style` |
+| 신청 양식 질문·동의 항목 보기 | `"$SNU" extra apply-form PGM01<번호>` |
+| 프로그램 신청 (기본 미리 보기) | `"$SNU" extra apply PGM01<번호> --answer 0=<보기> --answer 1=<글> --confirm privacy [--execute]` (동의는 학생이 직접 한 것만 `--confirm`) |
+| 신청 취소 (취소하면 재신청 불가) | `"$SNU" extra cancel PGM01<번호> [--execute]` |
+| 관심 프로그램 스크랩 추가·해제 | `"$SNU" extra scrap PGM01<번호> [--off] [--execute]` |
+| 학습상담·글쓰기상담 빈 시간 | `"$SNU" extra counsel-slots learning\|writing [--date YYYY-MM-DD] [--free]` |
+| 상담 예약·취소 (기본 미리 보기) | `"$SNU" extra counsel-book learning <slot> --answer counslDmndCtnt=... --answer counslAplyResn=... --confirm check01 [--execute]`, `"$SNU" extra counsel-cancel <booking_id> [--execute]` |
+
+### 경력개발센터 (`snu career`, career.snu.ac.kr)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 경력개발센터 공지 목록·검색 / 공지 하나 (본문·첨부, 비로그인) | `"$SNU" career notices [--query 검색어]` / `"$SNU" career notice <no>` |
+| 기업 채용설명회·채용상담 / 센터 행사 달력 (비로그인) | `"$SNU" career events [recruit\|center] [--month 2026-12] [--date 2026-12-17]` |
+| 졸업생 취업·진학 현황 (단과대·학과별, 비로그인) | `"$SNU" career stats [univ\|grad] [--year 2024] [--college 공과대학]` |
+| 채용정보 검색 (공개채용·추천채용·인턴십·아르바이트·기타, 지역·업종·직종·기업분류·채용형태 필터) | `"$SNU" career jobs [open\|recommend\|internship\|alba\|service] [--query 키워드] [--region 서울] [--company-class 외국계] [--work-style 정규직] [--open]` / 필터 코드: `career job-filters` |
+| 채용 공고 하나 (기업 정보·본문·첨부·지원 URL/이메일) | `"$SNU" career job open <job_id>` |
+| 경력개발센터 프로그램 지금 신청 가능 여부 (진로검사·개인상담·클리닉·VR 면접 등) | `"$SNU" career programs [G06] [--text]` |
+| 개인상담·진로검사 해석상담·VR 면접 체험실 빈 시간 | `"$SNU" career slots G02\|G01\|G11 [--month 2026-12] [--date …] [--free]` |
+| 프로그램 신청·상담/VR 예약 (미리 보기로 신청서 문항 확인 → `--answer 문항=답` → 학생 동의 `--confirm privacy_consent` → `--execute`) | `"$SNU" career apply G11 --date 2026-12-16 --time VT10 --room 1 --answer 학년=4 --gender 여 --email … --mobile …` |
+| 내 신청 내역 / 신청 수정 / 취소 | `"$SNU" career my [program\|vr\|mentoring_questions]` / `career edit <id> --answer …` / `career cancel <id> [--vr]` |
+| 동문 멘토 찾기 / 멘토에게 질문 / 내 질문 삭제 | `"$SNU" career mentors [--category 해외/외국계기업] [--query 회사]` / `career ask <mentor_no> --title … --content … --interests … --business-type … --job-type …` / `career ask-delete <no>` |
+
+### 관악학생생활관 기숙사 (`snu dorm`)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 기숙사 입주·퇴거 안내 (신청자격·선발·입실·퇴거·환불) | `"$SNU" dorm info [eligibility\|apply\|selection\|registration\|fees\|move_in\|abandon\|move_out\|checkout_how\|refund]` |
+| 기숙사 관리비·보증금·환불 기준 | `"$SNU" dorm fees` |
+| 기숙사 식당 식단 (901동 아워홈·919동 생협) | `"$SNU" dorm menu [YYYY-MM-DD\|내일] [--meal 점심]` |
+| 내 기숙사 신청·합격·배정·거주·관리비·퇴거 현황 | `"$SNU" dorm status` |
+| 기숙사 신청 코드표 (은행·퇴거 사유 등) | `"$SNU" dorm codes [bank,checkout_reason_detail,...]` |
+| 관악사·LnL 입주신청/취소 (기본 미리 보기) | `"$SNU" dorm apply --building general_double --guardian 부,... --guardian 모,... [--program lnl] [--confirm <id,...>] [--cancel] [--execute]` |
+| 호실선택사항 (방고정 해지·룸메이트·여성전용동·생활패턴) | `"$SNU" dorm room-option <unfix\|roommate\|female_only\|early_sleeper\|none> [--roommate 학번] [--execute]` |
+| 입주포기 / 완전퇴거 신청·취소 (기본 미리 보기) | `"$SNU" dorm abandon --reason ... [--refund-bank 은행 --refund-account 계좌]` / `"$SNU" dorm checkout --date YYYY-MM-DD --reason ... --reason-detail ... [--cancel] [--execute]` |
+| 임시퇴거 (취소 불가, 확인 id 필요) | `"$SNU" dorm temp-checkout --date YYYY-MM-DD --confirm temp_checkout_no_cancel [--execute]` |
+
+### 공간 예약 예약하샤·시설고장신고·학생 공간 대관 (`snu facility`)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 예약하샤 예약 자격·신분·소속 단체 | `"$SNU" facility status` |
+| 내가 예약할 수 있는 공간 / 날짜·시간·인원으로 빈 공간 찾기 | `"$SNU" facility rooms [67동]` / `"$SNU" facility rooms --date tomorrow --start 19:00 --end 21:00 --people 4` |
+| 공간 한 곳의 안내·빈 시간·기존 예약 시간·예약 규칙 | `"$SNU" facility room <공간코드\|이름> --date 2026-12-17 --days 3` |
+| 공간 예약 신청 (목적 코드는 `facility purposes`, 동반자 이름:학번, 학생이 읽고 동의한 항목만 `--confirm`, 미리 보기 → `--execute`) | `"$SNU" facility book <공간> --date ... --start 19:00 --end 21:00 --purpose RV14000004 --title ... --content ... --member 이름:학번 --confirm privacy,usage_guide,rules_pledge` |
+| 내 예약 / 취소 | `"$SNU" facility my` / `"$SNU" facility cancel <예약번호> [--execute]` |
+| 빈 강의실 찾기 (조회 전용) | `"$SNU" facility empty [건물] --date today --start 14:00 --end 15:00 [--min-capacity 30]` |
+| 시설고장신고 코드 (건물·층·호실·분류) / 내 신고 | `"$SNU" facility repair-options [건물이름] [--building 301 --floor FL01]` / `"$SNU" facility repairs` |
+| 시설고장신고 접수 (사진, 개인정보 동의는 학생이 확인) / 접수 전 취소 | `"$SNU" facility repair 301 "3층 남자화장실 세면대 물이 안 나와요" --floor FL03 --photo 사진.jpg --confirm privacy [--execute]` / `"$SNU" facility repair-cancel <번호> [--execute]` |
+| 두레문예관 연습실·공연장, 풍산마당, 파워플랜트, 학생회관 등 대관 방법·연락처 | `"$SNU" facility venues [풍산]` |
+
+### 체육시설 (`snu sports`, 스포츠진흥원·포스코스포츠센터)
+
+| 작업 | 실행 명령 |
+|---|---|
+| 스포츠진흥원 체육시설 목록·예약 규칙 (운동장·테니스코트·체육관·풋살장, 로그인 없이) | `"$SNU" sports facilities [풋살] [--category 71동]` |
+| 시설 달력: 예약 가능한 날·날짜별 예약 건수 / 날짜별 빈 시간 | `"$SNU" sports calendar <시설> [--month next]` / `"$SNU" sports slots <시설> --date tomorrow [--free]` |
+| 예약 사이트 로그인 (휴대폰 Pass-Ni 앱 승인, 비밀번호 없음) | `"$SNU" sports login <통합아이디>` → 앱에서 번호 고르고 승인 → `"$SNU" sports login-check` |
+| 체육시설 예약 (동반자 이름:학번, 학생이 확인한 항목 `--confirm`, 미리 보기 → `--execute`) | `"$SNU" sports book <시설> --date 2026-12-18 --start 19:00 --hours 2 --member 이름:학번 ... --confirm members --confirm pledge` |
+| 내 체육시설 예약 / 취소 | `"$SNU" sports my` / `"$SNU" sports cancel <예약번호> [--execute]` |
+| 포스코스포츠센터 이용 시간·강습 접수 일정·요금표 (수영·헬스·PT·GX·골프·스쿼시) | `"$SNU" sports posco [hours\|swim\|fitness\|golf\|squash\|package\|multi\|locker\|procedure\|all]` |
+
+- 실행 명령(신청·예약·취소·퇴거 등)은 모두 기본이 미리 보기이고 `--execute`(MCP `execute=true`)일 때만 보낸다. full 모드에서만 열린다.
+- 서약·동의·확인처럼 학생 본인이 하는 진술은 도구가 체크하지 않는다. 미리 보기가 돌려준 id를 학생이 동의한 뒤에만 `--confirm`으로 넘긴다.
+- 외박: 관악학생생활관은 온라인 외박 신청이 없어(동에서 처리). 함춘사 외박은 다루지 않아.
+- 체육시설 예약 사이트는 통합 로그인이 아니라 자체 로그인(Pass-Ni 스마트로그인 휴대폰 승인)을 쓴다: `snu sports login <아이디>` 후 학생이 휴대폰에서 승인, `snu sports login-check`.
+
 ## 7. 세부 레퍼런스
 
 - 중앙도서관 스터디룸·희망도서·상호대차 웹 신청 및 선택형 메신저 전송: [references/library.md](references/library.md)

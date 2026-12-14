@@ -92,8 +92,49 @@ the screen structure first. Act features are on the same list.
    and New Quizzes, which eTL runs as an outside tool. Students can't delete
    a submission on eTL, so there is no cancel.
 
-Later: career and extracurricular programs,
-dormitory and clinic bookings, counseling requests, password change.
+8. Student life: extracurricular programs, career center, dormitory, room
+   booking and sports facilities: done (`snu extra`, `snu career`, `snu dorm`,
+   `snu facility`, `snu sports`). extra.snu.ac.kr program search, detail,
+   deadlines, notices, my history and lists, apply (the program's own
+   questions; consents as confirm ids), cancel, scrap, learning/writing
+   counselling booking. career.snu.ac.kr notices, event calendars, job
+   statistics, all job boards with every filter, program groups G01–G11, slot
+   calendars (counselling, career test, VR interview), my applications,
+   mentoring; apply, VR booking, edit, cancel, mentoring questions.
+   관악학생생활관 guide pages, fees, cafeteria menus, my applications,
+   results, room, fees and checkout history; move-in application (관악사,
+   LnL), room options, 입주포기, full and temporary checkout. 예약하샤
+   (ssims) rooms, availability search, room detail, my reservations, booking
+   (companions checked, person fields RSA-encrypted as the site does) and
+   cancel; 시설고장신고 (sfims) report and cancel; a guide to the student and
+   cultural venues booked by email or letter. 스포츠진흥원 facilities, rules,
+   bookable days and free hours (public), its own phone-approval login, my
+   reservations, booking and cancel; POSCO sports center hours and fees
+   (front desk only). Every act previews by default and is full mode only.
+   Still open: a live send of each act (request shapes read from the sites'
+   scripts, `verified: false`), programs that need an uploaded file or a
+   portfolio résumé, group-only classroom booking (refused for an individual
+   student), the sports site's logged-in pages (never seen: needs the
+   student's phone approval), 함춘사 (연건) applications and 외박, which
+   관악사 doesn't offer online.
+
+Later: clinic bookings, counseling requests, password change.
+
+## Remaining work (left after stage 9)
+
+- Four more 관악학생생활관 notice boards (생활관 NOW, LnL공지, 안전교육, 자료실) for
+  `dept_boards.py`; board ids are in the stage-9 notes but weren't fetched.
+- One shared fix for late login cookies: the library fix (commit 4ff22fd waits
+  for cookies the server browser hands over late and deletes the leftover
+  capture file) should become one shared helper used by every module that
+  captures a site's cookies after SSO (mySNU, course registration, library
+  seats, extracurricular, career, facility).
+- One shared Korea-time "today": the certificate fix (commit 9cd574e) found
+  that the server runs in UTC, so dates compared with the school's (Korean)
+  dates are off by a day. Replace every `date.today()` / `datetime.now()`
+  used for school dates with one KST helper and add tests.
+- One live send per new act, done by the student on their own account (see
+  each module's notes), to turn `verified: false` into checked request shapes.
 
 ## Act features: all open
 

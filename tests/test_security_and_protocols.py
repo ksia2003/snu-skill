@@ -557,7 +557,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertEqual(lines[0]["error"]["code"], -32700)
         self.assertEqual(lines[1]["result"]["protocolVersion"], "2025-06-18")
         self.assertEqual(lines[2]["error"]["code"], -32600)
-        self.assertEqual(len(lines[3]["result"]["tools"]), 20)
+        self.assertEqual(len(lines[3]["result"]["tools"]), 38)
 
     def test_http_connector_all_guards_version_headers_live_rotation_and_openai_files(self) -> None:
         """Full HTTP suite (restored R4-L06): Host/Origin, `?token=` 401, GET 405, batch 400, 202, rotation -> file 403."""
@@ -936,7 +936,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_server._resolve_effective_access_mode("typo-mode")
 
-        for mode, expected_n in (("public", 20), ("personal-read", 57), ("full", 77)):
+        for mode, expected_n in (("public", 38), ("personal-read", 102), ("full", 143)):
             mcp_tools = mcp_server.build_mcp_tool_list(access_mode=mode)
             oa_spec = mcp_server.build_openapi_spec("https://snu.example.com", access_mode=mode)
             mcp_names = [t["name"] for t in mcp_tools]

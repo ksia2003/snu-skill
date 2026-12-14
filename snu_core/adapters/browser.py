@@ -1299,8 +1299,16 @@ class ServerBrowserAdapter:
             return False
 
     def save_state(self, state_path: Path) -> bool:
-        proc = self._run(["state", "save", str(state_path)], timeout=20)
-        if proc.returncode == 0 and paths.is_valid_browser_state_file(state_path):
+        # A busy server (many browser processes) can take well over 20 s to dump state:
+        # wait longer and try once more instead of failing the whole login-backed call.
+        proc = None
+        for limit in (60, 90):
+            try:
+                proc = self._run(["state", "save", str(state_path)], timeout=limit)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if proc is not None and proc.returncode == 0 and paths.is_valid_browser_state_file(state_path):
             try:
                 os.chmod(state_path, 0o600)
             except OSError:
