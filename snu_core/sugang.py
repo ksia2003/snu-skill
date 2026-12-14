@@ -558,7 +558,7 @@ def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]
     return total, courses
 
 
-_ET_AL_PROF_RE = re.compile(r"(?:^|[\s(\[+,;/·|])외\s*(\d+)\s*(?:명|인)(?=$|[\s)\].,;/·|])")
+_ET_AL_PROF_RE = re.compile(r"(?:^|[\s(\[+,;/·|])외\s*(\d+)\s*(?:명|인)\b")
 _SINGLE_LEAD_ROLE_RE = re.compile(r"\(\s*(?:대표교수|lead\s+instructor)\s*\)", re.I)
 
 

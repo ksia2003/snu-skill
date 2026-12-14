@@ -4587,6 +4587,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertFalse(sugang._professors_same_person("김철수 (외 1명)", "김철수 (외 2명)"))
         self.assertFalse(sugang._professors_same_person("김철수 (외 1명)", "김철수"))
         self.assertTrue(sugang._professors_same_person("김철수 (외 1명)", "김철수 / 이진"))
+        self.assertFalse(sugang._professors_same_person("김철수 외 1명(공동강의)", "김철수 외 2명(공동강의)"))
+        self.assertFalse(sugang._professors_same_person("김철수 외 1명[공동강의]", "김철수 외 2명[공동강의]"))
 
 
 if __name__ == "__main__":

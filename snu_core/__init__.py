@@ -1,3 +1,3 @@
 """SNU Universal Skill, CLI, MCP Server, and Web AI Connector."""
 
-__version__ = "0.4.7"
+__version__ = "0.4.8"
