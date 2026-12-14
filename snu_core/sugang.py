@@ -502,6 +502,144 @@ def resolve_department(
     )
 
 
+def _norm_major_name(raw: str) -> str:
+    s = _norm_dept_name(raw)
+    for pre in ("연합전공", "연계전공", "융합전공", "학생설계전공"):
+        if s.startswith(pre) and len(s) > len(pre):
+            s = s[len(pre):]
+    return s
+
+
+def _union_major_rows(open_year: int, shtm: str) -> list[dict[str, str]]:
+    meta = _sugang_post_json(
+        "/sugang/cc/cc100ajax.action", {"srchOpenSchyy": str(open_year), "srchOpenShtm": shtm}
+    )
+    rows: list[dict[str, str]] = []
+    for u in meta.get("UNION_DEPT") or []:
+        if not isinstance(u, dict):
+            continue
+        raw_cd = str(u.get("deptCd") or "").strip()
+        up_cd, _, dept_cd = raw_cd.partition("|")
+        if not (_DEPT_CODE_RE.fullmatch(up_cd or "") and _DEPT_CODE_RE.fullmatch(dept_cd or "")):
+            continue
+        rows.append({
+            "kind": "union_major",
+            "code": raw_cd,
+            "college_code": up_cd,
+            "dept_code": dept_cd,
+            "name": _clean_line(str(u.get("deptKorNm") or "")),
+            "name_en": _clean_line(str(u.get("deptEngNm") or "")),
+        })
+    return rows
+
+
+def _detail_major_rows(dept_row: dict[str, str], open_year: int, shtm: str) -> list[dict[str, str]]:
+    if dept_row.get("kind") != "department":
+        return []
+    data = _sugang_post_json(
+        "/sugang/cc/cc100MjAjax.action",
+        {
+            "openUpDeptCd": dept_row["college_code"],
+            "openDeptCd": dept_row["dept_code"],
+            "srchOpenSchyy": str(open_year),
+            "srchOpenShtm": shtm,
+        },
+    )
+    rows: list[dict[str, str]] = []
+    for m in data.get("MJ") or []:
+        if not isinstance(m, dict):
+            continue
+        cd = str(m.get("deptCd") or "").strip()
+        if not cd or not _DEPT_CODE_RE.fullmatch(cd):
+            continue
+        rows.append({
+            "kind": "major",
+            "code": cd,
+            "name": _clean_line(str(m.get("deptKorNm") or "")),
+            "name_en": _clean_line(str(m.get("deptEngNm") or "")),
+        })
+    return rows
+
+
+def _pick_major(raw: str, rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    q = raw.strip()
+    exact_code = [r for r in rows if r["code"].lower() == q.lower()]
+    if exact_code:
+        return exact_code
+    nq = _norm_major_name(q)
+    if not nq:
+        return []
+    exact = [r for r in rows if _norm_major_name(r["name"]) == nq or _norm_dept_name(r["name"]) == _norm_dept_name(q)]
+    if exact:
+        return exact
+    return [
+        r for r in rows
+        if nq in _norm_major_name(r["name"]) or (r.get("name_en") and nq in _norm_dept_name(r["name_en"]))
+    ]
+
+
+def resolve_major(
+    major: str,
+    *,
+    dept_row: dict[str, str] | None,
+    open_year: int,
+    shtm: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """
+    Map a 세부전공 (major inside a department) or a 연합·연계전공 name/code to search form fields.
+
+    Returns `(major_row, form_fields)`. With a department the department's own majors are tried first;
+    연합·연계전공 are tried after that (and alone when no department is given).
+    """
+    raw = (major or "").strip()
+    if not raw:
+        raise security.InputValidationError("전공 이름(`major`)이 비어 있어.")
+    if len(raw) > 60:
+        raise security.InputValidationError("전공 이름(`major`)은 60자 이하여야 해.")
+    detail = _detail_major_rows(dept_row, open_year, shtm) if dept_row else []
+    hits = _pick_major(raw, detail)
+    if not hits:
+        hits = _pick_major(raw, _union_major_rows(open_year, shtm))
+    if len(hits) == 1:
+        h = hits[0]
+        if h["kind"] == "major":
+            return h, {"srchOpenMjCd": h["code"]}
+        return h, {"srchOpenUpDeptCd": h["college_code"], "srchOpenDeptCd": h["dept_code"]}
+    if not hits:
+        where = f"{dept_row['name']}의 세부전공이나 " if dept_row else ""
+        raise security.InputValidationError(
+            f"'{raw}'에 맞는 {where}연합·연계전공을 못 찾았어. `sugang_majors`(`snu sugang majors`)로 목록을 보고 다시 해 줘."
+        )
+    cand = "; ".join(f"{h['name']}({h['code']})" for h in hits[:12])
+    raise security.InputValidationError(f"'{raw}'에 맞는 전공이 여러 개야: {cand}. 이 중 하나로 다시 해 줘.")
+
+
+def sugang_majors(
+    department: str = "",
+    *,
+    year: int | None = None,
+    semester: str = "",
+) -> dict[str, Any]:
+    """List the 세부전공 of a department (if given) and every 연합·연계전공 open in the term."""
+    open_year, shtm_fg, deta_fg, sem_label, _explicit = _resolve_year_and_semester(year, semester)
+    shtm = f"{shtm_fg}{deta_fg}"
+    out: dict[str, Any] = {"ok": True, "year": open_year, "semester_label": sem_label}
+    if department and isinstance(department, str) and department.strip():
+        row = resolve_department(department.strip(), open_year=open_year, shtm=shtm)
+        out["department"] = row
+        if row["kind"] == "department":
+            majors = _detail_major_rows(row, open_year, shtm)
+            out["majors"] = [{k: m[k] for k in ("code", "name", "name_en")} for m in majors]
+            if not majors:
+                out["note"] = "이 학과는 수강편람에 따로 나뉜 세부전공이 없어. 학과 전체로 검색하면 돼."
+        else:
+            out["note"] = "단과대학을 줬어. 세부전공은 학과(부) 이름으로 물어봐야 나와."
+    union = _union_major_rows(open_year, shtm)
+    out["union_majors"] = [{k: u[k] for k in ("code", "name", "name_en")} for u in union]
+    out["how_to_use"] = "강좌 검색(`sugang_search`)의 `major`에 이름이나 코드를 넣으면 그 전공 강좌만 나와. 세부전공은 `department`도 같이 줘."
+    return out
+
+
 def _parse_classifications(raw: Any) -> list[str]:
     """`'전필,전선'`, `['전공']`, `'major_required'` -> ordered unique 교과구분 codes (`['B', 'C']`)."""
     if raw is None:
@@ -963,6 +1101,7 @@ def sugang_search(
     limit: int = 10,
     department: str = "",
     classification: Any = "",
+    major: str = "",
     _include_blank_professor: bool = False,
 ) -> dict[str, Any]:
     """
@@ -1010,6 +1149,17 @@ def sugang_search(
         extra_form["srchOpenUpDeptCd"] = dept_row["college_code"]
         if dept_row["kind"] == "department":
             extra_form["srchOpenDeptCd"] = dept_row["dept_code"]
+    major_row: dict[str, str] | None = None
+    if major:
+        if not isinstance(major, str):
+            raise security.InputValidationError("전공(`major`)은 문자열이어야 해.")
+        major_row, major_fields = resolve_major(
+            major, dept_row=dept_row, open_year=open_year, shtm=f"{shtm_fg}{deta_fg}"
+        )
+        if major_row["kind"] == "union_major":
+            extra_form.pop("srchOpenUpDeptCd", None)
+            extra_form.pop("srchOpenDeptCd", None)
+        extra_form.update(major_fields)
     extra_form.update(_classification_form_fields(class_codes))
 
     total, raw_seen, explicit_zero, courses = _execute_sugang_search_once(
@@ -1038,7 +1188,7 @@ def sugang_search(
         and not available_only
         and not explicit_sem
         and deta_fg == "U000300002"
-        and (parsed_q or prof_clean or dept_row or class_codes)
+        and (parsed_q or prof_clean or dept_row or class_codes or major_row)
     ):
         # During summer/winter seasonal periods, automatically fall back to a regular semester
         # ONLY when the seasonal search page explicitly confirmed 0 matching courses (`fc-orange == 0`).
@@ -1088,6 +1238,8 @@ def sugang_search(
     }
     if dept_row:
         out["department"] = dept_row
+    if major_row:
+        out["major"] = {k: major_row[k] for k in ("kind", "code", "name")}
     if class_codes:
         names = dict(CLASSIFICATION_CODES)
         out["classification"] = [names[c] for c in class_codes]

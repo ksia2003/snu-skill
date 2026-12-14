@@ -7,7 +7,8 @@ description: >-
   캠퍼스 생활·마이스누 포털(`snu portal`)의 학사일정·통합 공지·학식 메뉴 조회,
   관악캠퍼스(`snu campus`)의 셔틀 다음 차 시간·건물 번호/이름/강의실 찾기,
   마이스누(`snu mysnu`)의 내 성적·평점·졸업요건 충족 현황·학적(재학/휴학, 학년, 휴학·복학 신청 내역) 조회,
-  그리고 수강편람(`snu sugang`)의 강좌 검색·강의계획서·실시간 수강여석·장바구니 경쟁률 확인 및 첨부 계획서 열람을 수행할 때 사용한다.
+  그리고 수강편람·수강신청(`snu sugang`)의 강좌 검색(학과·세부 전공)·강의계획서·실시간 수강여석·장바구니 경쟁률 확인, 첨부 계획서 열람,
+  시간표 겹침·학점 합계·선수과목·재수강 확인, 관심강좌·장바구니 담기와 수강신청·취소(미리 보기 기본, 보안숫자는 사람이 입력)를 수행할 때 사용한다.
 ---
 
 # 서울대학교 (`snu`) 스킬
@@ -132,6 +133,15 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 강의계획서·수강제한·성적비중·주차계획·교재·AI 방침 | `"$SNU" sugang syllabus "<교과목번호 또는 과목명>" [--section 001] [--semester 2]` |
 | 분반별 실시간 수강여석·정원·장바구니 경쟁률·제한 규정 | `"$SNU" sugang seats "<교과목번호 또는 과목명>" [--section 001] [--semester 2]` |
 | 첨부 강의계획서 파일 다운로드 / PDF 즉시 열람 | `"$SNU" sugang download "<교과목번호 또는 과목명>"` / `"$SNU" sugang view "<교과목번호 또는 과목명>" --pages 1-3` |
+| 학과 안 세부 전공 목록 / 세부 전공 강좌 | `"$SNU" sugang majors "<학과>"` / `"$SNU" sugang search --dept "<학과>" --major "<세부 전공>"` |
+| 시간표 겹침·학점 합계·정원 마감·선수과목 (예: "이 과목들 같이 들을 수 있어?") | `"$SNU" sugang plan 4190.101(001) 4190.210(001) [--cap 18]` |
+| 예전에 들은 과목·재수강 가능 여부·선수과목 이수 확인 (로그인) | `"$SNU" sugang history 4190.101(001) ...` |
+| 내 관심강좌·장바구니·수강신청 내역 (로그인) | `"$SNU" sugang my [interest\|cart\|precart\|registered\|preregistered]` |
+| 관심강좌·장바구니 담기/빼기, 수강신청·취소 (로그인, `full` 모드) | `"$SNU" sugang act <동작> "<교과목번호(분반)>"` (미리 보기) → `--execute` → 보안숫자 그림을 사람에게 보여 주고 `--execute --code <숫자>` |
+
+- `act`는 `--execute` 없이는 아무것도 보내지 않는다. 사용자가 원한 동작이 맞는지 미리 보기로 확인한 뒤 보낸다.
+- 보안숫자는 사람이 그림을 보고 직접 읽은 숫자만 넣는다. 그림을 자동으로 읽지 않는다.
+- 수강신청 사이트는 한 계정에 세션 하나라서, `my`/`act`가 세션을 열면 사용자의 다른 수강신청 화면이 로그아웃된다. 수강신청 시간에는 이걸 먼저 알려 준다.
 
 ## 7. 세부 레퍼런스
 
@@ -140,6 +150,6 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 - 캠퍼스 생활·마이스누 학사일정·공지·학식 메뉴 안내: [references/portal.md](references/portal.md)
 - 캠퍼스 셔틀 시간표·건물 찾기 안내: [references/campus.md](references/campus.md)
 - 마이스누 내 성적·졸업요건·학적 안내: [references/mysnu.md](references/mysnu.md)
-- 수강편람 강좌·강의계획서·실시간 여석·도서관 교재 연동 안내: [references/sugang.md](references/sugang.md)
+- 수강편람 강좌·강의계획서·실시간 여석·도서관 교재 연동, 시간표 확인, 수강신청 실행 안내: [references/sugang.md](references/sugang.md)
 - 웹사이트 AI 플러그인/커넥터(`snu serve`) 및 로컬 MCP(`snu mcp`): [references/connectors.md](references/connectors.md)
 - 차기 서울대 서비스 모듈 확장 규약: [references/extending.md](references/extending.md)

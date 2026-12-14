@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, dept_notices, etl, library, mcp_server, mysnu, portal, registry, security, sugang
+from . import auth, campus, dept_notices, etl, library, mcp_server, mysnu, portal, registry, security, sugang, sugang_account, sugang_plan
 
 
 def _ensure_utf8_streams() -> None:
@@ -1317,6 +1317,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--class", dest="classification", default="",
         help="교과구분 (교양 / 전필 / 전선 / 전공(=전필+전선) / 일선 / 교직 / 논문 / 대학원 / 공통 / 학사, 쉼표로 여러 개)",
     )
+    sp_ssrc.add_argument(
+        "--major", default="",
+        help="학과 안 세부전공 또는 연합·연계전공 (예: --dept 전기정보공학부 --major 인공지능반도체, --major 계산과학). 목록은 `snu sugang majors`",
+    )
     sp_ssrc.add_argument("--year", type=int, default=None, help="학년도 (예: 2026)")
     sp_ssrc.add_argument("--semester", default="", help="학기 (1 / summer / 2 / winter)")
     sp_ssrc.add_argument("--course-type", default="", help="과정 구분 (all / undergrad·학사 / grad·대학원)")
@@ -1336,6 +1340,8 @@ def build_parser() -> argparse.ArgumentParser:
         if d.get("department"):
             dep = d["department"]
             filt.append(dep["name"] if dep["kind"] == "college" else f"{dep['college']} {dep['name']}")
+        if d.get("major"):
+            filt.append(d["major"]["name"])
         if d.get("classification"):
             filt.append("+".join(d["classification"]))
         filt_s = f" ({' / '.join(filt)})" if filt else ""
@@ -1382,6 +1388,7 @@ def build_parser() -> argparse.ArgumentParser:
                 limit=a.limit,
                 department=a.dept,
                 classification=a.classification,
+                major=a.major,
             ),
             a.json,
             _fmt_ssrc,
@@ -1610,6 +1617,152 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     sp_svw.set_defaults(func=_cmd_svw)
+
+    # snu sugang majors / plan / history / my / act
+    sp_smj = sug_sub.add_parser("majors", help="학과 세부전공·연합/연계전공 목록 (검색 --major 용, 비로그인)")
+    sp_smj.add_argument("dept", nargs="?", default="", help="학과(부) 이름 (생략하면 연합·연계전공만)")
+    sp_smj.add_argument("--year", type=int, default=None)
+    sp_smj.add_argument("--semester", default="")
+    sp_smj.add_argument("--json", action="store_true")
+
+    def _fmt_smj(d: dict[str, Any]) -> None:
+        print(f"[{d['year']}학년도 {d['semester_label']} 전공 목록]")
+        if d.get("department"):
+            print(f"\n■ {d['department']['name']} 세부전공")
+            for m in d.get("majors") or []:
+                print(f"- {m['name']} ({m['code']})")
+        if d.get("note"):
+            print(f"  {d['note']}")
+        print("\n■ 연합·연계전공")
+        for m in d.get("union_majors") or []:
+            print(f"- {m['name']} ({m['code']})")
+        print(f"\n{d['how_to_use']}")
+
+    sp_smj.set_defaults(
+        func=lambda a: _emit(sugang.sugang_majors(a.dept, year=a.year, semester=a.semester), a.json, _fmt_smj)
+    )
+
+    def _fmt_splan(d: dict[str, Any]) -> None:
+        term = f"{d.get('year')}학년도 {d.get('semester_label')}" if d.get("year") else "수강 계획"
+        print(f"[{term} 수강 계획] {d['course_count']}과목, {d['total_credits']}학점 (상한 {d['credit_cap']}학점)")
+        for c in d["courses"]:
+            seat = "마감" if c["is_full"] else (f"여석 {c['remaining_seats']}" if c["remaining_seats"] is not None else "인원 미확인")
+            print(f"- {c['spec']} {c['title']} | {c['credits']}학점 | {c['schedule'] or '시간 미정'} | {seat}")
+            if c.get("prerequisite"):
+                print(f"    선수과목: {c['prerequisite']}")
+        if d["clashes"]:
+            print("\n■ 시간 겹침")
+            for x in d["clashes"]:
+                print(f"- {x['a']} ↔ {x['b']}: {x['day']} {x['overlap']}")
+        else:
+            print("\n시간 겹치는 과목 없음")
+        for w in d.get("warnings") or []:
+            print(f"! {w}")
+        for u in d.get("unresolved") or []:
+            print(f"? {u['spec']}: {u['reason']}")
+            for cand in u.get("candidates") or []:
+                print(f"    {cand['spec']} {cand['title']} {cand['professor']} {cand['schedule']}")
+
+    sp_splan = sug_sub.add_parser("plan", help="고른 과목들의 학점 합계·상한, 시간 겹침, 마감, 선수과목 확인 (비로그인)")
+    sp_splan.add_argument("courses", nargs="+", help="교과목번호(분반), 예: 4190.101(001) 4190.210(001)")
+    sp_splan.add_argument("--year", type=int, default=None)
+    sp_splan.add_argument("--semester", default="", help="1 / summer / 2 / winter")
+    sp_splan.add_argument("--cap", type=int, default=18, help="학점 상한 (기본 18)")
+    sp_splan.add_argument("--no-prereq", action="store_true", help="강의계획서 선수과목을 읽지 않음")
+    sp_splan.add_argument("--json", action="store_true")
+    sp_splan.set_defaults(
+        func=lambda a: _emit(
+            sugang_plan.sugang_plan(
+                a.courses, year=a.year, semester=a.semester, credit_cap=a.cap, with_prerequisites=not a.no_prereq
+            ),
+            a.json,
+            _fmt_splan,
+        )
+    )
+
+    def _fmt_shist(d: dict[str, Any]) -> None:
+        print("[고른 과목과 내 성적 비교]")
+        for c in d["courses"]:
+            print(f"- {c['spec']} {c['title']}: {c['verdict']}")
+            if c.get("prerequisite_not_found"):
+                print(f"    성적표에서 못 찾은 선수과목: {', '.join(c['prerequisite_not_found'])}")
+        pl = d.get("plan") or {}
+        if pl.get("clashes"):
+            print("\n■ 시간 겹침: " + "; ".join(f"{x['a']}↔{x['b']} {x['day']} {x['overlap']}" for x in pl["clashes"]))
+        for w in pl.get("warnings") or []:
+            print(f"! {w}")
+
+    sp_shist = sug_sub.add_parser("history", help="고른 과목 중 이미 들은 과목·재수강 가능 여부·안 들은 선수과목 (마이스누 로그인 필요)")
+    sp_shist.add_argument("courses", nargs="+")
+    sp_shist.add_argument("--year", type=int, default=None)
+    sp_shist.add_argument("--semester", default="")
+    sp_shist.add_argument("--json", action="store_true")
+    sp_shist.set_defaults(
+        func=lambda a: _emit(
+            sugang_plan.sugang_history_check(a.courses, year=a.year, semester=a.semester), a.json, _fmt_shist
+        )
+    )
+
+    def _fmt_smy(d: dict[str, Any]) -> None:
+        print(f"[내 {d['label']}] {d['count']}과목")
+        for c in d.get("courses") or []:
+            extra = " | ".join(str(x) for x in (c.get("professor"), c.get("schedule")) if x)
+            print(f"- {c.get('course_code')}({c.get('section')}) {c.get('title') or ''}" + (f" | {extra}" if extra else ""))
+        for ln in d.get("page_lines") or []:
+            print(f"  {ln}")
+        for k in ("note", "session_note", "verified_note"):
+            if d.get(k):
+                print(f"* {d[k]}")
+
+    sp_smy = sug_sub.add_parser("my", help="내 관심강좌·장바구니·수강신청내역 등 (수강신청 사이트 로그인)")
+    sp_smy.add_argument("kind", nargs="?", default="cart", choices=list(sugang_account.LIST_KINDS))
+    sp_smy.add_argument("--json", action="store_true")
+    sp_smy.set_defaults(func=lambda a: _emit(sugang_account.sugang_my(a.kind), a.json, _fmt_smy))
+
+    def _fmt_sact(d: dict[str, Any]) -> None:
+        c = d["course"]
+        print(f"[{d['action_label']}] {c['course_code']}({c['section']}) {c['title']} — {c.get('professor') or ''}")
+        st = d.get("status")
+        if st == "preview":
+            print("미리 보기야. 아직 아무것도 보내지 않았어.")
+            print(f"- 보낼 곳: {d['would_send']['url']}")
+            print(f"- 보낼 값: {json.dumps(d['would_send']['form'], ensure_ascii=False)}")
+            print(f"- {d['next']}")
+        elif st == "needs_security_code":
+            print(f"보안숫자 그림: {d['security_code_image']}")
+            print(d.get("message") or d["next"])
+            print("그림의 숫자를 --code 로 주고 --execute 로 다시 실행해.")
+        else:
+            print(f"결과: {st} {('(' + d['code'] + ')') if d.get('code') else ''} {d.get('message') or ''}".rstrip())
+            if d.get("next"):
+                print(d["next"])
+        for w in d.get("warnings") or []:
+            print(f"! {w}")
+        if d.get("session_note"):
+            print(f"* {d['session_note']}")
+
+    sp_sact = sug_sub.add_parser(
+        "act",
+        help="수강신청·취소, 예비수강신청, 장바구니·관심강좌 담기/빼기 (기본 미리 보기, --execute 로 실제 전송)",
+    )
+    sp_sact.add_argument("action", choices=list(sugang_account.ACTIONS))
+    sp_sact.add_argument("course", help="교과목번호(분반), 예: 4190.101(001)")
+    sp_sact.add_argument("--year", type=int, default=None)
+    sp_sact.add_argument("--semester", default="")
+    sp_sact.add_argument("--execute", action="store_true", help="실제로 보냄 (없으면 미리 보기)")
+    sp_sact.add_argument("--code", default="", help="보안숫자 그림에 보이는 숫자")
+    sp_sact.add_argument("--confirm-retake", action="store_true", help="재이수(재수강) 확인에 동의")
+    sp_sact.add_argument("--json", action="store_true")
+    sp_sact.set_defaults(
+        func=lambda a: _emit(
+            sugang_account.sugang_act(
+                a.action, a.course, year=a.year, semester=a.semester, execute=a.execute,
+                security_code=a.code, confirm_retake=a.confirm_retake,
+            ),
+            a.json,
+            _fmt_sact,
+        )
+    )
 
     return p
 

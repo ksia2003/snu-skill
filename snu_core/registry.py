@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import auth, campus, dept_notices, etl, library, mysnu, portal, sugang
+from . import auth, campus, dept_notices, etl, library, mysnu, portal, sugang, sugang_account, sugang_plan
 
 ACCESS_MODES = ("public", "personal-read", "full")
 
@@ -893,6 +893,12 @@ TOOLS: list[ToolSpec] = [
                     "default": "",
                     "description": "개설 학과(부) 또는 단과대학 이름·줄임말·코드 (예: `화학생물공학부`, `화생공`, `컴공`, `공과대학`, `458`)",
                 },
+                "major": {
+                    "type": "string",
+                    "maxLength": 60,
+                    "default": "",
+                    "description": "학과 안 세부전공 또는 연합·연계전공 이름·코드 (예: `인공지능반도체` + department `전기정보공학부`, `계산과학`). 목록은 `sugang_majors`",
+                },
                 "classification": {
                     "type": "string",
                     "maxLength": 60,
@@ -945,6 +951,7 @@ TOOLS: list[ToolSpec] = [
             limit=a.get("limit", 10),
             department=a.get("department", ""),
             classification=a.get("classification", ""),
+            major=a.get("major", ""),
         ),
         read_only=True,
         access_tier="public",
@@ -1067,6 +1074,103 @@ TOOLS: list[ToolSpec] = [
         ),
         read_only=True,
         access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="sugang_majors",
+        summary="학과 세부전공·연합/연계전공 목록 (강좌 검색 `major` 필터용, 비로그인)",
+        description="수강편람에서 학과(부) 안의 세부전공(예: 전기정보공학부 → 융합전공 인공지능반도체)과 그 학기에 열린 연합·연계전공 목록을 코드와 함께 돌려줍니다. 학과를 생략하면 연합·연계전공만 줍니다. 결과의 이름이나 코드를 `sugang_search`의 `major`에 넣으면 그 전공 강좌만 검색됩니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "department": {"type": "string", "maxLength": 60, "default": "", "description": "학과(부) 이름·줄임말·코드"},
+                "year": {"type": "integer", "minimum": 2015, "maximum": 2100, "description": "개설 학년도 (생략 시 현재 수강편람 학년도)"},
+                "semester": {"type": "string", "enum": ["", "1", "summer", "2", "winter"], "default": "", "description": "학기 (`1`, `summer`, `2`, `winter`; 생략 시 현재 수강편람 학기)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang.sugang_majors(a.get("department", ""), year=a.get("year"), semester=a.get("semester", "")),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="sugang_plan",
+        summary="수강 계획 확인: 고른 과목들의 학점 합계·상한, 시간 겹침, 정원 마감, 선수과목 (비로그인)",
+        description="고른 강좌(교과목번호와 분반)를 수강편람에서 찾아 학점 합계와 상한(`credit_cap`, 기본 18학점) 초과 여부, 요일·시간이 겹치는 과목 쌍과 겹치는 시간, 지금 정원이 찬 강좌, 강의계획서의 선수과목을 돌려줍니다. 분반이 여러 개인 과목은 후보 분반 목록을 `unresolved`로 줍니다. 계절학기는 `semester`에 `summer`/`winter`. 이미 들은 과목·재수강 가능 여부는 `sugang_history_check`(본인 모드)로 확인합니다. 읽기만 합니다.",
+        schema={
+            "type": "object",
+            "required": ["courses"],
+            "properties": {
+                "courses": {"type": "array", "maxItems": 15, "items": {"type": "string", "maxLength": 120}, "description": "과목 목록, `교과목번호(분반)` 권장 (예: [`4190.101(001)`, `4190.210(001)`])"},
+                "year": {"type": "integer", "minimum": 2015, "maximum": 2100, "description": "개설 학년도 (생략 시 현재 수강편람 학년도)"},
+                "semester": {"type": "string", "enum": ["", "1", "summer", "2", "winter"], "default": "", "description": "학기 (`1`, `summer`, `2`, `winter`; 생략 시 현재 수강편람 학기)"},
+                "credit_cap": {"type": "integer", "minimum": 1, "maximum": 40, "default": 18, "description": "학기 학점 상한 (보통 18, 직전 두 학기 평점 3.3 이상이면 21)"},
+                "with_prerequisites": {"type": "boolean", "default": True, "description": "강의계획서에서 선수과목을 읽을지 (과목마다 요청 1번 더)"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang_plan.sugang_plan(
+            a["courses"], year=a.get("year"), semester=a.get("semester", ""),
+            credit_cap=a.get("credit_cap", 18), with_prerequisites=a.get("with_prerequisites", True),
+        ),
+        read_only=True,
+        access_tier="public",
+    ),
+    ToolSpec(
+        name="sugang_history_check",
+        summary="고른 과목을 내 성적과 비교: 이미 들은 과목, 재수강 가능 여부, 안 들은 선수과목 (마이스누, 본인 모드)",
+        description="`sugang_plan` 결과에 마이스누 성적을 맞대어, 고른 과목 중 이미 들은 과목과 그때 성적, 학부 규정상 재수강 가능 여부(C+ 이하·F만, 재수강 성적은 A0까지), 강의계획서 선수과목 중 성적표에서 찾지 못한 과목을 돌려줍니다. 학점 합계·시간 겹침 결과도 함께 줍니다. 저장된 서울대 통합 로그인 세션이 필요하고, 읽기만 합니다.",
+        schema={
+            "type": "object",
+            "required": ["courses"],
+            "properties": {"courses": {"type": "array", "maxItems": 15, "items": {"type": "string", "maxLength": 120}, "description": "과목 목록, `교과목번호(분반)` 권장 (예: [`4190.101(001)`, `4190.210(001)`])"}, "year": {"type": "integer", "minimum": 2015, "maximum": 2100, "description": "개설 학년도 (생략 시 현재 수강편람 학년도)"}, "semester": {"type": "string", "enum": ["", "1", "summer", "2", "winter"], "default": "", "description": "학기 (`1`, `summer`, `2`, `winter`; 생략 시 현재 수강편람 학기)"}},
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang_plan.sugang_history_check(a["courses"], year=a.get("year"), semester=a.get("semester", "")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="sugang_my",
+        summary="내 관심강좌·장바구니·예비장바구니·수강신청내역·예비수강신청내역 조회 (수강신청 사이트, 본인 모드)",
+        description="저장된 서울대 통합 로그인으로 수강신청 사이트(`sugang.snu.ac.kr`)에 들어가 `kind`에 맞는 본인 목록(관심강좌 `interest`, 장바구니 `cart`, 예비장바구니 `precart`, 수강신청내역 `registered`, 예비수강신청내역 `preregistered`)의 과목번호·분반·과목명 등을 돌려줍니다. 수강신청 사이트는 한 계정에 한 세션만 허용해서, 이 도구가 새로 로그인하면 브라우저에 열린 수강신청 사이트는 로그아웃됩니다(`session_note`). 읽기만 합니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["interest", "cart", "precart", "registered", "preregistered"], "default": "cart"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang_account.sugang_my(a.get("kind", "cart")),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="sugang_act",
+        summary="수강신청·취소, 예비수강신청, 장바구니·예비장바구니·관심강좌 담기/빼기 (기본은 미리 보기, 전체 모드)",
+        description="한 강좌(교과목번호와 분반)에 대해 수강신청 사이트 동작을 합니다: `interest_add`/`interest_remove`(관심강좌), `cart_add`/`cart_remove`(장바구니), `precart_add`/`precart_remove`(예비장바구니), `register`/`cancel`(수강신청·취소), `preregister`/`precancel`(예비수강신청·취소). 기본은 미리 보기로, 강좌를 수강편람에서 확인하고 보낼 요청을 보여 줄 뿐 아무것도 보내지 않습니다. `execute=true`면 실제로 보냅니다. `register`·`preregister`는 사이트 보안숫자가 필요해서, 처음 실행하면 보안숫자 그림(`security_code_image`, 그림 첨부)을 돌려주니 숫자를 읽어 `security_code`로 다시 부르세요(같은 세션 10분 안). 사이트가 재이수(재수강) 확인을 물으면 `status=needs_retake_confirmation`을 돌려주고, 학생이 동의하면 `confirm_retake=true`로 다시 부릅니다. 빼기·취소 요청 모양은 아직 실제 화면으로 확인하지 않은 추정(`request_verified=false`)입니다. 이 도구가 로그인하면 브라우저의 수강신청 사이트 세션은 로그아웃됩니다.",
+        schema={
+            "type": "object",
+            "required": ["action", "course"],
+            "properties": {
+                "action": {"type": "string", "enum": list(sugang_account.ACTIONS), "description": "동작"},
+                "course": {"type": "string", "maxLength": 60, "description": "교과목번호(분반), 예: `4190.101(001)`"},
+                "year": {"type": "integer", "minimum": 2015, "maximum": 2100, "description": "개설 학년도 (생략 시 현재 수강편람 학년도)"},
+                "semester": {"type": "string", "enum": ["", "1", "summer", "2", "winter"], "default": "", "description": "학기 (`1`, `summer`, `2`, `winter`; 생략 시 현재 수강편람 학기)"},
+                "execute": {"type": "boolean", "default": False, "description": "true면 실제로 보냄 (기본 false = 미리 보기)"},
+                "security_code": {"type": "string", "maxLength": 8, "default": "", "description": "보안숫자 그림에 보이는 숫자 (수강신청·예비수강신청)"},
+                "confirm_retake": {"type": "boolean", "default": False, "description": "사이트의 재이수(재수강) 확인에 동의"},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: sugang_account.sugang_act(
+            a["action"], a["course"], year=a.get("year"), semester=a.get("semester", ""),
+            execute=a.get("execute", False), security_code=a.get("security_code", ""),
+            confirm_retake=a.get("confirm_retake", False),
+        ),
+        returns_images=True,
+        read_only=False,
+        destructive=True,
+        access_tier="full",
     ),
 ]
 

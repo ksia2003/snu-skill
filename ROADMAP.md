@@ -34,9 +34,16 @@ the screen structure first. Act features are on the same list.
    running the graduation simulation again (an act that overwrites the
    stored result; today the tool flags a stale result instead), and a live
    check of the graduate-student graduation table.
-4. Course registration: sub-major filter, timetable clash check, credit
-   totals, seasonal terms, interest-course basket, and the actual
-   register/change/drop acts.
+4. Course registration: done (`snu sugang majors`, `search --major`,
+   `plan`, `history`, `my`, `act`). Sub-major and union-major filter,
+   timetable clash and credit check with prerequisites, past-course and
+   retake check against mySNU grades, interest/cart/pre-registration lists,
+   and add/remove/register/drop acts (preview by default, full mode only;
+   the security digits image is handed to the caller). Still open: a live
+   check of the logged-in list pages and of the remove/drop request shape
+   (read from the site's scripts, marked unverified), and a live send during
+   the registration period. 계절학기 courses come from the same catalog
+   search with `--semester summer|winter`.
 5. Electronic certificates, tuition bill, and enrollment-change
    (leave/return/major) and scholarship applications.
 

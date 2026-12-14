@@ -2088,6 +2088,16 @@ def validate_tool_arguments(schema: dict[str, Any], arguments: Any) -> dict[str,
                 raise InputValidationError(f"'{key}' 값은 {pspec['minimum']} 이상이어야 해.")
             if "maximum" in pspec and val > pspec["maximum"]:
                 raise InputValidationError(f"'{key}' 값은 {pspec['maximum']} 이하여야 해.")
+        elif expected_type == "array":
+            if not isinstance(val, list):
+                raise InputValidationError(f"'{key}' 인자는 목록(array)이어야 해.")
+            if len(val) > pspec.get("maxItems", 50):
+                raise InputValidationError(f"'{key}' 항목은 {pspec.get('maxItems', 50)}개 이하여야 해.")
+            item_spec = pspec.get("items") or {}
+            if item_spec.get("type") == "string":
+                for it in val:
+                    if not isinstance(it, str) or len(it) > item_spec.get("maxLength", 4096):
+                        raise InputValidationError(f"'{key}'의 항목은 길이 제한 안의 문자열이어야 해.")
         elif expected_type == "string":
             if not isinstance(val, str):
                 raise InputValidationError(f"'{key}' 인자는 문자열(string)이어야 해.")

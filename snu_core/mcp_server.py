@@ -393,14 +393,11 @@ def handle_jsonrpc_message(
                 ]
                 for img_p in image_files[:6]:
                     fp = Path(img_p)
-                    if (
-                        paths.is_safe_media_file(fp)
-                        and _has_png_magic(fp)
-                        and fp.stat().st_size <= 4 * 1024 * 1024
-                    ):
+                    mime = _image_mime(fp) if paths.is_safe_media_file(fp) else None
+                    if mime and fp.stat().st_size <= 4 * 1024 * 1024:
                         b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
                         content_blocks.append(
-                            {"type": "image", "data": b64, "mimeType": "image/png"}
+                            {"type": "image", "data": b64, "mimeType": mime}
                         )
                 return {
                     "jsonrpc": "2.0",
@@ -668,6 +665,22 @@ def _content_disposition_header(filename: str, *, disposition: str = "inline") -
         ascii_fallback = f"document{ext}"
     utf8_enc = urllib.parse.quote(filename, safe="")
     return f"{disp}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_enc}"
+
+
+def _image_mime(fp: Path) -> str | None:
+    """PNG, JPEG or GIF by magic bytes (e.g. the 수강신청 security-number picture); None otherwise."""
+    try:
+        with open(fp, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        return None
+    if head == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
 
 
 def _has_png_magic(fp: Path) -> bool:

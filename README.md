@@ -74,6 +74,9 @@ python3 scripts/snu auth etl-token     # 선택: eTL(myetl.snu.ac.kr) 개인 액
 - **강의계획서 상세 (`syllabus`)**: 수강신청 일차별 제한 규정(`openLtRemk`), 수업 개요, 성적 평가 비중, 생성형 AI 활용 방침, 주차별 수업 계획, 중앙도서관 소장 교재(`library_record_id`) 자동 연동 조회
 - **실시간 수강여석 & 장바구니 경쟁률 (`seats`)**: 분반별 현재 신청 인원, 정원, 재학생 정원, 남은 여석, 장바구니 인원·경쟁률, 수강반 제한 일괄 확인
 - **첨부 강의계획서 다운로드 & 즉시 열람 (`download`, `view`)**: 교수자가 첨부한 강의계획서 파일(`.pdf`, `.docx`, `.hwp` 등) 안전 다운로드 및 PDF 페이지 이미지·본문 열람
+- **세부 전공 (`majors`, `search --major`)**: 학과 안 전공과 연합·연계전공 목록, 세부 전공별 개설 강좌
+- **시간표 확인 (`plan`, `history`)**: 시간 겹침, 학점 합계와 상한, 정원 마감, 선수과목, 예전에 들은 과목과 재수강 가능 여부(로그인)
+- **수강신청 실행 (`my`, `act`)**: 관심강좌·장바구니·신청 내역 조회, 담기/빼기와 수강신청·취소. 미리 보기가 기본이고, 보안숫자는 그림을 넘겨 사람이 입력한다(`full` 모드 전용)
 
 ## 4. 자동화 보안·프로토콜 검증 테스트
 
@@ -97,13 +100,13 @@ python3 scripts/snu auth login         # Sign in via your local Chrome/Edge brow
 python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr personal access token
 ```
 
-### Core Modules (39 Unified CLI / MCP / OpenAPI Tools)
+### Core Modules (44 Unified CLI / MCP / OpenAPI Tools)
 - **`snu library`**: Search SNU Central Library books, ebooks, articles, theses, course reserves, and Korean ebook platforms (`Bookcube`, `Yes24`, `Kyobo`); check live branch hours, loan status, renewals, holds, PDF downloads, TOC/keyword search (`pdf-toc`), page rendering (`pdf-view`), and web-reader batch capture (`web-view`).
 - **`snu etl`**: Browse public New eTL notices / SNUON / e-Class courses (`public`), or manage your enrolled courses (`courses`), upcoming assignment & quiz deadlines (`upcoming`, `assignments`), announcements (`notices`), weekly lecture materials (`materials`), downloads (`download`), and slide viewing (`view`).
 - **`snu portal`** *(no login required)*: Query the official SNU Academic Calendar (`calendar`), unified campus/mySNU/registration notices (`notices`), and daily menus/hours across all 14 campus cafeterias (`dining`).
 - **`snu campus`** *(no login required)*: Campus shuttle routes, stops and the next departure with 학기/계절학기/방학 timetables picked from the official academic calendar, the Gwanak↔Siheung shuttle and buses through campus (`shuttle`); find a Gwanak building by number, classroom code (`26-B101`), name, nickname (`학관`, `중도`) or a shop inside it, with map links (`building`).
 - **`snu mysnu`** *(login required, read-only)*: Your own mySNU records: overall and per-term GPA, credits and course grades (`grades`), graduation requirement status from the graduation self-check with unmet conditions and a stale-result flag (`graduation`), and enrollment status, year, majors, advisor, leave/return application history, open status-change windows and academic warnings (`record`). Resident registration number, birth date, gender and nationality are never returned.
-- **`snu sugang`** *(no login required for catalog/seats)*: Search SNU Course Catalog (`search`), inspect full syllabi, grading weights, AI policies, weekly schedules, and linked Central Library textbooks (`syllabus`), check real-time seat/quota/cart competition (`seats`), and download/view attached syllabus files (`download`, `view`).
+- **`snu sugang`** *(no login required for catalog/seats)*: Search SNU Course Catalog (`search`), inspect full syllabi, grading weights, AI policies, weekly schedules, and linked Central Library textbooks (`syllabus`), check real-time seat/quota/cart competition (`seats`), download/view attached syllabus files (`download`, `view`), list sub-majors (`majors`, `search --major`), check a timetable for clashes, credit totals, full sections and prerequisites (`plan`), check past courses and retake eligibility (`history`, login), list your interest courses, cart and registrations (`my`, login), and add/remove interest courses and cart items or register/drop (`act`, full mode; preview by default, the security digits are typed by a person).
 
 ### Connect Desktop & Website AIs
 - **Claude Desktop / Cursor (`stdio` MCP)**: `python3 install.py --target claude-desktop` (or `--target cursor`)
@@ -112,4 +115,4 @@ python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr pe
   python3 scripts/snu serve --show-token
   python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
   ```
-  - Access modes: `public` (17 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (34 read/download/view tools), `full` (all 39 tools). See [references/connectors.md](references/connectors.md) for details.
+  - Access modes: `public` (19 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (38 read/download/view tools), `full` (all 44 tools). See [references/connectors.md](references/connectors.md) for details.
