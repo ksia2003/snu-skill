@@ -1742,12 +1742,12 @@ _OS_ROOT_DIRS = frozenset(
 )
 _POSIX_SEG_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]+(?: +[A-Za-z0-9가-힣._\-\[\]()]+)*"
 _POSIX_SEG_RE = re.compile(_POSIX_SEG_PAT)
-_WEB_ENDPOINT_SUFFIX_PAT = (
-    r"\.(?:html?|xhtml|shtml|php|jsp|jspx|asp|aspx|do|action)(?=$|(?!\.[A-Za-z0-9가-힣_-])[^A-Za-z0-9_-])"
+_WEB_ENDPOINT_EXTS = frozenset(
+    {"html", "htm", "xhtml", "shtml", "php", "jsp", "jspx", "asp", "aspx", "do", "action"}
 )
-_URL_LOCAL_EXT_END_LOOKAHEAD = rf"(?=$|(?!{_WEB_ENDPOINT_SUFFIX_PAT})[^A-Za-z0-9_-])"
+_DOT_EXT_CHAIN_RE = re.compile(r"(?:\.[A-Za-z0-9가-힣_-]+)+")
 _SEG_LOCAL_EXT_BOUNDARY_RE = re.compile(
-    r"\." + _LOCAL_FILE_EXT_PAT + _URL_LOCAL_EXT_END_LOOKAHEAD,
+    r"\." + _LOCAL_FILE_EXT_PAT + r"(?=$|[^A-Za-z0-9_-])",
     re.I,
 )
 _SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
@@ -1777,10 +1777,23 @@ def _replace_single_root_local_file(m: re.Match[str]) -> str:
 def _segment_has_local_file_ext(seg_str: str, *, allow_openapi_root: bool) -> bool:
     if allow_openapi_root and seg_str.lower() == "openapi.json":
         return False
-    for m_ext in _SEG_LOCAL_EXT_BOUNDARY_RE.finditer(seg_str):
-        prefix = seg_str[: m_ext.end()]
-        if len(prefix) > (m_ext.end() - m_ext.start()):
+    cursor = 0
+    n_seg = len(seg_str)
+    while cursor < n_seg:
+        m_ext = _SEG_LOCAL_EXT_BOUNDARY_RE.search(seg_str, cursor)
+        if m_ext is None:
+            break
+        if m_ext.start() == 0:
+            cursor = m_ext.end()
+            continue
+        tail_m = _DOT_EXT_CHAIN_RE.match(seg_str, m_ext.end())
+        if tail_m is not None:
+            last_ext = tail_m.group(0).rsplit(".", 1)[-1].lower()
+            cursor = tail_m.end()
+            if last_ext in _WEB_ENDPOINT_EXTS:
+                continue
             return True
+        return True
     return False
 
 
