@@ -1712,22 +1712,25 @@ _LOCAL_FILE_EXT_PAT = (
     r"toml|yaml|yml|bak|tmp|part|pdf|png|jpg|jpeg|docx|doc|hwp|hwpx|pptx|ppt|xlsx|xls|csv|"
     r"zip|tar|gz|py|sh|cmd|bat)"
 )
+_PATH_WORD_PAT = r"[A-Za-z0-9가-힣._\-\[\]()]{1,64}"
+_PATH_SEG_PAT = _PATH_WORD_PAT + r"(?: " + _PATH_WORD_PAT + r"){0,3}"
 _ADJACENT_POSIX_LOCAL_PATH_RE = re.compile(
     r"/(?!/)(?:"
     r"(?:Users|home|var|tmp|etc|opt|private|Volumes|mnt|root|srv|proc|sys|dev|run|usr|"
-    r"Library|System|Applications|ProgramData|Windows|AppData)/[A-Za-z0-9가-힣._\-\[\]()]"
-    r"|\.[A-Za-z0-9_-][A-Za-z0-9._-]*"
-    r"|(?:[A-Za-z0-9가-힣._\-\[\]()]{1,48}/){0,4}(?!openapi\.json\b)[A-Za-z0-9가-힣._\-\[\]()]{1,96}\."
+    r"Library|System|Applications|ProgramData|Windows|AppData|Program Files(?: \(x86\))?)/[A-Za-z0-9가-힣._\-\[\]()]"
+    r"|(?:" + _PATH_SEG_PAT + r"/){0,6}\.[A-Za-z0-9_-][A-Za-z0-9._-]*"
+    r"|(?:" + _PATH_SEG_PAT + r"/){0,6}(?!openapi\.json\b)" + _PATH_SEG_PAT + r"\."
     + _LOCAL_FILE_EXT_PAT
-    + r"(?:$|[\s\"'`<>?#,;:)\]])"
+    + r"(?:$|[^A-Za-z0-9가-힣_-])"
+    r"|(?:" + _PATH_WORD_PAT + r"/){0,4}" + _PATH_WORD_PAT + r"(?: " + _PATH_WORD_PAT + r")+/[A-Za-z0-9가-힣._\-\[\]()]"
     r")",
     re.I,
 )
 _SINGLE_ROOT_LOCAL_FILE_RE = re.compile(
-    r"(?<![A-Za-z0-9._-])[/\\](?:\.[A-Za-z0-9_-][A-Za-z0-9._-]*|"
-    r"(?!openapi\.json\b)[A-Za-z0-9가-힣._\-\[\]()]+\."
+    r"(?:(?<![A-Za-z0-9._-])/|\\)(?:\.[A-Za-z0-9_-][A-Za-z0-9._-]*|"
+    r"(?!openapi\.json\b)" + _PATH_SEG_PAT + r"\."
     + _LOCAL_FILE_EXT_PAT
-    + r")(?=$|[^A-Za-z0-9._-])",
+    + r")(?=$|[^A-Za-z0-9가-힣_-])",
     re.I,
 )
 
@@ -1769,7 +1772,7 @@ def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
         if not seen_path_slash and bracket_depth == 0 and ch == ":":
             nxt = i + 1
             p_end = nxt
-            while p_end < n and (p_end - nxt) < 6 and s[p_end].isdigit():
+            while p_end < n and (p_end - nxt) < 6 and ("0" <= s[p_end] <= "9"):
                 p_end += 1
             is_valid_port = (
                 p_end > nxt
@@ -1778,7 +1781,7 @@ def _scan_http_url_path_end(s: str, url_start: int, scheme_end: int) -> int:
                 and (
                     p_end >= n
                     or s[p_end].isspace()
-                    or s[p_end] in ("/", "?", "#", '"', "'", "`", "<", ">", ")", "]", ",", ";", ":")
+                    or s[p_end] in ("/", "\\", "?", "#", '"', "'", "`", "<", ">", ")", "]", ",", ";", ":")
                 )
             )
             if is_valid_port:
