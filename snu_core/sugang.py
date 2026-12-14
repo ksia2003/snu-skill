@@ -29,8 +29,10 @@ Security invariants:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import html
 import json
+import math
 import os
 import re
 import tempfile
@@ -107,9 +109,9 @@ COURSE_TYPE_CODES: dict[str, str] = {
 }
 
 # SNU course codes: e.g. `4190.408`, `M1522.000800`, `L0440.000600`, `F21.100`, `053.003`,
-# optionally followed by `(001)` or `-001` or ` 001`.
+# optionally followed by `(001)`, `-001`, or ` 001`.
 _COURSE_CODE_SPEC_RE = re.compile(
-    r"^([A-Za-z0-9]{2,8}\.[A-Za-z0-9]{2,10})(?:\s*(?:\(\s*(\d{1,3})\s*\)|-\s*(\d{1,3})))?$"
+    r"^([A-Za-z0-9]{2,8}\.[A-Za-z0-9]{2,10})(?:(?:\s*\(\s*(\d{1,3})\s*\)|\s*-\s*(\d{1,3}))|\s+(\d{1,3}))?$"
 )
 _SECTION_RE = re.compile(r"^\d{1,3}$")
 _ATTACH_UUID_RE = re.compile(r"^[A-Za-z0-9\-]{8,80}$")
@@ -161,7 +163,7 @@ def _sugang_fetch(
         headers["Accept"] = "application/json, text/javascript, */*; q=0.01"
 
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-    opener = security.build_safe_opener(require_https=True)
+    opener = security.build_safe_opener(require_https=True, allowed_hosts={"sugang.snu.ac.kr"})
     try:
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl() or url
@@ -177,11 +179,22 @@ def _sugang_fetch(
         raise RuntimeError(f"수강편람 서버 연결에 실패했어: {reason_s}") from None
 
 
+def _parse_finite_json_float(num_s: str) -> float:
+    val = float(num_s)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float in JSON: {num_s!r}")
+    return val
+
+
 def _sugang_post_json(path: str, form: dict[str, Any]) -> dict[str, Any]:
     raw = _sugang_fetch(path, form=form, is_ajax=True)
     try:
-        parsed = json.loads(raw.decode("utf-8", "replace"))
-    except json.JSONDecodeError:
+        parsed = json.loads(
+            raw.decode("utf-8", "replace"),
+            parse_float=_parse_finite_json_float,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+        )
+    except (json.JSONDecodeError, ValueError):
         raise RuntimeError("수강편람 상세 JSON 응답을 해석하지 못했어.") from None
     if not isinstance(parsed, dict):
         raise RuntimeError("수강편람 서버가 예상치 못한 응답 형식을 반환했어.")
@@ -212,7 +225,7 @@ def _parse_course_spec(raw: str) -> tuple[str, str, bool]:
     m = _COURSE_CODE_SPEC_RE.fullmatch(cleaned)
     if m:
         code = m.group(1).upper()
-        sec_raw = m.group(2) or m.group(3) or ""
+        sec_raw = m.group(2) or m.group(3) or m.group(4) or ""
         sec = _normalize_section(sec_raw, allow_empty=True)
         return code, sec, True
     return cleaned, "", False
@@ -337,6 +350,7 @@ class _SugangSearchHTMLParser(HTMLParser):
                     "flags": [],
                     "carts_raw": "",
                 }
+                self._flags_set: set[str] = set()
                 self._in_course_name = 0
                 self._in_course_info = False
                 self._li_kind = ""
@@ -377,7 +391,8 @@ class _SugangSearchHTMLParser(HTMLParser):
             elif self._in_course_info and self._li_kind in ("txt", "state"):
                 if self._li_kind == "state" and ad.get("title"):
                     ttl = _clean_line(ad["title"])
-                    if ttl and ttl not in self._cur["flags"]:
+                    if ttl and ttl not in self._flags_set:
+                        self._flags_set.add(ttl)
                         self._cur["flags"].append(ttl)
                 if self._span_depth == 0:
                     self._span_buf = []
@@ -418,7 +433,8 @@ class _SugangSearchHTMLParser(HTMLParser):
                     if txt:
                         if self._li_kind == "txt" and self._cur["txt_rows"]:
                             self._cur["txt_rows"][-1].append(txt)
-                        elif self._li_kind == "state" and txt not in self._cur["flags"]:
+                        elif self._li_kind == "state" and txt not in self._flags_set:
+                            self._flags_set.add(txt)
                             self._cur["flags"].append(txt)
         elif tag == "li" and self._in_course_info:
             self._li_kind = ""
@@ -467,10 +483,10 @@ def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]
         professor = row0[0] if len(row0) >= 1 and not _COURSE_CODE_SPEC_RE.fullmatch(row0[0]) else ""
         department = row0[1] if len(row0) >= 2 and not _COURSE_CODE_SPEC_RE.fullmatch(row0[1]) else ""
 
-        enrolled = 0
-        quota = 0
+        enrolled: int | None = None
+        quota: int | None = None
         current_student_quota: int | None = None
-        total_enrolled = 0
+        total_enrolled: int | None = None
         credits: int | float = 0
         schedule_parts: list[str] = []
 
@@ -490,15 +506,21 @@ def parse_sugang_search_html(html_text: str) -> tuple[int, list[dict[str, Any]]]
                 m_cr = re.search(r"학점\s*(\d+(?:\.\d+)?)", seg)
                 if m_cr:
                     cr_f = float(m_cr.group(1))
-                    credits = int(cr_f) if cr_f.is_integer() else cr_f
+                    if math.isfinite(cr_f):
+                        credits = int(cr_f) if cr_f.is_integer() else cr_f
                     continue
                 schedule_parts.append(seg)
 
         cart_digits = re.sub(r"[^\d]", "", raw.get("carts_raw") or "")
         cart_count = int(cart_digits) if cart_digits.isdigit() else 0
-        remaining_seats = max(0, quota - enrolled)
-        is_full = bool(quota > 0 and enrolled >= quota)
-        comp_ratio = round(cart_count / quota, 2) if quota > 0 else None
+        if enrolled is not None and quota is not None:
+            remaining_seats: int | None = max(0, quota - enrolled)
+            is_full: bool | None = bool(enrolled >= quota)
+            comp_ratio: float | None = round(cart_count / quota, 2) if quota > 0 else None
+        else:
+            remaining_seats = None
+            is_full = None
+            comp_ratio = None
 
         courses.append(
             {
@@ -545,10 +567,11 @@ def _execute_sugang_search_once(
     available_only: bool,
     page: int,
     limit: int,
-) -> tuple[int, list[dict[str, Any]]]:
+) -> tuple[int, int, list[dict[str, Any]]]:
     pages_needed = max(1, min(3, (limit + 9) // 10))
     collected: list[dict[str, Any]] = []
     total_reported = 0
+    raw_seen = 0
 
     for offset_idx in range(pages_needed):
         cur_page = page + offset_idx
@@ -572,12 +595,13 @@ def _execute_sugang_search_once(
         tot, batch = parse_sugang_search_html(raw.decode("utf-8", "replace"))
         if offset_idx == 0:
             total_reported = tot
+        raw_seen += len(batch)
         if not batch:
             break
         for item in batch:
             if section_filter and item["section"] != section_filter:
                 continue
-            if available_only and item["quota"] > 0 and item["remaining_seats"] <= 0:
+            if available_only and (item["remaining_seats"] is None or item["remaining_seats"] <= 0):
                 continue
             collected.append(item)
             if len(collected) >= limit:
@@ -585,7 +609,7 @@ def _execute_sugang_search_once(
         if len(collected) >= limit or len(batch) < 10 or (cur_page * 10) >= max(total_reported, 10):
             break
 
-    return total_reported, collected[:limit]
+    return total_reported, raw_seen, collected[:limit]
 
 
 def sugang_search(
@@ -627,7 +651,7 @@ def sugang_search(
 
     open_year, shtm_fg, deta_fg, sem_label, explicit_sem = _resolve_year_and_semester(year, semester)
 
-    total, courses = _execute_sugang_search_once(
+    total, raw_seen, courses = _execute_sugang_search_once(
         open_year=open_year,
         shtm_fg=shtm_fg,
         deta_fg=deta_fg,
@@ -645,16 +669,20 @@ def sugang_search(
     auto_fallback_from = ""
     if (
         not courses
+        and total == 0
+        and raw_seen == 0
+        and page == 1
+        and not available_only
         and not explicit_sem
         and deta_fg == "U000300002"
         and (parsed_q or prof_clean)
     ):
         # During summer/winter seasonal periods, automatically fall back to the parent regular semester
-        # (1st or 2nd semester) when the user did not specify `--semester` and seasonal search found 0 items.
+        # ONLY when the seasonal term genuinely has 0 matching courses on page 1 (not on page>=2 or seat filter).
         auto_fallback_from = sem_label
         deta_fg = "U000300001"
         sem_label = _semester_label_from_codes(shtm_fg, deta_fg)
-        total, courses = _execute_sugang_search_once(
+        total, raw_seen, courses = _execute_sugang_search_once(
             open_year=open_year,
             shtm_fg=shtm_fg,
             deta_fg=deta_fg,
@@ -727,11 +755,8 @@ def _resolve_target_course_keys(
 
     if is_code:
         target_sec = explicit_sec or "001"
-        exact_rows = [
-            r
-            for r in rows
-            if r["course_code"].upper() == parsed_q.upper() and r["section"] == target_sec
-        ]
+        same_code = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
+        exact_rows = [r for r in same_code if r["section"] == target_sec]
         if exact_rows:
             r0 = exact_rows[0]
             return (
@@ -744,20 +769,24 @@ def _resolve_target_course_keys(
                 r0.get("sub_code") or "000",
                 r0,
             )
-        if not explicit_sec:
-            same_code = [r for r in rows if r["course_code"].upper() == parsed_q.upper()]
-            if same_code:
-                r0 = same_code[0]
-                return (
-                    open_year,
-                    shtm_fg,
-                    deta_fg,
-                    sem_label,
-                    r0["course_code"],
-                    r0["section"],
-                    r0.get("sub_code") or "000",
-                    r0,
-                )
+        if not explicit_sec and same_code:
+            r0 = same_code[0]
+            return (
+                open_year,
+                shtm_fg,
+                deta_fg,
+                sem_label,
+                r0["course_code"],
+                r0["section"],
+                r0.get("sub_code") or "000",
+                r0,
+            )
+        if (professor or "").strip():
+            raise security.InputValidationError(
+                f"{open_year}학년도 {sem_label}에서 교수명 '{professor.strip()}' 조건과 일치하는 `{parsed_q}`"
+                + (f"({explicit_sec})" if explicit_sec else "")
+                + " 강좌를 찾지 못했어."
+            )
         return open_year, shtm_fg, deta_fg, sem_label, parsed_q, target_sec, "000", None
 
     if not rows:
@@ -780,30 +809,18 @@ def _resolve_target_course_keys(
 
     distinct_codes = {r["course_code"] for r in pool}
     if len(pool) > 1 and (len(distinct_codes) > 1 or not explicit_sec):
-        # If there are multiple distinct courses or sections and no explicit section was given,
-        # guide the caller clearly unless an exact-title 001 section is unique.
+        opts = ", ".join(
+            f"{r['title']} {r['course_code']}({r['section']}, {r['professor'] or '교수미정'})"
+            for r in pool[:8]
+        )
         if len(distinct_codes) == 1 and not explicit_sec:
-            sec001 = [r for r in pool if r["section"] == "001"]
-            if len(sec001) == 1 and len(pool) == 1:
-                chosen = sec001[0]
-            else:
-                opts = ", ".join(
-                    f"{r['title']} {r['course_code']}({r['section']}, {r['professor'] or '교수미정'})"
-                    for r in pool[:8]
-                )
-                raise security.InputValidationError(
-                    f"'{raw}' 강좌가 여러 분반으로 열려 있어. 정확한 `교과목번호(분반)` 또는 `section`을 지정해 줘: {opts}"
-                )
-        else:
-            opts = ", ".join(
-                f"{r['title']} {r['course_code']}({r['section']}, {r['professor'] or '교수미정'})"
-                for r in pool[:8]
-            )
             raise security.InputValidationError(
-                f"'{raw}' 검색어에 해당하는 강좌가 여러 개야. 정확한 교과목번호를 지정해 줘: {opts}"
+                f"'{raw}' 강좌가 여러 분반으로 열려 있어. 정확한 `교과목번호(분반)` 또는 `section`을 지정해 줘: {opts}"
             )
-    else:
-        chosen = pool[0]
+        raise security.InputValidationError(
+            f"'{raw}' 검색어에 해당하는 강좌가 여러 개야. 정확한 교과목번호를 지정해 줘: {opts}"
+        )
+    chosen = pool[0]
 
     return (
         open_year,
@@ -897,9 +914,13 @@ def _extract_grading_breakdown(mrks: Any) -> list[dict[str, Any]]:
         rem_s = _clean_line(str(mrks.get(rem_k) or ""))
         weight: int | float = 0
         if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
-            weight = int(raw_val) if float(raw_val).is_integer() else float(raw_val)
-        elif isinstance(raw_val, str) and raw_val.strip().isdigit():
-            weight = int(raw_val.strip())
+            fval = float(raw_val)
+            if math.isfinite(fval):
+                weight = int(fval) if fval.is_integer() else round(fval, 4)
+        elif isinstance(raw_val, str) and re.fullmatch(r"\d+(?:\.\d+)?", raw_val.strip()):
+            fval = float(raw_val.strip())
+            if math.isfinite(fval):
+                weight = int(fval) if fval.is_integer() else round(fval, 4)
         if weight > 0 or rem_s:
             items.append(
                 {
@@ -1156,8 +1177,10 @@ def sugang_seats(
 
     sections_out: list[dict[str, Any]] = []
     truncated = len(rows) > MAX_SEAT_DETAIL_SECTIONS
+    detail_errors = 0
     for r in rows[:MAX_SEAT_DETAIL_SECTIONS]:
-        restrictions = ""
+        restrictions: str | None = None
+        restrictions_available = False
         classrooms: list[str] = []
         try:
             j101 = _sugang_post_json(
@@ -1173,16 +1196,20 @@ def sugang_seats(
                 },
             )
             tab01 = j101.get("LISTTAB01") if isinstance(j101.get("LISTTAB01"), dict) else {}
-            restrictions = _clean_multiline(tab01.get("openLtRemk"))
-            classrooms = list(
-                dict.fromkeys(
-                    _clean_line(str(x))
-                    for x in (j101.get("ltRoom") if isinstance(j101.get("ltRoom"), list) else [])
-                    if str(x).strip()
+            if tab01:
+                restrictions = _clean_multiline(tab01.get("openLtRemk"))
+                restrictions_available = True
+                classrooms = list(
+                    dict.fromkeys(
+                        _clean_line(str(x))
+                        for x in (j101.get("ltRoom") if isinstance(j101.get("ltRoom"), list) else [])
+                        if str(x).strip()
+                    )
                 )
-            )
+            else:
+                detail_errors += 1
         except Exception:
-            pass
+            detail_errors += 1
 
         sections_out.append(
             {
@@ -1206,21 +1233,30 @@ def sugang_seats(
                 "is_full": r["is_full"],
                 "flags": r["flags"],
                 "restrictions": restrictions,
+                "restrictions_available": restrictions_available,
             }
         )
 
-    return {
+    res_out: dict[str, Any] = {
         "ok": True,
         "year": open_year,
         "semester_code": sem_combo,
         "semester_label": srch["semester_label"],
         "query": raw,
         "count": len(sections_out),
-        "open_sections_count": sum(1 for s in sections_out if not s["is_full"] and s["remaining_seats"] > 0),
+        "open_sections_count": sum(
+            1
+            for s in sections_out
+            if s["remaining_seats"] is not None and s["remaining_seats"] > 0
+        ),
+        "unknown_seats_count": sum(1 for s in sections_out if s["remaining_seats"] is None),
+        "partial": detail_errors > 0,
+        "detail_errors_count": detail_errors,
         "truncated": truncated,
         "sections": sections_out,
         "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
     }
+    return res_out
 
 
 # ==============================================================================
@@ -1253,6 +1289,15 @@ def _write_syllabus_bytes_atomic(
             raise RuntimeError(
                 f"첨부 강의계획서 다운로드가 중간에 끊겼어 ({total}/{expected_length} bytes)."
             )
+        if (
+            dest.exists()
+            and not paths._is_link_or_junction(dest)
+            and dest.stat().st_size == total
+            and dest.read_bytes() == tmp_path.read_bytes()
+        ):
+            # Preserve existing file `mtime_ns` when bytes are identical so active signed `/files/...` URLs stay valid.
+            tmp_path.unlink(missing_ok=True)
+            return total
         os.replace(tmp_path, dest)
         return total
     except Exception:
@@ -1295,8 +1340,12 @@ def sugang_download(
     chosen = attachments[0]
     if lang_norm in ("ko", "en"):
         lang_matches = [a for a in attachments if a["lang"] == lang_norm]
-        if lang_matches:
-            chosen = lang_matches[0]
+        if not lang_matches:
+            avail_langs = ", ".join(sorted({str(a.get("lang") or "") for a in attachments if a.get("lang")}))
+            raise security.InputValidationError(
+                f"요청한 언어(`{lang_norm}`)의 첨부 강의계획서가 없어(제공 언어: {avail_langs or '없음'}, `lang='auto'`로 조회 가능)."
+            )
+        chosen = lang_matches[0]
 
     display_name = str(chosen["filename"]).strip()
     dl_url = str(chosen["download_url"]).strip()
@@ -1305,6 +1354,14 @@ def sugang_download(
     ext = etl._determine_safe_extension(display_name, "")
     raw_stem = display_name[: -len(Path(display_name).suffix)] if Path(display_name).suffix else display_name
     code_tag = re.sub(r"[^A-Za-z0-9]+", "_", f"{c_info['course_code']}_{c_info['section']}").strip("_")
+    sem_slug = (
+        SEMESTER_ALIASES.get(str(c_info.get("semester_code") or "").lower())
+        or SEMESTER_ALIASES.get(str(c_info.get("semester_label") or "").lower())
+        or "term"
+    )
+    att_hash = hashlib.sha256(
+        f"{chosen.get('attach_no', '')}:{chosen.get('detail_no', '')}".encode("utf-8")
+    ).hexdigest()[:8]
     safe_stem = library.sanitize_filename(raw_stem, fallback=f"syllabus_{code_tag}")
 
     if out_path:
@@ -1317,7 +1374,7 @@ def sugang_download(
             )
         dest.parent.mkdir(parents=True, exist_ok=True)
     else:
-        dest = paths.downloads_dir() / f"{safe_stem}_{c_info['year']}_{code_tag}{ext}"
+        dest = paths.downloads_dir() / f"{safe_stem}_{c_info['year']}_{sem_slug}_{code_tag}_{att_hash}{ext}"
 
     req = urllib.request.Request(
         dl_url,
@@ -1327,7 +1384,7 @@ def sugang_download(
             "Referer": f"{SUGANG_HOST}/sugang/cc/cc100.action",
         },
     )
-    opener = security.build_safe_opener(require_https=True)
+    opener = security.build_safe_opener(require_https=True, allowed_hosts={"shine.snu.ac.kr"})
     try:
         with opener.open(req, timeout=30) as resp:
             final_url = resp.geturl() or dl_url

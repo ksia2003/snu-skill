@@ -78,11 +78,13 @@ _DATE_YMD_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _NOTICE_ID_TOKEN_RE = re.compile(r"^(?:(mysnu|general|jobs|bidding|sugang):)?(\d{1,10})(?::(\d{1,6}))?$")
 
 
-def _assert_allowed_portal_url(url: str) -> None:
+def _assert_allowed_portal_url(url: str, *, allowed_hosts: set[str] | frozenset[str] | None = None) -> str:
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in _ALLOWED_PORTAL_HOSTS:
+    permitted = allowed_hosts if allowed_hosts is not None else _ALLOWED_PORTAL_HOSTS
+    if parsed.scheme != "https" or host not in permitted or host not in _ALLOWED_PORTAL_HOSTS:
         raise security.SecurityPolicyError("허용되지 않은 서울대 포털 도메인 요청을 차단했어.")
+    return host
 
 
 def _http_fetch(
@@ -92,9 +94,11 @@ def _http_fetch(
     data: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 15.0,
+    allowed_hosts: set[str] | frozenset[str] | None = None,
 ) -> tuple[bytes, dict[str, list[str]], str]:
-    """Perform a proxy-free, DNS-pinned HTTPS request with a strict 4 MiB read cap."""
-    _assert_allowed_portal_url(url)
+    """Perform a proxy-free, DNS-pinned, same-host-locked HTTPS request with a strict 4 MiB read cap."""
+    req_host = _assert_allowed_portal_url(url, allowed_hosts=allowed_hosts)
+    effective_hosts = frozenset(allowed_hosts) if allowed_hosts is not None else frozenset({req_host})
     req_headers = {
         "User-Agent": USER_AGENT,
         "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -102,11 +106,11 @@ def _http_fetch(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    opener = security.build_safe_opener(require_https=True)
+    opener = security.build_safe_opener(require_https=True, allowed_hosts=effective_hosts)
     try:
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl() or url
-            _assert_allowed_portal_url(final_url)
+            _assert_allowed_portal_url(final_url, allowed_hosts=effective_hosts)
             raw = resp.read(MAX_PORTAL_HTTP_BYTES + 1)
             if len(raw) > MAX_PORTAL_HTTP_BYTES:
                 raise RuntimeError("학교 서버 응답 크기가 허용 상한(4 MiB)을 초과했어.")
@@ -283,16 +287,14 @@ def parse_academic_calendar_html(html_text: str, *, fallback_year: int) -> tuple
     academic_year = int(m_yr.group(1)) if m_yr else fallback_year
 
     events: list[dict[str, Any]] = []
-    seen_march = False
     for raw in parser.raw_events:
         m_mon = re.search(r"(\d{1,2})\s*월", raw["month_label"])
         mon_num = int(m_mon.group(1)) if m_mon else 0
         if mon_num >= 3:
-            seen_march = True
             cal_year = academic_year
         elif 1 <= mon_num <= 2:
-            # SNU academic years run March (Y) -> February (Y + 1).
-            cal_year = academic_year + 1 if seen_march else academic_year
+            # SNU academic years (`YYYY학년도`) always span March (Y) -> February (Y + 1).
+            cal_year = academic_year + 1
         else:
             cal_year = academic_year
 
@@ -898,13 +900,23 @@ def _fetch_mysnu_notices(*, query: str = "") -> list[dict[str, Any]]:
             "Accept": "application/json, text/javascript, */*; q=0.01",
         },
     )
+    def _finite_float(num_s: str) -> float:
+        val = float(num_s)
+        if val != val or val in (float("inf"), float("-inf")):
+            raise ValueError("Non-finite float")
+        return val
+
     try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except json.JSONDecodeError:
-        return []
+        payload = json.loads(
+            raw.decode("utf-8", "replace"),
+            parse_float=_finite_float,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+        )
+    except (json.JSONDecodeError, ValueError):
+        raise RuntimeError("마이스누 공지 JSON 응답을 해석하지 못했어.") from None
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict):
-        return []
+        raise RuntimeError("마이스누 공지 응답 데이터 구조가 예상과 달라.")
 
     rows: list[dict[str, Any]] = []
     seen_seqs: set[str] = set()
@@ -958,14 +970,15 @@ def _fetch_snunow_board_notices(board_key: str, *, query: str = "", page: int = 
         parser.close()
         return parser.items
 
-    # Keyword search on www.snu.ac.kr requires an ephemeral CSRFToken + session cookie from the board page.
-    init_raw, init_hdrs, _ = _http_fetch(board_url)
+    # Keyword search on www.snu.ac.kr requires an ephemeral CSRFToken + session cookie from the exact board origin.
+    init_raw, init_hdrs, init_final_url = _http_fetch(board_url, allowed_hosts={"www.snu.ac.kr"})
     init_parser = _SnunowListParser(board_key, label)
     init_parser.feed(init_raw.decode("utf-8", "replace"))
     init_parser.close()
 
-    cookie_hdr = _extract_ephemeral_cookie_header(init_hdrs)
-    if not init_parser.csrf_token:
+    same_origin = security._normalized_origin(init_final_url) == security._normalized_origin(board_url)
+    cookie_hdr = _extract_ephemeral_cookie_header(init_hdrs) if same_origin else ""
+    if not same_origin or not init_parser.csrf_token:
         ql = query.lower()
         return [it for it in init_parser.items if ql in it["title"].lower()]
 
@@ -981,7 +994,11 @@ def _fetch_snunow_board_notices(board_key: str, *, query: str = "", page: int = 
     search_headers = {"Referer": board_url}
     if cookie_hdr:
         search_headers["Cookie"] = cookie_hdr
-    srch_raw, _, _ = _http_fetch(f"{board_url}?{urllib.parse.urlencode(q_params)}", headers=search_headers)
+    srch_raw, _, _ = _http_fetch(
+        f"{board_url}?{urllib.parse.urlencode(q_params)}",
+        headers=search_headers,
+        allowed_hosts={"www.snu.ac.kr"},
+    )
     srch_parser = _SnunowListParser(board_key, label)
     srch_parser.feed(srch_raw.decode("utf-8", "replace"))
     srch_parser.close()
@@ -1364,15 +1381,13 @@ def portal_dining(
     raw, _, final_url = _http_fetch(url)
     cafeterias = parse_snuco_dining_html(raw.decode("utf-8", "replace"))
 
+    active_meals = ("breakfast", "lunch", "dinner") if meal_key == "all" else (meal_key,)
     if q_clean:
         ql = q_clean.lower()
         cafeterias = [
             c
             for c in cafeterias
-            if ql in c["name"].lower()
-            or ql in c["breakfast"]["text"].lower()
-            or ql in c["lunch"]["text"].lower()
-            or ql in c["dinner"]["text"].lower()
+            if ql in c["name"].lower() or any(ql in c[mk]["text"].lower() for mk in active_meals)
         ]
 
     if meal_key != "all":

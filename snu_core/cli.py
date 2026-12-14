@@ -33,7 +33,7 @@ def _emit(
     clean_data = security.deep_sanitize_output(data, redact_error_paths=True)
     assert isinstance(clean_data, dict)
     if as_json:
-        print(json.dumps(clean_data, ensure_ascii=False, indent=2))
+        print(json.dumps(clean_data, ensure_ascii=False, allow_nan=False, indent=2))
     else:
         formatter(clean_data)
     if exit_code is not None:
@@ -113,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
         res = security.deep_sanitize_output(auth.auth_status(), redact_error_paths=True)
         assert isinstance(res, dict)
         if a.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            print(json.dumps(res, ensure_ascii=False, allow_nan=False, indent=2))
         elif res["authenticated"]:
             if res.get("primo_authenticated") and res.get("etl_authenticated"):
                 print(
@@ -1002,16 +1002,19 @@ def build_parser() -> argparse.ArgumentParser:
         for idx, c in enumerate(d["courses"], 1):
             tags = " ".join(f"[{x}]" for x in (c["degree"], c["classification"]) if x)
             prof_dept = " | ".join(x for x in (c["professor"], c["department"], f"{c['credits']}학점") if x)
-            seat_st = "마감" if c["is_full"] else f"여석 {c['remaining_seats']}"
+            if c.get("remaining_seats") is None:
+                seat_line = f"신청 미확인 | 장바구니 {c['cart_count']}"
+            else:
+                seat_st = "마감" if c["is_full"] else f"여석 {c['remaining_seats']}"
+                seat_line = (
+                    f"신청 {c['enrolled']}/{c['quota']} ({seat_st}) | 장바구니 {c['cart_count']}"
+                    + (f" (경쟁률 {c['competition_ratio']}:1)" if c.get("competition_ratio") is not None else "")
+                )
             print(f"\n{idx}. {tags} {c['title']} — {c['course_code']}({c['section']})")
             print(f"   담당/소속: {prof_dept}")
             if c["schedule"]:
                 print(f"   수업시간: {c['schedule']}")
-            print(
-                f"   인원/여석: 신청 {c['enrolled']}/{c['quota']} ({seat_st}) | "
-                f"장바구니 {c['cart_count']}"
-                + (f" (경쟁률 {c['competition_ratio']}:1)" if c.get("competition_ratio") is not None else "")
-            )
+            print(f"   인원/여석: {seat_line}")
 
     sp_ssrc.set_defaults(
         func=lambda a: _emit(
@@ -1117,17 +1120,26 @@ def build_parser() -> argparse.ArgumentParser:
             f"[실시간 수강여석·장바구니 현황] {d['year']}학년도 {d['semester_label']} — "
             f"조회 분반 {d['count']}개 (여석 남음 {d['open_sections_count']}개)"
         )
+        if d.get("partial"):
+            print(f"  [주의] {d.get('detail_errors_count', 0)}개 분반의 수강제한 상세 조회에 실패했어.")
         for idx, s in enumerate(d["sections"], 1):
-            st = "마감" if s["is_full"] else f"여석 {s['remaining_seats']}석"
+            if s.get("remaining_seats") is None:
+                st = "인원 미확인"
+                enr_q = "미확인"
+            else:
+                st = "마감" if s["is_full"] else f"여석 {s['remaining_seats']}석"
+                enr_q = f"{s['enrolled']}/{s['quota']}"
             ratio = f", 경쟁률 {s['competition_ratio']}:1" if s.get("competition_ratio") is not None else ""
             room = f" [{', '.join(s['classrooms'])}]" if s.get("classrooms") else ""
             print(
                 f"\n{idx}. {s['course_code']}({s['section']}) {s['title']} — {s['professor'] or '교수미정'}\n"
-                f"   신청 {s['enrolled']}/{s['quota']} ({st}) | 재학생정원 {s['current_student_quota'] if s['current_student_quota'] is not None else '-'} | "
+                f"   신청 {enr_q} ({st}) | 재학생정원 {s['current_student_quota'] if s['current_student_quota'] is not None else '-'} | "
                 f"장바구니 {s['cart_count']}명{ratio}\n"
                 f"   시간: {s['schedule'] or '-'}{room}"
             )
-            if s.get("restrictions"):
+            if not s.get("restrictions_available", True):
+                print("   제한: (수강제한 상세 조회 실패 — 재시도 권장)")
+            elif s.get("restrictions"):
                 print(f"   제한: {s['restrictions']}")
 
     sp_ssea.set_defaults(

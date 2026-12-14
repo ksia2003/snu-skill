@@ -100,16 +100,89 @@ class _CanvasForbiddenError(PermissionError):
     """Raised when an authenticated student lacks permission for a disabled course tab/item."""
 
 
+_BLOCK_CLOSE_TAGS = frozenset(
+    {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "section"}
+)
+_CLOSE_SCRIPT_START_RE = re.compile(r"</script(?=[>\s/])", re.I)
+_CLOSE_STYLE_START_RE = re.compile(r"</style(?=[>\s/])", re.I)
+
+
+def _linear_strip_html_tags(s: str) -> str:
+    """Strictly `O(n)` single-pass HTML tag & script/style stripper (zero backtracking on malformed HTML)."""
+    n = len(s)
+    out: list[str] = []
+    pos = 0
+    gt_cursor = 0
+    no_close_script = False
+    no_close_style = False
+
+    while pos < n:
+        lt = s.find("<", pos)
+        if lt == -1:
+            out.append(s[pos:])
+            break
+        if lt > pos:
+            out.append(s[pos:lt])
+        if lt + 1 >= n:
+            out.append("<")
+            break
+
+        nxt = s[lt + 1]
+        if not (nxt.isascii() and (nxt.isalpha() or nxt in ("/", "!", "?"))):
+            out.append("<")
+            pos = lt + 1
+            continue
+
+        if gt_cursor <= lt:
+            gt_cursor = s.find(">", lt + 1)
+        if gt_cursor == -1:
+            out.append(s[lt:])
+            break
+
+        tag_end = gt_cursor
+        is_close = nxt == "/"
+        name_start = lt + 2 if is_close else lt + 1
+        name_end = name_start
+        while name_end < tag_end and s[name_end].isascii() and s[name_end].isalnum():
+            name_end += 1
+        tag_name = s[name_start:name_end].lower()
+        self_closing = (not is_close) and s[lt + 1 : tag_end].rstrip().endswith("/")
+
+        if not is_close and not self_closing and tag_name == "script" and not no_close_script:
+            m_sc = _CLOSE_SCRIPT_START_RE.search(s, tag_end + 1)
+            end_gt = s.find(">", m_sc.end()) if m_sc is not None else -1
+            if end_gt != -1:
+                out.append(" ")
+                pos = end_gt + 1
+                continue
+            no_close_script = True
+        elif not is_close and not self_closing and tag_name == "style" and not no_close_style:
+            m_st = _CLOSE_STYLE_START_RE.search(s, tag_end + 1)
+            end_gt = s.find(">", m_st.end()) if m_st is not None else -1
+            if end_gt != -1:
+                out.append(" ")
+                pos = end_gt + 1
+                continue
+            no_close_style = True
+
+        if tag_name == "br" and not is_close:
+            out.append("\n")
+        elif is_close and tag_name in _BLOCK_CLOSE_TAGS:
+            out.append("\n")
+        elif not is_close and tag_name == "li":
+            out.append("- ")
+        else:
+            out.append(" ")
+        pos = tag_end + 1
+
+    return "".join(out)
+
+
 def strip_html(raw: Any, *, max_chars: int = 2500) -> str:
-    """Convert Canvas / eTL HTML content into clean plain text."""
+    """Convert Canvas / eTL / SNU HTML content into clean plain text in strictly `O(n)` time."""
     if not raw:
         return ""
-    s = str(raw)
-    s = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", s, flags=re.I | re.S)
-    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
-    s = re.sub(r"</(?:p|div|li|tr|h[1-6]|blockquote|section)>", "\n", s, flags=re.I)
-    s = re.sub(r"<li\b[^>]*>", "- ", s, flags=re.I)
-    s = re.sub(r"<[^>]+>", " ", s)
+    s = _linear_strip_html_tags(str(raw))
     s = html_lib.unescape(s)
     lines = [re.sub(r"[ \t\f\v]+", " ", ln).strip() for ln in s.splitlines()]
     compact: list[str] = []

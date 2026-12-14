@@ -389,7 +389,7 @@ def handle_jsonrpc_message(
                     file_secret=(file_secret if is_http else ""),
                 )
                 content_blocks: list[dict[str, Any]] = [
-                    {"type": "text", "text": json.dumps(cleaned, ensure_ascii=False, indent=2)}
+                    {"type": "text", "text": json.dumps(cleaned, ensure_ascii=False, allow_nan=False, indent=2)}
                 ]
                 for img_p in image_files[:6]:
                     fp = Path(img_p)
@@ -466,7 +466,8 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
     negotiated_version = ""
 
     def _write_obj(obj: Any) -> None:
-        out_buf.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
+        safe_obj = security.deep_sanitize_output(obj)
+        out_buf.write((json.dumps(safe_obj, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8", "replace"))
         out_buf.flush()
 
     while True:
@@ -841,7 +842,8 @@ def create_http_connector_server(
             allowed_origin: str = "",
             extra_headers: dict[str, str] | None = None,
         ) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace")
+            safe_payload = security.deep_sanitize_output(payload)
+            raw = json.dumps(safe_payload, ensure_ascii=False, allow_nan=False).encode("utf-8", "replace")
             self.send_response(status)
             self._set_cors(allowed_origin)
             self.send_header("Content-Type", "application/json; charset=utf-8")

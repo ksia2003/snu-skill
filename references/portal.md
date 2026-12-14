@@ -9,7 +9,7 @@
 | 서울대 공식 학사일정 조회 | `snu portal calendar [검색어] [--year 2026] [--month 3]` | `portal_calendar` | `public` (비로그인) |
 | 마이스누·학교 대표·수강신청 공지 목록/검색 | `snu portal notices [검색어] [--category all\|mysnu\|general\|jobs\|bidding\|sugang]` | `portal_notices` | `public` (비로그인) |
 | 공지사항 상세 본문 및 첨부 링크 열람 | `snu portal notices --id <general:179510\|mysnu:27083\|sugang:6551>` | `portal_notices` (`notice_id=...`) | `public` (비로그인) |
-| 캠퍼스 전체 학식 메뉴·가격·운영시간 조회 | `snu portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|lunch\|dinner]` | `portal_dining` | `public` (비로그인) |
+| 캠퍼스 전체 학식 메뉴·가격·운영시간 조회 | `snu portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|breakfast\|lunch\|dinner]` | `portal_dining` | `public` (비로그인) |
 
 ## 2. 사용 팁
 

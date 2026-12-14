@@ -95,7 +95,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 서울대 공식 학사일정 조회 | `"$SNU" portal calendar [검색어] [--year 2026] [--month 3]` |
 | 마이스누·학교 대표·수강신청 공지 통합 조회 | `"$SNU" portal notices [검색어] [--category all\|mysnu\|general\|jobs\|bidding\|sugang]` |
 | 특정 공지사항 본문 및 첨부 링크 열람 | `"$SNU" portal notices --id <general:179510\|mysnu:27083\|sugang:6551>` |
-| 캠퍼스 학식(전체 식당 아침·점심·저녁) 조회 | `"$SNU" portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|lunch\|dinner]` |
+| 캠퍼스 학식(전체 식당 아침·점심·저녁) 조회 | `"$SNU" portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|breakfast\|lunch\|dinner]` |
 
 ## 6. 수강편람 & 실시간 여석 (`snu sugang`) 핵심 명령
 

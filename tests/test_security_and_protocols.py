@@ -2995,7 +2995,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         """
         seen_calls: list[tuple[str, dict[str, str] | None]] = []
 
-        def _fake_fetch(url: str, *, method: str = "GET", data=None, headers=None, timeout: float = 15.0):
+        def _fake_fetch(url: str, *, method: str = "GET", data=None, headers=None, timeout: float = 15.0, **_kw):
             seen_calls.append((url, headers))
             if "my.snu.ac.kr" in url:
                 body = json.dumps(
@@ -3189,7 +3189,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
             <div>
               <div class="course-name">[학사] [전선] <strong>인공지능</strong></div>
               <ul class="course-info">
-                <li class="txt"><span>주한별</span><span>컴퓨터공학부</span><span>4190.408(001)</span></li>
+                <li class="txt"><span>테스트교수</span><span>컴퓨터공학부</span><span>4190.408(001)</span></li>
                 <li class="txt">
                   <span>수강신청인원/정원(재학생) <em>63/80 (80)</em></span>
                   <span>총수강인원 <em>70</em></span>
@@ -3273,7 +3273,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
                         "departmentKorNm": "컴퓨터공학부",
                         "openPnt": 3,
                         "mrksGvMthd": "A~F",
-                        "profNm": "주한별",
+                        "profNm": "테스트교수",
                         "tlsnAplyCapaCnt": 80,
                         "openLtRemk": "1~4일차 주전공만",
                     },
@@ -3283,7 +3283,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
             return {
                 "LISTTAB03": {
                     "mrksRelevalYnNm": "상대평가",
-                    "profEmail": "prof@snu.ac.kr",
+                    "profEmail": "prof.example@test.invalid",
                     "genrAiUtlzKorCtnt": "학습 보조 활용 가능",
                 },
                 "LISTTAB03_LIST_MRKS": {"mid": 30, "final": 30, "homeWork": 40, "homeWorkRemk": "과제 4회"},
@@ -3293,13 +3293,13 @@ class SecurityAndProtocolTests(unittest.TestCase):
                         "ltTeachmFgNm": "교재",
                         "ltTeachmNm": "Artificial Intelligence: A Modern Approach",
                         "librryPosessYn": "Y",
-                        "ltTeachmLibrryUrl": "https://snu-primo.hosted.exlibrisgroup.com/permalink/f/1l6eo7m/82SNU_INST51697923090002591",
+                        "ltTeachmLibrryUrl": "https://snu-primo.hosted.exlibrisgroup.com/permalink/f/1l6eo7m/82SNU_INST0000000001",
                     }
                 ],
                 "LISTTAB03_LIST_ATTACH": [
                     {
                         "korFileNm": "2026_CSE_AI.pdf (112.13KB)",
-                        "korAttachNo": "a708ed2c-6048-4029-8927-298c9796783b",
+                        "korAttachNo": "00000000-0000-4000-8000-000000000001",
                         "korAttachDetaNo": 0,
                         "engFileNm": "../evil.pdf (10KB)",
                         "engAttachNo": "../invalid_uuid",
@@ -3316,7 +3316,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(syl["course"]["title"], "인공지능")
             self.assertEqual(len(syl["grading"]), 3)
             self.assertEqual(syl["weekly_plan"], [])
-            self.assertEqual(syl["textbooks"][0]["library_record_id"], "82SNU_INST51697923090002591")
+            self.assertEqual(syl["textbooks"][0]["library_record_id"], "82SNU_INST0000000001")
             self.assertEqual(len(syl["attachments"]), 1)
             self.assertEqual(syl["attachments"][0]["filename"], "2026_CSE_AI.pdf")
             self.assertEqual(syl["attachments"][0]["size_label"], "112.13KB")
@@ -3404,9 +3404,9 @@ class SecurityAndProtocolTests(unittest.TestCase):
                     "lang": "ko",
                     "filename": "[AI]2026_Syllabus.pdf",
                     "size_label": "10KB",
-                    "attach_no": "a708ed2c-6048-4029-8927-298c9796783b",
+                    "attach_no": "00000000-0000-4000-8000-000000000001",
                     "detail_no": 0,
-                    "download_url": "https://shine.snu.ac.kr/com/download/noflt/downloadWebFile.action?cscLocale=ko_KR&attcFileNo=a708ed2c-6048-4029-8927-298c9796783b&attcFileDetaNo=0",
+                    "download_url": "https://shine.snu.ac.kr/com/download/noflt/downloadWebFile.action?cscLocale=ko_KR&attcFileNo=00000000-0000-4000-8000-000000000001&attcFileDetaNo=0",
                 }
             ],
         }
@@ -3544,7 +3544,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
                             "course_code": "4190.408",
                             "section": "001",
                             "title": "인공지능",
-                            "professor": "주한별",
+                            "professor": "테스트교수",
                             "department": "컴퓨터공학부",
                             "degree": "학사",
                             "classification": "전선",
@@ -3589,6 +3589,341 @@ class SecurityAndProtocolTests(unittest.TestCase):
         p_sg.feed(noisy_html)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 200.0)
+
+    def test_s3_r1_h01_redirect_intermediate_body_bounded_across_all_30x_codes(self) -> None:
+        """Stage 3 Round 1 H-01: 301/302/303/307/308 intermediate bodies never call unbounded `fp.read()` and abort >64KiB."""
+        for code in (301, 302, 303, 307, 308):
+            read_args: list[int | None] = []
+            closed_flags: list[bool] = []
+
+            class _Oversized30xStream:
+                def read(self, amt: int | None = None) -> bytes:
+                    read_args.append(amt)
+                    return b"X" * (security.MAX_REDIRECT_BODY_BYTES + 10)
+
+                def close(self) -> None:
+                    closed_flags.append(True)
+
+            handler = security.SafeRedirectHandler(require_https=True, allowed_hosts={"www.snu.ac.kr"})
+            handler.parent = mock.MagicMock()
+            req = urllib.request.Request("https://www.snu.ac.kr/snunow/notice/genernal")
+            hdrs = {"location": "https://www.snu.ac.kr/snunow/notice/genernal?page=2"}
+            method_fn = getattr(handler, f"http_error_{code}")
+            with mock.patch.object(security, "validate_external_url", side_effect=lambda u: u):
+                with self.assertRaises(RuntimeError):
+                    method_fn(req, _Oversized30xStream(), code, "Redirect", hdrs)
+            self.assertEqual(read_args, [security.MAX_REDIRECT_BODY_BYTES + 1])
+            self.assertTrue(closed_flags)
+
+    def test_s3_r1_m01_redirect_host_allowlist_enforced_before_next_connection(self) -> None:
+        """Stage 3 Round 1 M-01: Off-allowlist redirect targets are blocked BEFORE `parent.open()` connects."""
+        handler = security.SafeRedirectHandler(require_https=True, allowed_hosts={"www.snu.ac.kr"})
+        handler.parent = mock.MagicMock()
+        fp_mock = mock.MagicMock()
+        req = urllib.request.Request("https://www.snu.ac.kr/academics/resources/calendar")
+        with mock.patch.object(security, "validate_external_url", side_effect=lambda u: u):
+            with self.assertRaises(security.SecurityPolicyError):
+                handler.http_error_302(
+                    req,
+                    fp_mock,
+                    302,
+                    "Found",
+                    {"location": "https://external.example.org/landing"},
+                )
+        handler.parent.open.assert_not_called()
+        fp_mock.close.assert_called()
+
+    def test_s3_r1_m02_and_m03_csrftoken_masking_and_search_cookie_origin_guard(self) -> None:
+        """Stage 3 Round 1 M-02 & M-03: `CSRFToken`/`_csrf` masked everywhere; cross-origin cookies never replayed."""
+        for u in (
+            "https://www.snu.ac.kr/snunow/notice/genernal?CSRFToken=CSRF_SECRET&q=test",
+            "https://www.snu.ac.kr/snunow/notice/genernal%3FCSRFToken%3DCSRF_SECRET",
+            "https://www.snu.ac.kr/a?_csrf=CSRF_SECRET&xsrf_token=CSRF_SECRET",
+        ):
+            self.assertNotIn("CSRF_SECRET", security.sanitize_url_for_remote(u), msg=u)
+        html_msg = '<a href="https://www.snu.ac.kr/snunow/notice/genernal?CSRFToken=CSRF_SECRET&amp;q=1">공지</a>'
+        rem = mcp_server.sanitize_remote_result(
+            {"content": etl.strip_html(html_msg), "url": "https://www.snu.ac.kr/?CSRFToken=CSRF_SECRET"},
+            base_url="https://snu.example.com",
+        )
+        self.assertNotIn("CSRF_SECRET", json.dumps(rem, ensure_ascii=False))
+
+        # M-03: If initial board fetch somehow returned a different final_url origin, cookies & CSRFToken are NOT replayed
+        mismatched_html = '<form><input type="hidden" name="CSRFToken" value="LEAK_CSRF" /></form>'
+        calls: list[str] = []
+
+        def _fake_mismatched(url: str, **kwargs):
+            calls.append(url)
+            return (
+                mismatched_html.encode("utf-8"),
+                {"set-cookie": ["JSESSIONID=OTHER_HOST_SID; Path=/"]},
+                "https://my.snu.ac.kr/login.jsp",
+            )
+
+        with mock.patch.object(portal, "_http_fetch", side_effect=_fake_mismatched):
+            items = portal._fetch_snunow_board_notices("general", query="안내")
+            self.assertEqual(items, [])
+            self.assertEqual(len(calls), 1)
+
+    def test_s3_r1_m04_etl_strip_html_strictly_linear_scaling(self) -> None:
+        """Stage 3 Round 1 M-04: `etl.strip_html` runs in linear `O(n)` time on unclosed tags & `<script>` sequences."""
+        for builder in (
+            lambda k: "<li attr='x' " * k,
+            lambda k: "<script>" * k,
+            lambda k: "<script>" + ("</script " * k),
+            lambda k: "<div class='a'" * k,
+        ):
+            # Warmup (~1.5k..16k chars matching 4k -> 8k -> 16k scaling check)
+            etl.strip_html(builder(100))
+            t_4k_0 = time.perf_counter()
+            etl.strip_html(builder(300))
+            t_4k = max(0.0002, time.perf_counter() - t_4k_0)
+
+            t_16k_0 = time.perf_counter()
+            etl.strip_html(builder(1200))
+            t_16k = time.perf_counter() - t_16k_0
+
+            self.assertLess(t_16k * 1000.0, 50.0)
+            self.assertLess(t_16k / t_4k, 8.0)
+
+        # Functional parity checks for normal HTML, `< 5`, `<script>`, `<li>`, `<br>`
+        self.assertEqual(
+            etl.strip_html("<script>var a = 1 < 2;</script><p>x < 5<br>둘째줄</p><ul><li>항목</li></ul>"),
+            "x < 5\n둘째줄\n- 항목",
+        )
+
+    def test_s3_r1_m05_unparsed_seats_none_zero_quota_and_seat_detail_failure(self) -> None:
+        """Stage 3 Round 1 M-05: Unparsed quota is `None` (excluded from `available_only`); `sugang_seats` reports `partial`."""
+        html_two = """
+        <div class="course-info-list">
+          <div class="course-info-item">
+            <input type="hidden" name="openSchyy" value="2026" />
+            <input type="hidden" name="openShtmFg" value="U000200002" />
+            <input type="hidden" name="openDetaShtmFg" value="U000300001" />
+            <input type="hidden" name="sbjtNm" value="미확인강좌" />
+            <input type="hidden" name="sbjtCd" value="100.101" />
+            <input type="hidden" name="ltNo" value="001" />
+            <ul class="course-info"><li class="txt"><span>테스트교수</span><span>학과</span></li></ul>
+          </div>
+          <div class="course-info-item">
+            <input type="hidden" name="openSchyy" value="2026" />
+            <input type="hidden" name="openShtmFg" value="U000200002" />
+            <input type="hidden" name="openDetaShtmFg" value="U000300001" />
+            <input type="hidden" name="sbjtNm" value="정원0강좌" />
+            <input type="hidden" name="sbjtCd" value="100.102" />
+            <input type="hidden" name="ltNo" value="001" />
+            <ul class="course-info">
+              <li class="txt"><span>테스트교수</span><span>학과</span></li>
+              <li class="txt"><span>수강신청인원/정원(재학생) <em>0/0 (0)</em></span></li>
+            </ul>
+          </div>
+        </div>
+        """
+        _, parsed = sugang.parse_sugang_search_html(html_two)
+        self.assertIsNone(parsed[0]["quota"])
+        self.assertIsNone(parsed[0]["remaining_seats"])
+        self.assertEqual(parsed[1]["quota"], 0)
+        self.assertEqual(parsed[1]["remaining_seats"], 0)
+        self.assertTrue(parsed[1]["is_full"])
+
+        with (
+            mock.patch.object(
+                sugang,
+                "_resolve_year_and_semester",
+                return_value=(2026, "U000200002", "U000300001", "2학기", True),
+            ),
+            mock.patch.object(sugang, "_sugang_fetch", return_value=html_two.encode("utf-8")),
+        ):
+            avail_res = sugang.sugang_search("강좌", semester="2", available_only=True)
+            self.assertEqual(avail_res["count"], 0)
+
+        with (
+            mock.patch.object(
+                sugang,
+                "sugang_search",
+                return_value={
+                    "ok": True,
+                    "year": 2026,
+                    "semester_code": "U000200002U000300001",
+                    "semester_label": "2학기",
+                    "courses": [parsed[0]],
+                },
+            ),
+            mock.patch.object(sugang, "_sugang_post_json", side_effect=RuntimeError("cc101 down")),
+        ):
+            st = sugang.sugang_seats("100.101", semester="2")
+            self.assertTrue(st["partial"])
+            self.assertEqual(st["detail_errors_count"], 1)
+            self.assertEqual(st["open_sections_count"], 0)
+            self.assertEqual(st["unknown_seats_count"], 1)
+            self.assertFalse(st["sections"][0]["restrictions_available"])
+            self.assertIsNone(st["sections"][0]["restrictions"])
+
+    def test_s3_r1_m06_and_l05_syllabus_path_isolation_signed_url_retention_and_lang_error(self) -> None:
+        """Stage 3 Round 1 M-06 & L-05: Semesters/attachments never collide; identical re-download keeps signed URL valid."""
+        pdf_bytes = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n"
+
+        def _make_syl(sem_code: str, sem_lbl: str, att_uuid: str) -> dict:
+            return {
+                "ok": True,
+                "course": {
+                    "course_code": "4190.408",
+                    "section": "001",
+                    "title": "인공지능",
+                    "year": 2026,
+                    "semester_code": sem_code,
+                    "semester_label": sem_lbl,
+                },
+                "attachments": [
+                    {
+                        "lang": "ko",
+                        "filename": "자료.pdf",
+                        "size_label": "10KB",
+                        "attach_no": att_uuid,
+                        "detail_no": 0,
+                        "download_url": f"https://shine.snu.ac.kr/com/download/noflt/downloadWebFile.action?cscLocale=ko_KR&attcFileNo={att_uuid}&attcFileDetaNo=0",
+                    }
+                ],
+            }
+
+        class _Resp:
+            status = 200
+            headers = {"Content-Type": "application/octet", "Content-Length": str(len(pdf_bytes))}
+
+            def __init__(self, url: str) -> None:
+                self._url = url
+                self._done = False
+
+            def geturl(self) -> str:
+                return self._url
+
+            def read(self, n: int = -1) -> bytes:
+                if self._done:
+                    return b""
+                self._done = True
+                return pdf_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        syl_s1 = _make_syl("U000200001U000300001", "1학기", "00000000-0000-4000-8000-000000000011")
+        syl_s2 = _make_syl("U000200002U000300001", "2학기", "00000000-0000-4000-8000-000000000022")
+
+        fake_op = mock.MagicMock()
+        with mock.patch.object(security, "build_safe_opener", return_value=fake_op):
+            with mock.patch.object(sugang, "sugang_syllabus", return_value=syl_s1):
+                # L-05: Requesting missing `lang="en"` raises InputValidationError instead of silent fallback
+                with self.assertRaises(security.InputValidationError):
+                    sugang.sugang_download("4190.408", lang="en")
+
+                fake_op.open.side_effect = lambda req, timeout=30: _Resp(req.full_url)
+                dl1 = sugang.sugang_download("4190.408")
+                exp_ts = int(time.time()) + 3600
+                signed = mcp_server.sign_media_file(Path(dl1["pdf_path"]), "secret_k", exp_ts)
+                assert signed is not None
+                rel1, sig1 = signed
+
+                # Re-downloading identical attachment preserves `mtime_ns` and existing signed link
+                time.sleep(0.01)
+                dl1_again = sugang.sugang_download("4190.408")
+                self.assertEqual(dl1["pdf_path"], dl1_again["pdf_path"])
+                self.assertIsNotNone(mcp_server.verify_media_signature(rel1, str(exp_ts), sig1, "secret_k"))
+
+            with mock.patch.object(sugang, "sugang_syllabus", return_value=syl_s2):
+                dl2 = sugang.sugang_download("4190.408")
+                self.assertNotEqual(dl1["pdf_path"], dl2["pdf_path"])
+                self.assertTrue(Path(dl1["pdf_path"]).exists())
+                self.assertTrue(Path(dl2["pdf_path"]).exists())
+
+    def test_s3_r1_m07_and_n03_seasonal_page2_no_fallback_prof_filter_and_space_section(self) -> None:
+        """Stage 3 Round 1 M-07 & N-03: Page 2 empty result on non-empty winter term stays on winter; prof filter enforced."""
+        self.assertEqual(sugang._parse_course_spec("4190.408 2"), ("4190.408", "002", True))
+        self.assertEqual(sugang._parse_course_spec("4190.408(1)"), ("4190.408", "001", True))
+        self.assertEqual(sugang._parse_course_spec("4190.408-03"), ("4190.408", "003", True))
+
+        winter_page2_empty = '<div class="search-result-con"><small><em class="fc-orange">10</em>건</small></div>'
+
+        def _fake_fetch(path: str, *, form=None, is_ajax: bool = False, timeout: float = 15.0):
+            if "cc100ajax.action" in path:
+                return json.dumps(
+                    {"currSchyy": "2026", "currShtmFg": "U000200002", "currDetaShtmFg": "U000300002"}
+                ).encode("utf-8")
+            if (form or {}).get("srchOpenShtm") != "U000200002U000300002":
+                raise AssertionError("Should NOT fall back to 2nd semester when winter total=10 on page 2!")
+            return winter_page2_empty.encode("utf-8")
+
+        with mock.patch.object(sugang, "_sugang_fetch", side_effect=_fake_fetch):
+            p2 = sugang.sugang_search("스키", page=2)
+            self.assertEqual(p2["semester_label"], "겨울학기")
+            self.assertEqual(p2["total"], 10)
+            self.assertEqual(p2["count"], 0)
+            self.assertNotIn("auto_fallback_from_seasonal", p2)
+
+        with mock.patch.object(
+            sugang,
+            "sugang_search",
+            return_value={
+                "ok": True,
+                "year": 2026,
+                "semester_code": "U000200002U000300001",
+                "semester_label": "2학기",
+                "courses": [],
+            },
+        ):
+            with self.assertRaises(security.InputValidationError):
+                sugang.sugang_syllabus("4190.408", professor="없는교수")
+
+    def test_s3_r1_l01_l02_l03_l04_l06_low_findings_regression(self) -> None:
+        """Stage 3 Round 1 L-01, L-02, L-03, L-04, L-06: Meal-scoped search, mysnu JSON error, Jan rollover, decimal weights, finite JSON."""
+        # L-01: Breakfast-only menu must NOT match `meal="lunch"` search
+        dining_html = """
+        <table class="menu-table"><tbody><tr>
+          <td class="title">학생회관식당 (880-5543)</td>
+          <td class="breakfast">참치김치찌개 : 3,000원</td>
+          <td class="lunch">돈까스 : 6,000원</td>
+          <td class="dinner"></td>
+        </tr></tbody></table>
+        """
+        with mock.patch.object(
+            portal,
+            "_http_fetch",
+            return_value=(dining_html.encode("utf-8"), {}, "https://snuco.snu.ac.kr/foodmenu/?date=2026-12-14"),
+        ):
+            self.assertEqual(portal.portal_dining(date="2026-12-14", query="참치김치찌개", meal="lunch")["count"], 0)
+            self.assertEqual(portal.portal_dining(date="2026-12-14", query="참치김치찌개", meal="breakfast")["count"], 1)
+
+        # L-02: Malformed mySNU JSON raises RuntimeError (and marks `partial=True` in `category="all"`)
+        with mock.patch.object(portal, "_http_fetch", return_value=(b"{not-json", {}, "https://my.snu.ac.kr/sp/login/noti/view")):
+            with self.assertRaises(RuntimeError):
+                portal.portal_notices(category="mysnu")
+
+        # L-03: Jan/Feb-only academic calendar response still rolls over to `academic_year + 1`
+        jan_only_html = """
+        <div class="this-year"><h3>2026학년도</h3></div>
+        <div class="calendar-wrap"><div class="work-wrap">
+          <div class="month"><span class="month-text">1월</span></div>
+          <div class="work"><p class="day">15(금)</p><p class="desc">동계 종강</p></div>
+        </div></div>
+        """
+        ay, evs = portal.parse_academic_calendar_html(jan_only_html, fallback_year=2026)
+        self.assertEqual(ay, 2026)
+        self.assertEqual(evs[0]["calendar_year"], 2027)
+        self.assertEqual(evs[0]["start_date"], "2027-01-15")
+
+        # L-04: Decimal string grading weight `"12.5"` preserved
+        gr = sugang._extract_grading_breakdown({"mid": "12.5", "final": "87.5"})
+        self.assertEqual([(g["component"], g["weight_percent"]) for g in gr], [("midterm", 12.5), ("final", 87.5)])
+
+        # L-06: Non-finite floats rejected in JSON responses and sanitized to None in output
+        with mock.patch.object(sugang, "_sugang_fetch", return_value=b'{"x": 1e9999}'):
+            with self.assertRaises(RuntimeError):
+                sugang._sugang_post_json("/sugang/cc/cc101ajax.action", {})
+        san = security.deep_sanitize_output({"finite": 1.5, "inf": float("inf"), "nan": float("nan")})
+        self.assertEqual(san, {"finite": 1.5, "inf": None, "nan": None})
+        self.assertEqual(json.loads(json.dumps(san, allow_nan=False))["inf"], None)
 
 
 if __name__ == "__main__":

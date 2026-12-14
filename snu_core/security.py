@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextvars
 import http.client
 import ipaddress
+import math
 import os
 import re
 import socket
@@ -263,25 +264,86 @@ def _req_has_header_ci(req: urllib.request.Request, lower_names: set[str]) -> bo
     return False
 
 
-class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Validates every redirect target against SSRF, blocks auth downgrades, and strips cross-origin secrets."""
+MAX_REDIRECT_BODY_BYTES = 65536  # 64 KiB cap on 30x intermediate redirect response bodies
 
-    def __init__(self, *, require_https: bool = False) -> None:
+
+class _BoundedRedirectStream:
+    """Wraps a 30x response stream so `HTTPRedirectHandler.http_error_302` never calls unbounded `fp.read()`."""
+
+    def __init__(self, fp: Any, max_bytes: int = MAX_REDIRECT_BODY_BYTES) -> None:
+        self._fp = fp
+        self._max_bytes = max(1024, int(max_bytes))
+        self._read_total = 0
+
+    def read(self, amt: int | None = None) -> bytes:
+        remaining = (self._max_bytes + 1) - self._read_total
+        if remaining <= 0:
+            self.close()
+            raise RuntimeError("리디렉션 중간 응답 본문이 허용 상한(64 KiB)을 초과했어.")
+        req_n = remaining if (amt is None or amt < 0 or amt > remaining) else amt
+        chunk = self._fp.read(req_n)
+        self._read_total += len(chunk)
+        if self._read_total > self._max_bytes:
+            self.close()
+            raise RuntimeError("리디렉션 중간 응답 본문이 허용 상한(64 KiB)을 초과했어.")
+        return chunk
+
+    def close(self) -> None:
+        close_fn = getattr(self._fp, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fp, name)
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates every redirect target against SSRF/allowlists, caps 30x bodies, and strips cross-origin secrets."""
+
+    def __init__(
+        self,
+        *,
+        require_https: bool = False,
+        allowed_hosts: set[str] | frozenset[str] | None = None,
+        max_redirect_body_bytes: int = MAX_REDIRECT_BODY_BYTES,
+    ) -> None:
         super().__init__()
         self._require_https = require_https
+        self._allowed_hosts = (
+            frozenset(h.strip().lower() for h in allowed_hosts if h and h.strip())
+            if allowed_hosts is not None
+            else None
+        )
+        self._max_redirect_body_bytes = max_redirect_body_bytes
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        abs_new = urllib.parse.urljoin(req.full_url, newurl)
-        validate_external_url(abs_new)
-        old_orig = _normalized_origin(req.full_url)
-        new_orig = _normalized_origin(abs_new)
-        if old_orig[0] == "https" and new_orig[0] != "https":
-            if self._require_https or _req_has_header_ci(
-                req, {"authorization", "cookie", "x-csrf-token", "x-xsrf-token"}
-            ):
-                raise SecurityPolicyError("인증 또는 세션 헤더가 포함된 요청은 비보안 http:// 주소로 리디렉션할 수 없어.")
-        if self._require_https and new_orig[0] != "https":
-            raise SecurityPolicyError("인증된 세션에서는 https:// 리디렉션만 허용돼.")
+        try:
+            abs_new = urllib.parse.urljoin(req.full_url, newurl)
+            validate_external_url(abs_new)
+            if self._allowed_hosts is not None:
+                target_host = (urllib.parse.urlparse(abs_new).hostname or "").lower()
+                if target_host not in self._allowed_hosts:
+                    raise SecurityPolicyError("허용되지 않은 외부 도메인으로의 리디렉션을 차단했어.")
+            old_orig = _normalized_origin(req.full_url)
+            new_orig = _normalized_origin(abs_new)
+            if old_orig[0] == "https" and new_orig[0] != "https":
+                if self._require_https or _req_has_header_ci(
+                    req, {"authorization", "cookie", "x-csrf-token", "x-xsrf-token"}
+                ):
+                    raise SecurityPolicyError("인증 또는 세션 헤더가 포함된 요청은 비보안 http:// 주소로 리디렉션할 수 없어.")
+            if self._require_https and new_orig[0] != "https":
+                raise SecurityPolicyError("인증된 세션에서는 https:// 리디렉션만 허용돼.")
+        except Exception:
+            if fp is not None and hasattr(fp, "close"):
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise
+
         new_req = super().redirect_request(req, fp, code, msg, headers, abs_new)
         if new_req is None:
             return None
@@ -291,17 +353,33 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                     hdr_dict.pop(k, None)
         return new_req
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        bounded_fp = (
+            _BoundedRedirectStream(fp, self._max_redirect_body_bytes)
+            if (fp is not None and not isinstance(fp, _BoundedRedirectStream))
+            else fp
+        )
+        return super().http_error_302(req, bounded_fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
 
 def build_safe_opener(
     *extra_handlers: urllib.request.BaseHandler,
     require_https: bool = False,
+    allowed_hosts: set[str] | frozenset[str] | None = None,
+    max_redirect_body_bytes: int = MAX_REDIRECT_BODY_BYTES,
 ) -> urllib.request.OpenerDirector:
     """Build DNS-pinned opener with implicit OS/environment proxies disabled (prevents Bearer proxy leaks)."""
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         SafeHTTPHandler(forbid_http=require_https),
         SafeHTTPSHandler(),
-        SafeRedirectHandler(require_https=require_https),
+        SafeRedirectHandler(
+            require_https=require_https,
+            allowed_hosts=allowed_hosts,
+            max_redirect_body_bytes=max_redirect_body_bytes,
+        ),
         *extra_handlers,
     )
 
@@ -473,6 +551,10 @@ _SENSITIVE_PARAM_SET = frozenset(
         "verifier",
         "authenticity_token",
         "csrf_token",
+        "csrftoken",
+        "_csrf",
+        "xsrf_token",
+        "xsrftoken",
         "code",
         "state",
         "api_key",
@@ -1663,6 +1745,8 @@ def deep_sanitize_output(
     _parent_key: str = "",
 ) -> Any:
     """Recursively redact sensitive URL parameters across all output dicts, lists, and strings."""
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
     if isinstance(val, str):
         clean = sanitize_urls_in_text(val)
         if redact_error_paths and _parent_key in ("error", "message", "reason", "detail"):
