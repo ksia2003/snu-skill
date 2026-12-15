@@ -1,6 +1,6 @@
-# 웹사이트 AI 플러그인·커넥터 & 로컬 MCP 연결 가이드
+# 로컬 MCP & 직접 여는 커넥터 서버 연결 가이드
 
-`snu-skill`은 하나의 코어 엔진으로 **터미널/데스크톱 AI**와 **웹사이트 AI(플러그인/커넥터)**를 모두 지원한다.
+`snu-skill`은 본인 컴퓨터에 설치해 그 컴퓨터의 **터미널/데스크톱 AI**로 쓰는 도구다. 웹 AI 앱(Gemini 앱·웹, ChatGPT, claude.ai)에 스킬만 올려서는 쓸 수 없다. 아래 3장의 `snu serve`는 설치한 본인이 자기 컴퓨터를 켜 두고 인터넷 주소(터널)를 직접 열 때만 쓰는 고급 기능이고, 공식 지원 경로가 아니다.
 
 ## 1. 3단계 권한 분리 모드 (`--access-mode`)
 
@@ -26,7 +26,7 @@ python3 /경로/snu-skill/install.py --target claude-desktop
 python3 /경로/snu-skill/install.py --target cursor
 ```
 
-## 3. 웹사이트 AI 커넥터 서버 (`snu serve`)
+## 3. 직접 여는 커넥터 서버 (`snu serve`, 고급·공식 지원 아님)
 
 웹사이트 AI에서 연결하려면 HTTPS 터널(Cloudflare Tunnel, Tailscale Funnel, ngrok 등) 주소가 필요하다.
 
