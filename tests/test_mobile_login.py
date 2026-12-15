@@ -185,5 +185,41 @@ class SaveAfterMobileTest(_Tmp):
         self.assertEqual(self._state()["pending_until"], 4_000_000_000)
 
 
+class ExpiredLoginHintTest(_Tmp):
+    """A lost SSO login must point at the phone-approval login, not the old browser login."""
+
+    def test_library_refresh_points_to_mobile_login(self):
+        paths.write_private_json(paths.browser_state_file(), {"cookies": []})
+
+        class Expired(FakeBrowser):
+            def load_state(self, _p):
+                return True
+
+            def close(self):
+                self.closed = True
+
+        browser = Expired(["https://nsso.snu.ac.kr/sso/usr/snu/mfa/login/view"])
+        with mock.patch.object(auth, "get_browser_adapter", return_value=browser):
+            with self.assertRaises(auth.AuthRequiredError) as ctx:
+                auth.refresh_user_jwt()
+        msg = str(ctx.exception)
+        self.assertIn("snu auth login --mobile", msg)
+        self.assertIn("snu auth save", msg)
+        self.assertIn("auth_mobile_login", msg)
+
+    def test_etl_refresh_points_to_mobile_login(self):
+        with self.assertRaises(auth.AuthRequiredError) as ctx:
+            auth.refresh_etl_session()
+        msg = str(ctx.exception)
+        self.assertIn("snu auth login --mobile", msg)
+        self.assertIn("auth_mobile_login", msg)
+        self.assertNotIn("--url", msg)
+
+    def test_no_saved_login_points_to_mobile_login(self):
+        with self.assertRaises(auth.AuthRequiredError) as ctx:
+            auth.refresh_user_jwt()
+        self.assertIn("snu auth login --mobile", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

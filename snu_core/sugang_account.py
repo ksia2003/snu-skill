@@ -50,7 +50,7 @@ MAX_IMAGE_BYTES = 512 * 1024
 
 RELOGIN_MESSAGE = (
     "로그인이 필요해. 서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 수강신청 사이트에 들어가지 못했어. "
-    "`snu auth login`으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
 )
 DUP_LOGIN_NOTE = (
     "수강신청 사이트는 한 계정에 한 세션만 허용해서, 이 도구가 로그인하면 브라우저에 열려 있던 수강신청 사이트는 로그아웃돼."

@@ -1539,7 +1539,7 @@ def library_download(
                     cur_url = browser.get_url()
                     if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
                         raise auth.AuthRequiredError(
-                            "교외접속/원문 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login`을 먼저 진행해 줘."
+                            "교외접속/원문 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`를 먼저 해 줘."
                         )
                     find_js = r"""
                     (() => {
@@ -1859,7 +1859,7 @@ def library_web_view(
                 )
             if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
                 raise auth.AuthRequiredError(
-                    "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login`을 먼저 진행해 줘."
+                    "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`를 먼저 해 줘."
                 )
             if not title:
                 title = str(browser.eval_js("document.title") or "웹 전자자료")

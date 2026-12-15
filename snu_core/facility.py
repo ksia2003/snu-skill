@@ -82,7 +82,7 @@ SFIMS_URL = "https://sfims.snu.ac.kr/voc/voc_mylist.jsp"
 def _relogin(site: dict[str, Any]) -> str:
     return (
         f"서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 {site['name']} 사이트를 열지 못했어. "
-        "`snu auth login`으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+        "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
     )
 
 
@@ -133,7 +133,7 @@ def _wait_for_site(browser: Any, site: dict[str, Any], *, ticks: int = 30) -> st
         wait_fn(1.0)
     raise auth.AuthRequiredError(
         f"{site['name']} 사이트까지 로그인된 상태로 들어가지 못했어. 로그인이 풀렸을 수 있으니 "
-        "`snu auth login` 후 `snu auth save`로 다시 저장해 줘."
+        "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 저장해 줘."
     )
 
 
@@ -180,7 +180,7 @@ def _establish_cookies_http(site: dict[str, Any], *, opener: Any = None) -> list
     ]
     if opener is None:
         if not sso_cookies:
-            raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login`으로 로그인하고 `snu auth save`로 저장해 줘.")
+            raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
         opener = auth.build_cookie_opener_from_cookies(sso_cookies, require_https=True)
 
     def go(url: str, data: dict[str, str] | None, referer: str) -> tuple[str, str]:
@@ -257,7 +257,7 @@ def _establish_cookies(site: dict[str, Any]) -> list[dict[str, Any]]:
 
     state_fp = paths.browser_state_file()
     if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login`으로 로그인하고 `snu auth save`로 저장해 줘.")
+        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         try:

@@ -4,10 +4,12 @@
 
 ## 1. 두 가지 인증 방식 (둘 중 편한 방식 사용)
 
-1. **서울대 통합 로그인 브라우저 세션 공유 (기본)**
+1. **서울대 통합 로그인 세션 공유 (기본)**
    ```bash
-   python3 scripts/snu auth login --url https://myetl.snu.ac.kr
+   python3 scripts/snu auth login --mobile --id <통합아이디>   # 휴대폰 Smart Login 앱에 승인 요청, 번호를 학생에게 전달
+   python3 scripts/snu auth save                              # 승인을 기다렸다가 저장
    ```
+   - 로컬 브라우저 창으로 직접 로그인하려면 `python3 scripts/snu auth login --url https://myetl.snu.ac.kr`.
    - 한 번 로그인해 두면 저장된 서울대 통합 로그인(SSO) 쿠키로 도서관(`snu library`)과 강의 사이트(`snu etl`) 세션을 함께 사용한다.
 2. **eTL(Canvas) 개인 액세스 토큰 등록 (2단계 인증 만료 없이 상시 자동 조회 추천)**
    - 웹 브라우저에서 `https://myetl.snu.ac.kr` 접속 → 좌측 메뉴 **계정(Account) → 설정(Settings) → 승인된 통합 서비스 → + 새 액세스 토큰** 발급

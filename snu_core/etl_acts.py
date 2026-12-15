@@ -164,8 +164,8 @@ class CanvasClient:
                 auth.refresh_etl_session()
                 continue
             raise auth.AuthRequiredError(
-                "서울대 eTL 로그인이 필요해. `snu auth login --url https://myetl.snu.ac.kr` 로 로그인하거나 "
-                "`snu auth etl-token` 으로 eTL 개인 액세스 토큰을 등록해 줘."
+                "서울대 eTL 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 로그인하거나 "
+                "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
             )
         raise auth.AuthRequiredError("서울대 eTL 인증 세션을 확인하지 못했어.")
 

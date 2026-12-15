@@ -48,7 +48,7 @@ SESSION_MAX_AGE_SEC = 23 * 3600  # `user_data` lives ~24 h
 
 RELOGIN_MESSAGE = (
     "서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 경력개발센터 사이트에 로그인하지 못했어. "
-    "`snu auth login`으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
 )
 
 
@@ -94,7 +94,7 @@ def _wait_for_site(browser: Any, *, ticks: int = 30) -> str:
             return cur
         wait_fn(1.0)
     raise auth.AuthRequiredError(
-        "경력개발센터 사이트까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 `snu auth login` 후 `snu auth save`로 다시 저장해 줘."
+        "경력개발센터 사이트까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 저장해 줘."
     )
 
 
@@ -103,7 +103,7 @@ def _establish_cookies() -> list[dict[str, Any]]:
 
     state_fp = paths.browser_state_file()
     if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login`으로 로그인하고 `snu auth save`로 저장해 줘.")
+        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         try:

@@ -2,7 +2,10 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-15
+
 ### Changed
+- **Lost-login messages point at the phone-approval login**: every "login needed / expired" message (library, eTL, mySNU, course registration, library seats, extracurricular, career center, room booking) now says `snu auth login --mobile` then `snu auth save` (tools `auth_mobile_login` → `auth_save`) instead of the old browser-window login, so an AI that only sees the error text (a remote connector that never reads SKILL.md) starts the phone approval right away. The library's 24-hour token is renewed silently while the SNU SSO session lives; once the school ends that session, this one-tap login is the way back. The sports site's own login and the "browser handed the cookies over late" message are unchanged.
 - **CI**: every push to main runs the full macOS / Windows / Linux matrix again (the repository is public, so Actions minutes are free); tag pushes don't re-run it.
 
 ## [1.2.0] - 2026-12-15
