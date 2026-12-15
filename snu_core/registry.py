@@ -1515,6 +1515,87 @@ TOOLS: list[ToolSpec] = [
         destructive=False,
         access_tier="full",
     ),
+    ToolSpec(
+        name="mysnu_cert_postal_info",
+        summary="증명서 우편 신청 안내: 우편 발급 가능 증명서·국내 배송비·봉인 요금·해외 요금표·입금 계좌",
+        description="마이스누 '인터넷 우편신청' 화면에서 지금 우편으로 받을 수 있는 증명서와 수수료, 국내 배송(익일특급) 요금, 봉인(씰링) 장당 요금, 해외 배송 요금표(EMS·UPS 등 지역별)와 입금 계좌를 읽습니다. `countries=true`면 해외 배송 나라 코드 목록도 줍니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "identity": {"type": "integer", "minimum": 0, "maximum": 9, "default": 0},
+                "countries": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: certificates.cert_postal_info(identity=a.get("identity", 0), countries=a.get("countries", False)),
+        read_only=True,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
+        name="mysnu_cert_postal_apply",
+        summary="증명서 우편 신청 (기본 미리 보기, 전체 모드; 돈은 학생이 무통장입금)",
+        description="마이스누 '인터넷 우편신청' 화면과 같은 순서(신청함 비우기 → 담기 → 배송비·봉인 요금 → 저장)로 종이 증명서 우편 발송을 신청합니다. `certs`는 `mysnu_cert_postal_info`의 코드와 국문·영문 부수, `recipient`는 받는 사람 이름·우편번호·주소·상세주소·유선전화·휴대전화·이메일(학교 화면 필수 항목)입니다. 해외 배송은 `overseas_rate`(요금표 code)와 `country`(나라 코드)를 줍니다. 미리 보기는 증명서·봉인·배송비 합계와 입금 계좌를 보여 주고 아무것도 보내지 않습니다. `execute=true`면 신청하고 우편 신청 내역에서 새 항목을 확인합니다. 돈은 보내지 않습니다: 학생이 안내된 계좌로 입금해야 발송됩니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 신청으로는 아직 확인하지 않았습니다(`request_verified=false`).",
+        schema={
+            "type": "object",
+            "required": ["certs", "recipient"],
+            "properties": {
+                "certs": {
+                    "type": "array", "minItems": 1, "maxItems": 10,
+                    "items": {
+                        "type": "object", "required": ["code"],
+                        "properties": {
+                            "code": {"type": "string", "maxLength": 4},
+                            "korean": {"type": "integer", "minimum": 0, "maximum": 30, "default": 1},
+                            "english": {"type": "integer", "minimum": 0, "maximum": 30, "default": 0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "recipient": {
+                    "type": "object",
+                    "required": ["name", "zip", "address", "phone", "mobile", "email"],
+                    "properties": {
+                        "name": {"type": "string", "maxLength": 100},
+                        "zip": {"type": "string", "maxLength": 200},
+                        "address": {"type": "string", "maxLength": 500},
+                        "detail": {"type": "string", "maxLength": 50},
+                        "phone": {"type": "string", "maxLength": 30},
+                        "mobile": {"type": "string", "maxLength": 30},
+                        "email": {"type": "string", "maxLength": 100},
+                    },
+                    "additionalProperties": False,
+                },
+                "identity": {"type": "integer", "minimum": 0, "maximum": 9, "default": 0},
+                "options": {"type": "object", "maxProperties": 17, "additionalProperties": {"type": "string", "maxLength": 80}},
+                "overseas_rate": {"type": "string", "maxLength": 20, "default": ""},
+                "country": {"type": "string", "maxLength": 20, "default": ""},
+                "sealing": {"type": "integer", "minimum": 0, "maximum": 999, "default": 0},
+                "payer_name": {"type": "string", "maxLength": 100, "default": ""},
+                "applicant": {
+                    "type": "object",
+                    "description": "신청자 연락처: 마이스누 기록이 비었거나 바뀌었을 때 (학교 화면 필수 칸)",
+                    "properties": {
+                        "phone": {"type": "string", "maxLength": 30},
+                        "mobile": {"type": "string", "maxLength": 30},
+                        "email": {"type": "string", "maxLength": 100},
+                    },
+                    "additionalProperties": False,
+                },
+                "note": {"type": "string", "maxLength": 500, "default": ""},
+                "execute": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: certificates.cert_postal_apply(
+            a["certs"], recipient=a["recipient"], identity=a.get("identity", 0),
+            options=a.get("options") or {}, overseas_rate=a.get("overseas_rate", ""), country=a.get("country", ""),
+            sealing=a.get("sealing", 0), payer_name=a.get("payer_name", ""), note=a.get("note", ""), applicant=a.get("applicant"),
+            execute=a.get("execute", False),
+        ),
+        read_only=False,
+        destructive=False,
+        access_tier="full",
+    ),
     # ---- eTL acts (stage 7) -------------------------------------------------
     ToolSpec(
         name="etl_assignment",

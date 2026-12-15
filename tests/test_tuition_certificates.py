@@ -585,6 +585,210 @@ class TaxCertTest(unittest.TestCase):
                 self.assertNotIn("saveTsaCerteStuInfo.action", c.paths())
 
 
+class CertSafetyTest(unittest.TestCase):
+    def test_basket_with_another_certificate_is_not_saved(self):
+        saved = {}
+        data = _cert_data(**{
+            SSFC + "findCerteCdRegTmpList.action": {"dGridCert002": [{"certCdTmp": "65", "korCntTmp": 1}]},
+            SSFC + "saveTsaCerteStuInfo.action": lambda _c: saved.update(done=True) or {},
+        })
+        c = FakeClient(data)
+        r = certificates.cert_issue(["03"], execute=True, client=c)
+        self.assertEqual(r["status"], "basket_mismatch")
+        self.assertFalse(saved)
+
+    def test_unanswered_checks_block(self):
+        for over in ({SSFC + "findStuLmtInfo.action": {"GRD_CERT004": []}},
+                     {SSFC + "findStuBookEai.action": {}}):
+            with self.subTest(over=over):
+                r = certificates.cert_issue(["03"], client=FakeClient(_cert_data(**over)))
+                self.assertEqual(r["status"], "not_ready")
+        r = certificates.cert_issue(["03"], client=FakeClient(_cert_data(), fail={SSFC + "findStuLendTtAmtInfo.action"}))
+        self.assertTrue(any("확인하지 못해서" in x for x in r["problems"]))
+
+    def test_other_new_history_rows_are_not_success(self):
+        state = {"saved": False}
+        old = _cert_data()[ICAI + "findInetCertAplyIssuElList.action"]["GRD_CERT005"]
+        data = _cert_data(**{
+            ICAI + "findInetCertAplyIssuElList.action": lambda _c: {"GRD_CERT005": list(old) + ([_hist(1000010, "졸업증명서")] if state["saved"] else [])},
+            SSFC + "findCerteCdRegTmpList.action": {"dGridCert002": [{"certCdTmp": "03", "korCntTmp": 1}]},
+            SSFC + "saveTsaCerteStuInfo.action": lambda _c: state.update(saved=True) or {},
+        })
+        r = certificates.cert_issue(["03"], execute=True, client=FakeClient(data))
+        self.assertEqual(r["status"], "unconfirmed")
+
+    def test_required_remark_options(self):
+        data = _cert_data(**{SSFC + "findCerteCdRegList.action": {"GRD_CERT004": [_cert("21", "장학금비수혜확인서", eng="N")]}})
+        r = certificates.cert_issue(["21"], client=FakeClient(data))
+        self.assertTrue(any("optVal3" in x for x in r["problems"]))
+        r = certificates.cert_issue(["22"], options={"optVal4": "1999"}, client=FakeClient(_cert_data()))
+        self.assertTrue(any("중 하나여야" in x for x in r["problems"]))
+
+    def test_tax_window_edges_and_closed_flag(self):
+        def run(row):
+            data = _cert_data(**{
+                "/cer/ctis/ctis/findCerteStuInfo7.action": {"WSD_CERTINFO": [row]},
+                "/cer/ctis/ctis/findCerteStuInfo6.action": {"WSD_CERTINFO": [{"yearCd": "2098", "korNm": "2098년"}]},
+            })
+            return certificates.cert_issue(["65"], options={"optVal16": "2098"}, client=FakeClient(data))
+        base = {"recvDtYn": "Y", "recvFrDt": "20990115", "recvToDt": "20990228"}
+        self.assertEqual(run(dict(base, sysDt="20990115"))["status"], "preview")
+        self.assertEqual(run(dict(base, sysDt="20990228"))["status"], "preview")
+        self.assertEqual(run(dict(base, sysDt="20990120", recvDtYn="N"))["status"], "not_ready")
+
+    def test_school_error_text_is_scrubbed(self):
+        from snu_core import mysnu
+        msg = mysnu.scrub_school_message("오류: 홍길동 2099-12345 010-1234-5678 x@y.kr 990101-1234567")
+        for secret in ("2099-12345", "010-1234-5678", "x@y.kr", "990101-1234567"):
+            self.assertNotIn(secret, msg)
+
+
+class PostalTest(unittest.TestCase):
+    """인터넷 우편신청: fees and the bank account in the preview, the page's call order on execute."""
+
+    RCP = {"name": "받는사람", "zip": "08826", "address": "가상시 가상구 가상로 1", "detail": "101호",
+           "phone": "02-000-0000", "mobile": "010-0000-0000", "email": "nobody@example.invalid"}
+    PST_HIST = ICAI + "findInetCertAplyIssuPstList.action"
+
+    APPLICANT = {"aplytTelno": "02-999-9999", "aplytHandpNo": "010-9999-9999", "aplytEmail": "applicant@example.invalid"}
+
+    def _data(self, saved=None, basket=None, **extra):
+        base = _cert_data()
+        dsp = dict(base[SSFC + "findStuInfoGubunDsp.action"]["GRD_CERT004"][0], **self.APPLICANT)
+        over = {
+            SSFC + "findStuInfoGubunDsp.action": {"GRD_CERT004": [dsp]},
+            SSFC + "findCertePstKorAmt.action": {"GRD_CERT004": [{"amt": 3990}]},
+            SSFC + "findCerteSealAmt.action": {"GRD_CERT004": [{"amt": 50, "inptId": "STAFF01"}]},
+            SSFC + "findCertePstOutList.action": {"GRD_CERT004": [
+                {"frnZipAmtCd": "1000000005", "zipFgNm": "EMS", "zipZoneNm": "특정5지역", "zipZoneDesct": "미국", "zipAmt": 20600, "useYn": "Y", "inptId": "STAFF01"},
+            ]},
+            "/com/noflt/findWebNofltComMultiCd.action": {"WebCommCd": [{"grpCd": "C0102", "cmmnCd": "US", "korNm": "미국"}]},
+            SSFC + "findCerteCdRegTmpList.action": {"dGridCert002": basket if basket is not None else [{"certCdTmp": "03", "korCntTmp": 2, "korIssuAmtTmp": 0}]},
+            self.PST_HIST: (lambda _c: {"GRD_CERT002": [_hist(7, "재적증명서")] if saved and saved.get("done") else []}),
+        }
+        if saved is not None:
+            over[SSFC + "saveCerteStuPstInfo.action"] = lambda _c: saved.update(done=True) or {}
+        over.update(extra)
+        return _cert_data(**over)
+
+    def test_info_lists_fees_rates_and_account_without_private_fields(self):
+        r = certificates.cert_postal_info(client=FakeClient(self._data()))
+        self.assertEqual(r["domestic"], {"delivery": "익일특급", "postage": 3990})
+        self.assertEqual(r["sealing_fee_per_sheet"], 50)
+        self.assertEqual(r["overseas_rates"][0]["countries"], "미국")
+        self.assertEqual(r["payment"]["account"], "301-0146-3422-41")
+        dumped = json.dumps(r, ensure_ascii=False)
+        for secret in (FAKE_RESIDENT_NO, "홍길동", "2099-00000", "STAFF01", "applicant@example.invalid", "010-9999-9999"):
+            self.assertNotIn(secret, dumped)
+
+    def test_preview_totals_and_sends_nothing(self):
+        c = FakeClient(self._data())
+        r = certificates.cert_postal_apply([{"code": "03", "korean": 2}], recipient=self.RCP, sealing=2, client=c)
+        self.assertEqual(r["status"], "preview")
+        self.assertEqual(r["fees"], {"certificates": 0, "sealing": 100, "postage": 3990, "total": 4090})
+        self.assertIn("4,090원", r["message"])
+        for name in ("findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveCerteStuPstInfo.action"):
+            self.assertNotIn(name, c.paths())
+
+    def test_execute_follows_the_postal_page(self):
+        saved = {}
+        c = FakeClient(self._data(saved))
+        r = certificates.cert_postal_apply([{"code": "03", "korean": 2}], recipient=self.RCP, sealing=1, execute=True, client=c)
+        self.assertEqual((r["status"], r["new_items"][0]["id"]), ("applied", "7"))
+        seq = [p for p in c.paths() if p in ("findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveCerteStuPstInfo.action")]
+        self.assertEqual(seq, ["findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveCerteStuPstInfo.action"])
+        del_body = next(b for p, b, _ in c.calls if p.endswith("findCerteCdRegTmpAllDel.action"))
+        self.assertEqual((del_body["SNU"]["certeIssuMthdFg"], del_body["SNU"]["cdGuLst"]), (certificates.POSTAL, "3"))
+        save = next(b for p, b, _ in c.calls if p.endswith("saveCerteStuPstInfo.action"))
+        self.assertEqual(save["dGridCert004"], [{"certCdTmp": "03", "korCntTmp": 2, "korIssuAmtTmp": 0}])
+        tmp = next(b for p, b, _ in c.calls if p.endswith("findCerteCdRegTmpList.action"))["SNU"]
+        self.assertEqual((tmp["juMinMarkYn"], tmp["basi40Mrks"]), ("N", "N"))
+        snu = save["SNU"]
+        self.assertEqual((snu["zipGubun"], snu["zipSendNm"], snu["certeIssuMthdFg"]), (certificates.DOMESTIC, "익일특급", certificates.POSTAL))
+        self.assertEqual((snu["accptPsnNm"], snu["zipNo"], snu["accptPsnAddr"]), ("받는사람", "08826", "가상시 가상구 가상로 1 101호"))
+        self.assertEqual((snu["sealngShts"], snu["sealngAmt"], snu["sealTotAmt"], snu["pstAmt"], snu["zipSendAmt"]), (1, 50, 50, 3990, 4040))
+        self.assertEqual(snu["remitPsnNm"], "홍길동")  # the page's default payer: the applicant
+        self.assertNotIn("홍길동", json.dumps(r, ensure_ascii=False))
+        self.assertIn("4,040원", r["message"])
+
+    def test_overseas_needs_rate_and_country(self):
+        c = FakeClient(self._data())
+        r = certificates.cert_postal_apply(["03"], recipient=self.RCP, overseas_rate="1000000005", country="ZZ", client=c)
+        self.assertEqual(r["status"], "not_ready")
+        r = certificates.cert_postal_apply(["03"], recipient=self.RCP, overseas_rate="9", country="US", client=c)
+        self.assertEqual(r["status"], "not_ready")
+        saved = {}
+        c = FakeClient(self._data(saved))
+        c = FakeClient(self._data(saved, basket=[{"certCdTmp": "03", "korCntTmp": 1, "korIssuAmtTmp": 0}]))
+        r = certificates.cert_postal_apply(["03"], recipient=dict(self.RCP, address="1 Test St\nNew York"),
+                                           overseas_rate="1000000005", country="US", execute=True, client=c)
+        snu = next(b for p, b, _ in c.calls if p.endswith("saveCerteStuPstInfo.action"))["SNU"]
+        self.assertEqual((snu["zipGubun"], snu["frnAddrCounFg"], snu["pstAmt"], snu["zipSendNm"]), (certificates.OVERSEAS, "US", 20600, "EMS 특정5지역"))
+        self.assertEqual(snu["accptPsnAddr"], "1 Test St New York 101호")  # line breaks folded
+
+    def test_basket_that_differs_is_cleared_not_saved(self):
+        for basket in ([{"certCdTmp": "65", "korCntTmp": 2, "korIssuAmtTmp": 0}], [{"certCdTmp": "03", "korCntTmp": 5, "korIssuAmtTmp": 0}]):
+            with self.subTest(basket=basket):
+                saved = {}
+                c = FakeClient(self._data(saved, basket=basket))
+                r = certificates.cert_postal_apply([{"code": "03", "korean": 2}], recipient=self.RCP, execute=True, client=c)
+                self.assertEqual(r["status"], "basket_mismatch")
+                self.assertFalse(saved)
+                self.assertEqual(c.paths().count("findCerteCdRegTmpAllDel.action"), 2)
+
+    def test_fee_from_the_basket_must_match_the_preview(self):
+        saved = {}
+        c = FakeClient(self._data(saved, basket=[{"certCdTmp": "03", "korCntTmp": 2, "korIssuAmtTmp": 1000}]))
+        r = certificates.cert_postal_apply([{"code": "03", "korean": 2}], recipient=self.RCP, execute=True, client=c)
+        self.assertEqual(r["status"], "fees_changed")
+        self.assertIn("5,990원", r["message"])
+        self.assertFalse(saved)
+
+    def test_missing_postage_or_rate_is_not_zero(self):
+        c = FakeClient(self._data(**{SSFC + "findCertePstKorAmt.action": {"GRD_CERT004": []}}))
+        r = certificates.cert_postal_apply(["03"], recipient=self.RCP, client=c)
+        self.assertEqual(r["status"], "not_ready")
+
+    def test_only_students_and_filled_applicant(self):
+        base = self._data()
+        dsp = dict(base[SSFC + "findStuInfoGubunDsp.action"]["GRD_CERT004"][0], userFg=certificates.OUTSIDER)
+        with self.assertRaises(security.InputValidationError):
+            certificates.cert_postal_apply(["03"], recipient=self.RCP, client=FakeClient(self._data(**{SSFC + "findStuInfoGubunDsp.action": {"GRD_CERT004": [dsp]}})))
+        dsp = dict(base[SSFC + "findStuInfoGubunDsp.action"]["GRD_CERT004"][0], aplytTelno="")
+        data = self._data(basket=[{"certCdTmp": "03", "korCntTmp": 1, "korIssuAmtTmp": 0}],
+                          **{SSFC + "findStuInfoGubunDsp.action": {"GRD_CERT004": [dsp]}})
+        r = certificates.cert_postal_apply(["03"], recipient=self.RCP, client=FakeClient(data))
+        self.assertTrue(any("applicant" in x for x in r["problems"]))
+        # the page lets the student type the missing field; it is sent as the form value
+        saved = {}
+        data[SSFC + "saveCerteStuPstInfo.action"] = lambda _c: saved.update(done=True) or {}
+        c = FakeClient(data)
+        r = certificates.cert_postal_apply(["03"], recipient=self.RCP, applicant={"phone": "02-111-1111"}, execute=True, client=c)
+        snu = next(b for p, b, _ in c.calls if p.endswith("saveCerteStuPstInfo.action"))["SNU"]
+        self.assertEqual((snu["aplytTelnoVw"], snu["aplytTelno"]), ("02-111-1111", ""))
+
+    def test_postal_options_and_page_defaults(self):
+        with self.assertRaises(security.InputValidationError):
+            certificates.cert_postal_apply(["03"], recipient=self.RCP, options={"optVal16": "2098"}, client=FakeClient(self._data()))
+        with self.assertRaises(security.InputValidationError):
+            certificates.cert_postal_apply([{"code": "03", "korean": 31}], recipient=self.RCP, client=FakeClient(self._data()))
+        with self.assertRaises(security.InputValidationError):
+            certificates.cert_postal_apply([str(i).zfill(2) for i in range(11)], recipient=self.RCP, client=FakeClient(self._data()))
+
+    def test_mcp_tool_tiers(self):
+        by = {t.name: t for t in registry.TOOLS}
+        self.assertEqual((by["mysnu_cert_postal_info"].access_tier, by["mysnu_cert_postal_info"].read_only), ("personal-read", True))
+        self.assertEqual((by["mysnu_cert_postal_apply"].access_tier, by["mysnu_cert_postal_apply"].read_only), ("full", False))
+
+    def test_recipient_checked_like_the_page(self):
+        c = FakeClient(self._data())
+        for bad in ({"name": ""}, {"phone": "02)000"}, {"email": "x"}, {"zip": "12345678"}, {"mobile": " "}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(security.InputValidationError):
+                    certificates.cert_postal_apply(["03"], recipient=dict(self.RCP, **bad), client=c)
+        self.assertEqual(c.calls, [])
+
+
 class ToolsAndCliTest(unittest.TestCase):
     READS = ("mysnu_tuition", "mysnu_cert_list", "mysnu_cert_history", "mysnu_cert_download")
     ACTS = ("mysnu_tuition_installment", "mysnu_cert_issue")

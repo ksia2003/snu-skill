@@ -254,7 +254,7 @@ class ShineClient:
         if not isinstance(data, dict):
             raise RuntimeError("마이스누 응답 형식을 알아보지 못했어.")
         if data.get("exception"):
-            msg = re.sub(r"\s+", " ", str(data.get("exception")))[:160]
+            msg = scrub_school_message(str(data.get("exception")))[:160]
             raise RuntimeError(f"마이스누가 요청을 거절했어: {msg}")
         return data
 
@@ -391,6 +391,26 @@ def _rows(data: dict[str, Any] | None, key: str) -> list[dict[str, Any]]:
 def _first(data: dict[str, Any] | None, key: str) -> dict[str, Any]:
     rows = _rows(data, key)
     return rows[0] if rows else {}
+
+
+_PII_PATTERNS = (
+    re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),  # e-mail
+    re.compile(r"\d{6}\s*-\s*\d{7}"),  # resident registration number
+    re.compile(r"\d{4}-\d{5}"),  # student number
+    re.compile(r"0\d{1,2}[-\s)]*\d{3,4}[-\s]*\d{4}"),  # phone
+    re.compile(r"\d{7,}"),  # any other long number
+)
+
+
+def scrub_school_message(text: str) -> str:
+    """A school error message with e-mails, resident/student/phone numbers and long numbers masked.
+
+    SHINE's error text can echo the record it failed on; tool results must not carry personal data.
+    """
+    out = re.sub(r"\s+", " ", text)
+    for pat in _PII_PATTERNS:
+        out = pat.sub("***", out)
+    return out
 
 
 def _s(v: Any) -> str:

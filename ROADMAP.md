@@ -51,11 +51,14 @@ the screen structure first. Act features are on the same list.
    certificate list with fees and options, history with validity, PDF
    download of valid e-certificates, and free e-certificate applications
    (preview by default, full mode only). Payment itself stays a bank
-   transfer. Still open: a live send of an installment application and of a
-   certificate application (request shapes read from the site's scripts),
-   the seasonal bill's field names, postal certificate applications, the
-   OZ-printed internet certificates and bill PDF, and the 교육비납입증명서
-   confirmation step.
+   transfer. Still open: a live send of an installment application (request shape
+   read from the site's scripts; one free e-certificate was applied for and
+   downloaded live),
+   the seasonal bill's field names, and the OZ-printed internet
+   certificates and bill PDF (a proprietary report viewer; the test account
+   is on leave, so its bill print is blocked). Postal certificate
+   applications and the 교육비납입증명서 notice step were added in 1.1
+   (not yet sent live).
    Library seats and study rooms: done (`snu library spaces`, `snu library
    seat status|free|rooms|my|book|room-book|cancel|return|extend|move`).
    Every SNU library's facility directory (public), live seat counts of every

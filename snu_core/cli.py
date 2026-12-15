@@ -3165,6 +3165,10 @@ def build_parser() -> argparse.ArgumentParser:
             print(f"- {c.get('code')} {c.get('name')}: {lang}, {fee}{extra}")
             if c.get("year_choices"):
                 print("  연도 선택지: " + ", ".join(f"{x['value']}({x['name']})" for x in c["year_choices"][:6]) + (" …" if len(c["year_choices"]) > 6 else ""))
+            win = c.get("issue_window")
+            if win:
+                span = f" ({win['from']} ~ {win['to']})" if win.get("from") else ""
+                print(f"  발급 기간: {'지금 발급 가능' if win.get('open') else '지금은 기간 아님'}{span}")
         for n in d.get("notes") or []:
             print(f"※ {n}")
 
@@ -3260,6 +3264,75 @@ def build_parser() -> argparse.ArgumentParser:
             ),
             a.json,
             _fmt_ci,
+        )
+    )
+
+    sp_cpi = cert_sub.add_parser("postal-info", help="우편으로 받을 수 있는 증명서·배송비·봉인 요금·해외 요금표·입금 계좌")
+    sp_cpi.add_argument("--identity", type=int, default=0)
+    sp_cpi.add_argument("--countries", action="store_true", help="해외 배송 나라 코드 목록도")
+    sp_cpi.add_argument("--json", action="store_true")
+
+    def _fmt_cpi(d: dict[str, Any]) -> None:
+        for c in d.get("certificates") or []:
+            fee = c.get("fee_korean") or 0
+            print(f"- {c.get('code')} {c.get('name')} (국문 {fee:,}원{', 영문 가능' if c.get('english') else ''})")
+        dom = d.get("domestic") or {}
+        print(f"국내 배송: {dom.get('delivery')} {dom.get('postage', 0):,}원 / 봉인 장당 {d.get('sealing_fee_per_sheet', 0):,}원")
+        for r in (d.get("overseas_rates") or [])[:40]:
+            print(f"  해외 {r['code']}: {r['carrier']} {r['zone']} ({r['countries']}) {r['amount']:,}원")
+        pay = d.get("payment") or {}
+        print(f"입금: {pay.get('bank')} {pay.get('account')} ({pay.get('holder')})")
+        if d.get("country_codes"):
+            print("나라 코드: " + ", ".join(f"{x['code']} {x['name']}" for x in d["country_codes"]))
+        for b in d.get("blocked_reasons") or []:
+            print(f"! {b}")
+
+    sp_cpi.set_defaults(
+        func=lambda a: _emit(certificates.cert_postal_info(identity=a.identity, countries=a.countries), a.json, _fmt_cpi)
+    )
+
+    sp_cpa = cert_sub.add_parser(
+        "postal", help="증명서 우편 신청 (기본 미리 보기, --execute 로 신청; 돈은 학생이 무통장입금)"
+    )
+    sp_cpa.add_argument("certs", nargs="+", help="코드[:국문부수[:영문부수]], 예: 01 또는 03:2")
+    sp_cpa.add_argument("--name", required=True, help="받는 사람")
+    sp_cpa.add_argument("--zip", required=True, help="우편번호")
+    sp_cpa.add_argument("--address", required=True, help="주소")
+    sp_cpa.add_argument("--detail", default="", help="상세 주소")
+    sp_cpa.add_argument("--phone", required=True, help="받는 사람 유선전화 (없으면 휴대전화)")
+    sp_cpa.add_argument("--mobile", required=True, help="받는 사람 휴대전화")
+    sp_cpa.add_argument("--email", required=True)
+    sp_cpa.add_argument("--seal", type=int, default=0, help="봉인(씰링) 매수")
+    sp_cpa.add_argument("--payer", default="", help="입금자 이름 (신청자와 다를 때)")
+    sp_cpa.add_argument("--note", default="", help="비고")
+    sp_cpa.add_argument("--overseas-rate", default="", help="해외 배송: postal-info 의 요금 code")
+    sp_cpa.add_argument("--country", default="", help="해외 배송: 나라 코드 (postal-info --countries)")
+    sp_cpa.add_argument("--applicant-phone", default="", help="신청자 유선전화 (마이스누에 없을 때)")
+    sp_cpa.add_argument("--applicant-mobile", default="", help="신청자 휴대전화 (마이스누 값과 다를 때)")
+    sp_cpa.add_argument("--applicant-email", default="", help="신청자 이메일 (마이스누 값과 다를 때)")
+    sp_cpa.add_argument("--identity", type=int, default=0)
+    sp_cpa.add_argument("--opt", action="append", default=[])
+    sp_cpa.add_argument("--execute", action="store_true")
+    sp_cpa.add_argument("--json", action="store_true")
+
+    def _fmt_cpa(d: dict[str, Any]) -> None:
+        _fmt_ci(d)
+        f = d.get("fees") or {}
+        if f:
+            print(f"비용: 증명서 {f.get('certificates', 0):,}원 + 봉인 {f.get('sealing', 0):,}원 + 배송 {f.get('postage', 0):,}원 = {f.get('total', 0):,}원")
+
+    sp_cpa.set_defaults(
+        func=lambda a: _emit(
+            certificates.cert_postal_apply(
+                _parse_cert_args(a.certs),
+                recipient={"name": a.name, "zip": a.zip, "address": a.address, "detail": a.detail,
+                           "phone": a.phone, "mobile": a.mobile, "email": a.email},
+                identity=a.identity, options=_parse_opts(a.opt), overseas_rate=a.overseas_rate,
+                country=a.country, sealing=a.seal, payer_name=a.payer, note=a.note, execute=a.execute,
+                applicant={"phone": a.applicant_phone, "mobile": a.applicant_mobile, "email": a.applicant_email},
+            ),
+            a.json,
+            _fmt_cpa,
         )
     )
 

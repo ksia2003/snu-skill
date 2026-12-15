@@ -142,6 +142,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 등록금 분납 신청·취소 (기본 미리 보기) | `"$SNU" mysnu installment apply --reason "<사유>" --guardian-consent [--execute]` / `"$SNU" mysnu installment cancel [--execute]` |
 | 뗄 수 있는 증명서·발급 내역·PDF 받기 (예: "재학증명서 뽑아줘") | `"$SNU" mysnu cert list` / `"$SNU" mysnu cert history` / `"$SNU" mysnu cert download <id>` |
 | 전자증명서 발급 신청 (무료, 기본 미리 보기) | `"$SNU" mysnu cert issue <코드[:국문부수[:영문부수]]> [--purpose <영문 사용처>] [--opt optVal4=<연도>] [--execute]` |
+| 종이 증명서 우편 신청 (배송비 무통장입금, 기본 미리 보기) | `"$SNU" mysnu cert postal-info` → `"$SNU" mysnu cert postal <코드[:부수]> --name <받는사람> --zip <우편번호> --address <주소> [--detail <상세>] --phone <전화> --mobile <휴대폰> --email <메일> [--seal <봉인매수>] [--overseas-rate <요금code> --country <나라>] [--applicant-phone <신청자 전화>] [--execute]` |
 | 강의평가·조교평가 대상·기간·문항 (예: "강의평가 남은 거 있어?") | `"$SNU" mysnu eval [과목] [--ta] [--year 2026 --term 2]` |
 | 강의평가 저장·확정 (기본 미리 보기, 확정은 되돌릴 수 없음) | `"$SNU" mysnu eval-submit "<과목>" --answer q1=5 --answer q14="<서술>" [--default-score 5] [--confirm] [--ta] [--execute]` |
 | 강좌 설문 목록·제출 | `"$SNU" mysnu survey [설문]` / `"$SNU" mysnu survey-submit "<설문>" --answers '<JSON>' [--execute]` |
@@ -153,7 +154,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 장학생·생활비·긴급·외부 장학 신청/취소 (기본 미리 보기) | `"$SNU" mysnu scholarship-apply [main\|living\|emergency\|outside] [--housing 자취 --tuition-source 부모 ...] [--confirm <id,...>] [--cancel\|--delete] [--execute]` |
 
 - 등록금은 학생이 본인 가상계좌로 은행 이체해서 낸다. 이 도구는 돈을 보내지 않고, 고지서 PDF는 마이스누 화면에서 직접 저장한다.
-- 증명서는 `cert list`의 코드로 `cert issue`(미리 보기) → `--execute` → `cert history`에서 id 확인 → `cert download <id>` 순서다. 전자증명서는 발급 후 30일 동안만 받을 수 있다.
+- 증명서는 `cert list`의 코드로 `cert issue`(미리 보기) → `--execute` → `cert history`에서 id 확인 → `cert download <id>` 순서다. 전자증명서는 발급 후 30일 동안만 받을 수 있다. 우편 신청은 신청만 하고 돈은 보내지 않는다: 미리 보기·결과의 금액과 계좌를 학생에게 알려 학생이 직접 입금하게 한다(입금해야 발송). 교육비납입증명서는 미리 보기의 `needs_confirmation` 안내문을 학생에게 보여 주고, 학생이 확인하면 `--confirm paid_doc_notice`.
 - 학적·장학 신청서의 서약·동의·신고 체크(등록금 반환 서약, 전과 안내 확인, 개인정보 동의, 국가유공자 등 신고)는 도구가 대신 체크하지 않는다. 미리 보기의 `needs_confirmation`에 나온 항목을 학생 본인에게 보여 주고, 본인이 동의한 id만 `--confirm`으로 넘긴다. 주민등록번호 정정은 받지 않는다.
 - 국가장학금은 한국장학재단에서 신청한다. 이 도구는 교내 장학만 다룬다.
 - `graduation`은 학생이 마이스누에서 마지막으로 돌린 졸업 시뮬레이션 결과다. `stale`이 참이면 지금 성적과 다를 수 있다고 함께 말한다.

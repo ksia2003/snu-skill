@@ -139,25 +139,26 @@ def _any_row(data: dict[str, Any] | None) -> dict[str, Any]:
 
 def _blockers(c: Any, ds: dict[str, Any]) -> list[str]:
     out: list[str] = []
+    # The page lets a student through only when issuYn is "Y" and both checks answer; anything
+    # else (no answer included) blocks here too.
     lmt = _any_row(c.call(_SSFC + "findStuLmtInfo.action", {"SNU": ds}, PGM_ISSUE))
-    if lmt and _s(lmt.get("issuYn")).upper() not in ("Y", ""):
+    if _s(lmt.get("issuYn")).upper() != "Y":
         out.append("학교가 지금 이 신분으로는 증명서 발급을 막아 두었어 (학적 상태 확인 필요).")
-    try:
-        book = _any_row(c.call(_SSFC + "findStuBookEai.action", {"SNU": ds}, PGM_ISSUE))
-        if (_int(book.get("cnt")) or 0) > 0:
-            out.append("도서관 대출 도서를 오래 반납하지 않아 전자증명서 발급이 막혀 있어. 반납하면 풀려 (중앙도서관 대출실).")
-    except auth.AuthRequiredError:
-        raise
-    except Exception:
-        pass
-    try:
-        loan = _any_row(c.call(_SSFC + "findStuLendTtAmtInfo.action", {"SNU": ds}, PGM_ISSUE))
-        if (_int(loan.get("cnt")) or 0) > 0:
-            out.append("대여장학금 미납이 있어 발급이 막혀 있어 (복지과 문의).")
-    except auth.AuthRequiredError:
-        raise
-    except Exception:
-        pass
+    checks = (
+        ("findStuBookEai.action", "도서관 대출 도서를 오래 반납하지 않아 증명서 발급이 막혀 있어. 반납하면 풀려 (중앙도서관 대출실).", "도서관 연체"),
+        ("findStuLendTtAmtInfo.action", "대여장학금 미납이 있어 발급이 막혀 있어 (복지과 문의).", "대여장학금 미납"),
+    )
+    for path, blocked, what in checks:
+        try:
+            cnt = _int(_any_row(c.call(_SSFC + path, {"SNU": ds}, PGM_ISSUE)).get("cnt"))
+        except auth.AuthRequiredError:
+            raise
+        except Exception:
+            cnt = None
+        if cnt is None:
+            out.append(f"{what} 여부를 학교에서 확인하지 못해서 보내지 않아. 잠시 뒤에 다시 해 줘.")
+        elif cnt > 0:
+            out.append(blocked)
     return out
 
 
@@ -386,11 +387,13 @@ def cert_download(issue_id: str, *, out_path: str = "", client: Any = None) -> d
 # ---------------------------------------------------------------------------
 
 
-def _parse_requests(certs: list[Any]) -> list[dict[str, Any]]:
+def _parse_requests(certs: list[Any], *, max_copies: int = 5) -> list[dict[str, Any]]:
     if not isinstance(certs, list) or not certs:
         raise security.InputValidationError("발급할 증명서를 하나 이상 줘. 예: [{\"code\": \"03\", \"korean\": 1}]")
+    if len(certs) > 10:
+        raise security.InputValidationError("증명서는 한 번에 10종까지 줘.")
     out = []
-    for item in certs[:10]:
+    for item in certs:
         if isinstance(item, str):
             item = {"code": item, "korean": 1}
         if not isinstance(item, dict):
@@ -400,12 +403,54 @@ def _parse_requests(certs: list[Any]) -> list[dict[str, Any]]:
             raise security.InputValidationError(f"증명서 코드가 이상해: {code!r}")
         kor = (_int(item.get("korean")) or 0) if "korean" in item else (0 if item.get("english") else 1)
         eng = _int(item.get("english")) or 0
-        if not (0 <= kor <= 5 and 0 <= eng <= 5) or kor + eng == 0:
-            raise security.InputValidationError("국문·영문 부수는 0~5부, 합쳐서 1부 이상이야.")
+        if not (0 <= kor <= max_copies and 0 <= eng <= max_copies) or kor + eng == 0:
+            raise security.InputValidationError(f"국문·영문 부수는 0~{max_copies}부, 합쳐서 1부 이상이야.")
         out.append({"code": code, "korean": kor, "english": eng})
     if len({r["code"] for r in out}) != len(out):
         raise security.InputValidationError("같은 증명서는 한 번만 줘 (부수로 조절).")
     return out
+
+
+# Options the page requires before it sends these certificates (year/term choices).
+_REQUIRED_OPTS = {"21": "optVal3", "35": "optVal5"}
+# Print flags the page sends as "N" unless the student ticks them.
+_PRINT_FLAGS = ("basi40Mrks", "basi45Mrks", "specifyMrks", "originalMarkYn", "juMinMarkYn", "pctScor")
+
+
+def _option_problems(c: Any, ds: dict[str, Any], code: str, name: str, opts: dict[str, str]) -> list[str]:
+    out = []
+    if code in _REQUIRED_OPTS and not _s(opts.get(_REQUIRED_OPTS[code])):
+        out.append(f"{name}: 학교 화면의 비고(연도/학기)를 골라야 해. options에 `{_REQUIRED_OPTS[code]}` 값을 줘.")
+    if code in _YEAR_OPTIONS:
+        key = _YEAR_OPTIONS[code][0]
+        choices = _year_choices(c, ds, code)
+        if code == TAX_CERT and not choices:
+            out.append(f"{name}: 출력할 수 있는 교육비납입 내역이 없어 (그해 낸 교육비가 없거나 아직 집계 전).")
+        elif choices and not _s(opts.get(key)):
+            out.append(f"{name}: 연도를 골라야 해. options에 `{key}`로 " + ", ".join(f"{x['value']}({x['name']})" for x in choices[:12]) + " 중 하나를 줘.")
+        elif choices and _s(opts.get(key)) not in {x["value"] for x in choices}:
+            out.append(f"{name}: `{key}`는 " + ", ".join(x["value"] for x in choices[:12]) + " 중 하나여야 해.")
+    return out
+
+
+def _basket_matches(basket: list[Any], reqs: list[dict[str, Any]]) -> bool:
+    """True when the school's basket holds exactly the requested certificates (and Korean counts)."""
+    rows = [b for b in basket if isinstance(b, dict)]
+    codes = [_s(b.get("certCdTmp") or b.get("certCd")) for b in rows]
+    if not rows or set(codes) != {r["code"] for r in reqs}:
+        return False
+    if all(b.get("korCntTmp") is not None for b in rows) and not any(r["english"] for r in reqs):
+        for r in reqs:
+            got = sum(_int(b.get("korCntTmp")) or 0 for b, cd in zip(rows, codes) if cd == r["code"])
+            if got != r["korean"]:
+                return False
+    return True
+
+
+def _new_matching(new_rows: list[dict[str, Any]], names: list[str]) -> list[dict[str, Any]]:
+    """New history rows that are the requested certificates; empty unless every one shows up."""
+    hits = [r for r in new_rows if _s(r.get("certKorNm")) in names]
+    return hits if set(names) <= {_s(r.get("certKorNm")) for r in hits} else []
 
 
 def cert_issue(
@@ -458,19 +503,7 @@ def cert_issue(
                 when = f" (발급 기간: {period['from']} ~ {period['to']})" if period.get("from") else ""
                 problems.append(f"{name}: 지금은 발급 기간이 아니야{when}. 국세청 연말정산 간소화 서비스 기간에만 발급돼.")
             confirm.append(dict(TAX_NOTICE))
-        if req["code"] in _YEAR_OPTIONS:
-            key = _YEAR_OPTIONS[req["code"]][0]
-            choices = _year_choices(c, ds, req["code"])
-            if req["code"] == TAX_CERT and not choices:
-                problems.append(f"{name}: 출력할 수 있는 교육비납입 내역이 없어 (그해 낸 교육비가 없거나 아직 집계 전).")
-            elif not _s(opts.get(key)):
-                problems.append(
-                    f"{name}: 연도를 골라야 해. options에 `{key}`로 "
-                    + ", ".join(f"{x['value']}({x['name']})" for x in choices[:12])
-                    + " 중 하나를 줘."
-                )
-            elif req["code"] == TAX_CERT and _s(opts.get(key)) not in {x["value"] for x in choices}:
-                problems.append(f"{name}: `{key}`는 " + ", ".join(x["value"] for x in choices[:12]) + " 중 하나여야 해.")
+        problems += _option_problems(c, ds, req["code"], name, opts)
         selected.append((req, row, name))
     if any(r["english"] for r in reqs) and not purpose:
         problems.append("영문 증명서는 사용처(`purpose`)가 필요해: " + ", ".join(f"{k}({v})" for k, v in PURPOSES.items()))
@@ -514,6 +547,7 @@ def cert_issue(
         "prcorsGubun": ds.get("prcorsGubun"), "basi40Mrks": "", "basi45Mrks": "", "specifyMrks": "",
         "originalMarkYn": "", "juMinMarkYn": "", "pctScor": "", "streStuno": ds.get("streStuno"),
     }
+    snu_tmp.update({k: "N" for k in _PRINT_FLAGS})
     snu_save = {
         "strStuno": ds.get("strStuno"), "rpstPersNo": ds.get("rpstPersNo"), "schregFg": ds.get("schregFg"),
         "corsFg": ds.get("corsFg"), "progCorsFgNm": ds.get("progCorsFgNm"), "stdFg": ds.get("stdFg"),
@@ -526,6 +560,10 @@ def cert_issue(
         "optVal15": opt_block.get("optVal15", ""), "STUNO": ds.get("strStuno"), "SCHYY_SHTM_FG": _s(opts.get("optVal68")),
         "strPgmCd": PGM_ISSUE, "streStuno": ds.get("streStuno"),
     }
+    if any(req["code"] == TAX_CERT for req in reqs):
+        # the notice's own save call (PaidCfmDocPop onClose) doesn't send these
+        for k in ("strOutsidSchaffFg", "strOutsidSchaffRecvNo", "strFileNm", "STUNO", "SCHYY_SHTM_FG", "strPgmCd"):
+            snu_save.pop(k, None)
     if execute and lacking:
         result.update(
             ok=False,
@@ -550,9 +588,13 @@ def cert_issue(
     if not basket:
         result.update(ok=False, status="basket_failed", message="학교가 신청 목록에 증명서를 담아 주지 않았어. 아무것도 신청되지 않았어.")
         return result
+    if not _basket_matches(basket, reqs):
+        c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {"SNU": ds}, PGM_ISSUE)
+        result.update(ok=False, status="basket_mismatch", message="학교 신청 목록에 담긴 증명서가 요청과 달라서 비우고 멈췄어. 아무것도 신청되지 않았어.")
+        return result
     c.call(_SSFC + "saveTsaCerteStuInfo.action", {"dGridCert002": basket, "SNU": snu_save}, PGM_ISSUE)
     after_rows = _history_rows(c, "electronic", _today_minus(3), _today_minus(0))
-    new = [r for r in after_rows if _issue_id(r) not in before]
+    new = _new_matching([r for r in after_rows if _issue_id(r) not in before], [n for _q, _r, n in selected])
     result.update(
         executed=True,
         ok=bool(new),
@@ -561,6 +603,291 @@ def cert_issue(
         message="신청을 보냈고 발급 내역에서 확인했어. `mysnu_cert_download`로 PDF를 받아."
         if new
         else "신청은 보냈지만 발급 내역에서 새 항목을 아직 못 찾았어. 잠시 뒤 `mysnu_cert_history`로 확인해.",
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Postal certificates (인터넷 우편신청): applied for here, paid by the student's bank transfer
+# ---------------------------------------------------------------------------
+
+POSTAL = "U120300002"  # 증명발급방법: 우편
+DOMESTIC, OVERSEAS = "A010500001", "A010500002"
+DOMESTIC_DELIVERY = "익일특급"
+# The account the postal page shows for 무통장입금 (StdStaffFgChoicePst.html).
+POSTAL_ACCOUNT = {"bank": "농협", "account": "301-0146-3422-41", "holder": "서울대학교(학사과)"}
+POSTAL_NOTES = [
+    "우편 증명서는 신청한 뒤 아래 계좌로 무통장입금해야 발송돼 (입금 다음날부터 국내 3일·국외 1일 안에 발송, 주말·공휴일 제외). 이 도구는 돈을 보내지 않아.",
+    "신청자와 입금자가 다르면 `payer_name`에 실제 입금자 이름을 넣어. 그 이름으로 입금이 확인되지 않으면 발송되지 않아.",
+]
+_POSTAL_OPT_KEYS = {f"optVal{i}" for i in list(range(1, 12)) + [13]}
+_PHONE = re.compile(r"^[0-9-]{1,30}$")
+_EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,90}\.[^@\s]{1,20}$")
+
+
+def _postal_dataset(ds: dict[str, Any]) -> dict[str, Any]:
+    out = dict(ds, certeIssuMthdFg=POSTAL, cdGuLst="3")
+    out.pop("elCertIssuObjYn", None)
+    return out
+
+
+def _postal_fees(c: Any, cer_tot: int, issu_tot: int) -> tuple[int | None, int | None]:
+    """(domestic postage, sealing fee per sheet) as the page asks for them; None when not answered."""
+    body = {"SNU": {"cerTot": cer_tot, "issuTot": issu_tot}}
+    post = _int((_first(c.call(_SSFC + "findCertePstKorAmt.action", body, PGM_ISSUE), "GRD_CERT004") or {}).get("amt"))
+    seal = _int((_first(c.call(_SSFC + "findCerteSealAmt.action", body, PGM_ISSUE), "GRD_CERT004") or {}).get("amt"))
+    return post, seal
+
+
+def _overseas_rates(c: Any) -> list[dict[str, Any]]:
+    rows = _rows(c.call(_SSFC + "findCertePstOutList.action", {"SNU": {}}, PGM_ISSUE), "GRD_CERT004")
+    return [
+        {"code": _s(r.get("frnZipAmtCd")), "carrier": _s(r.get("zipFgNm")), "zone": _s(r.get("zipZoneNm")),
+         "countries": _s(r.get("zipZoneDesct")), "amount": _int(r.get("zipAmt"))}
+        for r in rows
+        if _s(r.get("frnZipAmtCd")) and _s(r.get("useYn") or "Y").upper() == "Y" and (_int(r.get("zipAmt")) or 0) > 0
+    ]
+
+
+def cert_postal_info(*, identity: int = 0, countries: bool = False, client: Any = None) -> dict[str, Any]:
+    """Certificates that can be mailed, their fees, postage, sealing fee and overseas rates."""
+    c = _client(client)
+    _info, ds, _ = _pick_identity(c, int(identity or 0))
+    pds = _postal_dataset(ds)
+    rows = _cert_rows(c, pds)
+    conds = _conditions(c)
+    certs = [_cert_public(r, conds) for r in rows if _s(r.get("certCd"))]
+    for cert in certs:
+        cert.pop("method", None)
+        cert.pop("issue_here", None)
+    post, seal = _postal_fees(c, 0, 1)
+    out: dict[str, Any] = {
+        "ok": True,
+        "source": "마이스누 > 증명서 > 인터넷 우편신청",
+        "certificates": certs,
+        "domestic": {"delivery": DOMESTIC_DELIVERY, "postage": post},
+        "sealing_fee_per_sheet": seal,
+        "postal_allowed": _s(ds.get("userFg")) == STUDENT,
+        "overseas_rates": _overseas_rates(c),
+        "payment": dict(POSTAL_ACCOUNT, method="무통장입금"),
+        "blocked_reasons": _blockers(c, pds) or None,
+        "notes": POSTAL_NOTES + ["신청은 `mysnu_cert_postal_apply`(기본 미리 보기)로 해. 해외 배송은 `overseas_rates`의 code와 나라 코드(`countries=true`로 목록)를 줘."],
+    }
+    if countries:
+        out["country_codes"] = [{"code": x["code"], "name": x["name"]} for x in sf.codes(c, "C0102", PGM_ISSUE).get("C0102", [])]
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _recipient(raw: Any, *, overseas: bool) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise security.InputValidationError("recipient는 {name, zip, address, detail, phone, mobile, email} 모양으로 줘.")
+    # _s also folds line breaks into spaces, so every field goes out as one line
+    r = {k: _s(raw.get(k)) for k in ("name", "zip", "address", "detail", "phone", "mobile", "email")}
+    limits = {"name": 100, "zip": 200 if overseas else 7, "address": 500 if overseas else 200, "detail": 50, "phone": 30,
+              "mobile": 30, "email": 100}
+    for k in ("name", "zip", "address", "phone", "mobile", "email"):
+        if not r[k]:
+            raise security.InputValidationError(f"받는 사람 `{k}`가 필요해 (학교 화면 필수 항목).")
+    for k, n in limits.items():
+        if len(r[k]) > n:
+            raise security.InputValidationError(f"받는 사람 `{k}`가 너무 길어 ({n}자 이하).")
+    for k in ("phone", "mobile"):
+        if not _PHONE.match(r[k]):
+            raise security.InputValidationError(f"`{k}`는 숫자와 - 만 써 줘.")
+    if not _EMAIL.match(r["email"]):
+        raise security.InputValidationError("`email` 형식이 이상해.")
+    return r
+
+
+def cert_postal_apply(
+    certs: list[Any],
+    *,
+    recipient: dict[str, Any],
+    identity: int = 0,
+    options: dict[str, str] | None = None,
+    overseas_rate: str = "",
+    country: str = "",
+    sealing: int = 0,
+    payer_name: str = "",
+    note: str = "",
+    applicant: dict[str, Any] | None = None,
+    execute: bool = False,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Apply for mailed certificates (preview unless `execute=True`). The student pays by bank transfer.
+
+    The page pre-fills the applicant's phone, mobile and e-mail from mySNU in required fields the
+    student may edit; `applicant` gives those values when the record is empty or out of date.
+    """
+    reqs = _parse_requests(certs, max_copies=30)
+    opts = dict(options or {})
+    for k, v in opts.items():
+        if k not in _POSTAL_OPT_KEYS or not _OPT_VAL.match(_s(v)):
+            raise security.InputValidationError(f"옵션 {k!r}의 이름이나 값이 이상해 (우편 신청은 optVal1~11, optVal13).")
+    abroad = bool(_s(overseas_rate) or _s(country))
+    rcp = _recipient(recipient, overseas=abroad)
+    sealing = int(sealing or 0)
+    if not 0 <= sealing <= 999:
+        raise security.InputValidationError("봉인(sealing) 매수는 0~999야.")
+    payer = _s(payer_name) or ""
+    note = _s(note)
+    if len(payer) > 100 or len(note) > 500:
+        raise security.InputValidationError("입금자명은 100자, 비고는 500자 이하야.")
+    c = _client(client)
+    _info, ds, _ = _pick_identity(c, int(identity or 0))
+    pds = _postal_dataset(ds)
+    problems: list[str] = []
+    if _s(pds.get("userFg")) != STUDENT:
+        raise security.InputValidationError("인터넷 우편신청은 학생 신분만 할 수 있어 (학교 화면도 그래). identity를 확인해 줘.")
+    given = applicant if isinstance(applicant, dict) else {}
+    form = {
+        "aplytTelno": _s(given.get("phone")) or _s(pds.get("aplytTelno")),
+        "aplytHandpNo": _s(given.get("mobile")) or _s(pds.get("aplytHandpNo")),
+        "aplytEmail": _s(given.get("email")) or _s(pds.get("aplytEmail")),
+    }
+    for k, label in (("aplytTelno", "phone"), ("aplytHandpNo", "mobile")):
+        if form[k] and not _PHONE.match(form[k]):
+            raise security.InputValidationError(f"신청자 `{label}`는 숫자와 - 만 써 줘.")
+    if form["aplytEmail"] and not _EMAIL.match(form["aplytEmail"]):
+        raise security.InputValidationError("신청자 `email` 형식이 이상해.")
+    missing = [lbl for k, lbl in (("aplytTelno", "phone(유선전화)"), ("aplytHandpNo", "mobile"), ("aplytEmail", "email")) if not form[k]]
+    if missing or not _s(pds.get("aplytNm")):
+        problems.append("신청자 연락처 칸이 비어 있어 (학교 화면 필수): `applicant`에 " + ", ".join(missing or ["이름"])
+                        + "을(를) 줘. 마이스누에 저장된 값이 없어서 학생에게 물어봐야 해.")
+    if any(r["code"] == "61" for r in reqs) and not _s(opts.get("optVal13")):
+        opts["optVal13"] = "U120700004,"  # the page always sends this for 학년수료증명서 by post
+    available = {_s(r.get("certCd")): r for r in _cert_rows(c, pds)}
+    selected = []
+    for req in reqs:
+        row = available.get(req["code"])
+        if row is None:
+            problems.append(f"{req['code']}번 증명서는 지금 이 신분으로 우편 신청할 수 있는 목록에 없어.")
+            continue
+        name = _s(row.get("certKorNm"))
+        if req["english"] and _s(row.get("engCertIssuObjYn")).upper() != "Y":
+            problems.append(f"{name}: 영문으로는 발급되지 않아.")
+        if req["english"] and req["code"] == "01":
+            blank = _int(_any_row(c.call(_SSFC + "findSbjtEngBlankCnt.action", {"SNU": pds}, PGM_ISSUE)).get("cnt"))
+            if blank is None or blank > 0:
+                problems.append(f"{name}: 영문 과목명이 없는 과목이 있어서 영문 성적증명서는 우편으로 신청할 수 없어 (학교 화면도 막음).")
+        if req["code"] == TAX_CERT:
+            problems.append(f"{name}: 우편 신청 화면에는 이 증명서의 연도 선택이 없어서 보내지 않아. 전자증명서로 신청해.")
+        problems += _option_problems(c, pds, req["code"], name, opts)
+        selected.append((req, row, name))
+    rate = None
+    if abroad:
+        rates = {r["code"]: r for r in _overseas_rates(c)}
+        rate = rates.get(_s(overseas_rate))
+        if rate is None or not rate.get("amount"):
+            problems.append("해외 배송은 `overseas_rate`에 `mysnu_cert_postal_info`의 overseas_rates code를 줘.")
+        countries = {x["code"] for x in sf.codes(c, "C0102", PGM_ISSUE).get("C0102", [])}
+        if _s(country) not in countries:
+            problems.append("해외 배송은 `country`에 나라 코드를 줘 (`mysnu_cert_postal_info countries=true`로 목록).")
+    cer_tot = sum((_int(row.get("korIssuAmt")) or 0) * req["korean"] + (_int(row.get("engIssuAmt")) or 0) * req["english"] for req, row, _n in selected)
+    issu_tot = sum(req["korean"] + req["english"] for req, _r, _n in selected)
+    post, seal_each = _postal_fees(c, cer_tot, max(issu_tot, 1))
+    if (post is None and not abroad) or (seal_each is None and sealing):
+        problems.append("학교에서 배송비나 봉인 요금을 받지 못해서 금액을 정할 수 없어. 잠시 뒤에 다시 해 줘.")
+    post, seal_each = post or 0, seal_each or 0
+    postage = rate["amount"] if rate else post
+    total = cer_tot + seal_each * sealing + postage
+    result: dict[str, Any] = {
+        "ok": True,
+        "executed": False,
+        "request_verified": False,
+        "method": "우편 (신청 후 무통장입금)",
+        "certificates": [{"code": req["code"], "name": name, "korean": req["korean"], "english": req["english"]} for req, _r, name in selected],
+        "delivery": f"{rate['carrier']} {rate['zone']}" if rate else DOMESTIC_DELIVERY,
+        "fees": {"certificates": cer_tot, "sealing": seal_each * sealing, "postage": postage, "total": total},
+        "payment": dict(POSTAL_ACCOUNT, method="무통장입금", amount=total, payer=payer or "(신청자 이름)"),
+        "recipient": {"name": rcp["name"], "address": f"{rcp['zip']} {rcp['address']} {rcp['detail']}".strip()},
+        "notes": POSTAL_NOTES,
+    }
+    blockers = _blockers(c, pds)
+    if blockers or problems:
+        result.update(ok=False, status="not_ready", problems=blockers + problems)
+        return result
+    if not execute:
+        result.update(
+            status="preview",
+            message=f"우편 증명서 신청을 보낼 준비가 됐어 (아직 안 보냄). 신청한 뒤 {POSTAL_ACCOUNT['bank']} {POSTAL_ACCOUNT['account']}"
+            f" ({POSTAL_ACCOUNT['holder']})로 {total:,}원을 입금해야 발송돼. `execute=true`로 부르면 신청해.",
+        )
+        return result
+
+    grid = []
+    for req, row, _name in selected:
+        g = dict(row)
+        g.update(korCnt=req["korean"], engCnt=req["english"], rowStatus="update")
+        grid.append(g)
+    opt_block = {f"optVal{i}": _s(opts.get(f"optVal{i}")) for i in list(range(1, 12)) + [13]}
+    keys1 = ("rankNm", "prizeNm", "shyrCeteNm", "shyrCeastNm", "shyrCeastReshNm", "shyrCeastDay", "dayngtFgNm",
+             "dayngtFgYn", "prcorsYn", "prcorsGubun", "basi40Mrks", "basi45Mrks", "specifyMrks", "originalMarkYn",
+             "juMinMarkYn", "pctScor")
+    snu_tmp = {"strStuno": pds.get("strStuno"), "rpstPersNo": pds.get("rpstPersNo"), "schregFg": pds.get("schregFg"),
+               "corsFg": pds.get("corsFg"), "progCorsFgNm": pds.get("progCorsFgNm"),
+               **{k: _s(pds.get(k)) for k in keys1}, **opt_block}
+    snu_tmp["dayngtFgYn"] = "N"
+    snu_tmp.update({k: "N" for k in _PRINT_FLAGS})
+    before = {_issue_id(r) for r in _history_rows(c, "postal", _today_minus(3), _today_minus(0))}
+    c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {"SNU": pds}, PGM_ISSUE)
+    tmp = c.call(_SSFC + "findCerteCdRegTmpList.action", {"dGridCert002": grid, "SNU": snu_tmp}, PGM_ISSUE)
+    basket = next((v for v in tmp.values() if isinstance(v, list) and v), [])
+    if not basket:
+        result.update(ok=False, status="basket_failed", message="학교가 신청함에 증명서를 담아 주지 않았어. 아무것도 신청되지 않았어.")
+        return result
+    preview_total = total
+    # Fees as the page computes them from its basket (Korean count x Korean fee per row).
+    cer_tot = sum((_int(b.get("korCntTmp")) or 0) * (_int(b.get("korIssuAmtTmp")) or 0) for b in basket)
+    issu_tot = sum(_int(b.get("korCntTmp")) or 0 for b in basket)
+    post, seal_each = _postal_fees(c, cer_tot, issu_tot)
+    postage = rate["amount"] if rate else post
+    stop = None
+    if not _basket_matches(basket, reqs):
+        stop = ("basket_mismatch", "학교 신청함에 담긴 증명서가 요청과 달라서 비우고 멈췄어. 아무것도 신청되지 않았어.")
+    elif postage is None or (seal_each is None and sealing):
+        stop = ("fees_unknown", "학교에서 배송비나 봉인 요금을 받지 못해서 신청함을 비우고 멈췄어. 아무것도 신청되지 않았어.")
+    else:
+        total = cer_tot + (seal_each or 0) * sealing + postage
+        if total != preview_total:
+            stop = ("fees_changed", f"학교 신청함 기준 금액({total:,}원)이 미리 보기({preview_total:,}원)와 달라서 비우고 멈췄어. 새 금액을 학생에게 알리고 다시 불러 줘.")
+    if stop:
+        c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {"SNU": pds}, PGM_ISSUE)
+        result.update(ok=False, status=stop[0], message=stop[1])
+        return result
+    seal_each = seal_each or 0
+    snu_save = {
+        **{k: pds.get(k) for k in ("strStuno", "rpstPersNo", "schregFg", "corsFg", "progCorsFgNm", "stdFg", "userFg",
+                                   "univsCd", "departmentCd", "mjCd", "aplytTelno", "aplytHandpNo", "aplytEmail", "aplytNm",
+                                   "dayngtFgNm", "dayngtFg", "prcorsYn", "prcorsGubun")},
+        "certeIssuMthdFg": POSTAL, "dayngtFgYn": "N", "prizeNm": "", "shyrCeteNm": "", "rankNm": "",
+        "shyrCeastNm": "", "shyrCeastReshNm": "", "shyrCeastDay": "",
+        "zipGubun": OVERSEAS if rate else DOMESTIC,
+        "accptPsnNm": rcp["name"], "remitPsnNm": payer or _s(pds.get("aplytNm")),
+        "zipSendNm": f"{rate['carrier']} {rate['zone']}" if rate else DOMESTIC_DELIVERY,
+        "zipNo": rcp["zip"], "accptPsnAddr": f"{rcp['address']} {rcp['detail']}",
+        "accptPsnTelno": rcp["phone"], "accptPsnHandpNo": rcp["mobile"], "accptPsnEmail": rcp["email"],
+        "sealngShts": sealing, "sealngAmt": seal_each,
+        "aplytNmVw": pds.get("aplytNm"), "aplytEmailVw": form["aplytEmail"], "aplytTelnoVw": form["aplytTelno"],
+        "aplytHandpNoVw": form["aplytHandpNo"],
+        "cerAmtTot": cer_tot, "sealTotAmt": seal_each * sealing, "pstAmt": postage, "zipSendAmt": total,
+        "zipRemk": note or "ㆍ", "fileNm": "", "frnAddrCounFg": _s(country) if rate else "",
+    }
+    c.call(_SSFC + "saveCerteStuPstInfo.action", {"dGridCert004": basket, "SNU": snu_save}, PGM_ISSUE)
+    new = _new_matching(
+        [r for r in _history_rows(c, "postal", _today_minus(3), _today_minus(0)) if _issue_id(r) not in before],
+        [n for _q, _r, n in selected],
+    )
+    result["fees"] = {"certificates": cer_tot, "sealing": seal_each * sealing, "postage": postage, "total": total}
+    result["payment"]["amount"] = total
+    result.update(
+        executed=True,
+        ok=bool(new),
+        status="applied" if new else "unconfirmed",
+        new_items=[{"id": _issue_id(r), "certificate": _s(r.get("certKorNm")), "status": _s(r.get("certeIssuTretStFgNm"))} for r in new],
+        message=(f"우편 신청을 보냈어. {POSTAL_ACCOUNT['bank']} {POSTAL_ACCOUNT['account']} ({POSTAL_ACCOUNT['holder']})로 "
+                 f"{total:,}원을 {repr(payer) if payer else '신청자 이름'}으로 입금해야 발송돼.")
+        if new else "신청은 보냈지만 우편 신청 내역에서 새 항목을 아직 못 찾았어. 잠시 뒤 `mysnu_cert_history kind=postal`로 확인해.",
     )
     return result
 

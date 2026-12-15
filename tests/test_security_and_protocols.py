@@ -936,7 +936,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_server._resolve_effective_access_mode("typo-mode")
 
-        for mode, expected_n in (("public", 38), ("personal-read", 102), ("full", 144)):
+        for mode, expected_n in (("public", 38), ("personal-read", 103), ("full", 146)):
             mcp_tools = mcp_server.build_mcp_tool_list(access_mode=mode)
             oa_spec = mcp_server.build_openapi_spec("https://snu.example.com", access_mode=mode)
             mcp_names = [t["name"] for t in mcp_tools]
