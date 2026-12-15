@@ -1400,6 +1400,32 @@ def _fmt_web(d: dict[str, Any]) -> None:
         print("  " + " ".join(str(b) for b in bits if b))
 
 
+def _add_doctor_parser(top: Any) -> None:
+    from . import doctor
+
+    sp = top.add_parser("doctor", help="기능별로 학교 화면과 아직 맞는지 읽기만으로 점검 (깨진 곳은 snu web 대안 안내)")
+    sp.add_argument("--public-only", action="store_true", help="로그인 없는 기능만")
+    sp.add_argument("--only", action="append", default=[], help="이 도구만 (여러 번)")
+    sp.add_argument("--json", action="store_true")
+    marks = {"ok": "정상", "broken": "깨짐", "login_needed": "로그인 필요"}
+
+    def fmt(d: dict[str, Any]) -> None:
+        c = d.get("counts") or {}
+        print(f"정상 {c.get('ok', 0)} / 깨짐 {c.get('broken', 0)} / 로그인 필요 {c.get('login_needed', 0)}")
+        for r in d.get("checks") or []:
+            line = f"- [{marks.get(r['status'], r['status'])}] {r['area']} ({r['tool']}, {r.get('seconds', 0)}초)"
+            if r.get("error"):
+                line += f": {r['error']}"
+            print(line)
+            if r.get("use_instead"):
+                print(f"    대신: {r['use_instead']}")
+        for k in ("note", "login"):
+            if d.get(k):
+                print(f"※ {d[k]}")
+
+    sp.set_defaults(func=lambda a: _emit(doctor.run(include_login=not a.public_only, only=a.only), a.json, fmt, exit_code=0))
+
+
 def _add_web_parser(top: Any) -> None:
     from . import web
 
@@ -3031,6 +3057,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_facility_parser(top)
     _add_sports_parser(top)
     _add_web_parser(top)
+    _add_doctor_parser(top)
 
     # 6-2. snu mysnu (personal academic records)
     p_my = top.add_parser("mysnu", help="마이스누 성적·졸업요건·학적·등록금·증명서·강의평가·강좌설문 (로그인 필요)")

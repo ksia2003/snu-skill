@@ -103,6 +103,9 @@ python3 scripts/snu auth etl-token     # 선택: eTL(myetl.snu.ac.kr) 개인 액
 - 경력개발센터 공지·채용·행사·프로그램 신청, 상담·VR 면접 예약, 멘토링
 - 관악학생생활관 안내·식단·입주신청·퇴사, 예약하샤 공간 예약·시설 고장신고, 스포츠진흥원 체육시설 예약(휴대폰 승인 로그인)
 
+### K. 점검 (`snu doctor`)
+- 기능별로 학교 화면과 아직 맞는지 읽기만으로 확인하고, 깨진 곳은 `snu web`으로 대신 열 주소를 알려 줌
+
 ## 4. 자동화 보안·프로토콜 검증 테스트
 
 ```bash
@@ -127,7 +130,7 @@ python3 scripts/snu auth login         # Or sign in via your local Chrome/Edge b
 python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr personal access token
 ```
 
-### Core Modules (155 Unified CLI / MCP / OpenAPI Tools)
+### Core Modules (156 Unified CLI / MCP / OpenAPI Tools)
 - **`snu library`**: Search SNU Central Library books, ebooks, articles, theses, course reserves, and Korean ebook platforms (`Bookcube`, `Yes24`, `Kyobo`); check live branch hours, loan status, renewals, holds, PDF downloads, TOC/keyword search (`pdf-toc`), page rendering (`pdf-view`), and web-reader batch capture (`web-view`).
 - **`snu etl`**: Browse public New eTL notices / SNUON / e-Class courses (`public`), or manage your enrolled courses (`courses`), upcoming assignment & quiz deadlines (`upcoming`, `assignments`), announcements (`notices`), weekly lecture materials (`materials`), downloads (`download`), and slide viewing (`view`).
 - **`snu portal`** *(no login required)*: Query the official SNU Academic Calendar (`calendar`), unified campus/mySNU/registration notices (`notices`), and daily menus/hours across all 14 campus cafeterias (`dining`).
@@ -144,4 +147,4 @@ python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr pe
   python3 scripts/snu serve --show-token
   python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
   ```
-  - Access modes: `public` (38 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (107 read/download/view tools), `full` (all 155 tools). See [references/connectors.md](references/connectors.md) for details.
+  - Access modes: `public` (38 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (108 read/download/view tools), `full` (all 156 tools). See [references/connectors.md](references/connectors.md) for details.

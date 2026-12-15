@@ -3507,15 +3507,29 @@ TOOLS += [
     ToolSpec(
         name="web_show",
         summary="snu web 화면을 학생에게 넘기기 (비밀번호처럼 학생이 직접 넣을 것)",
-        description="비밀번호 변경처럼 학생 본인이 직접 입력해야 하는 칸이 있을 때 지금 화면을 학생에게 넘깁니다. 서버 브라우저 환경이면 학생에게 화면 보기 링크를 보내고, 아니면 학생이 자기 브라우저에서 열 주소를 돌려줍니다. 비밀번호는 도구와 AI 대화를 거치지 않습니다.",
-        schema={
-            "type": "object",
-            "properties": {"user_id": {"type": "string", "maxLength": 64, "default": "", "description": "원격 서버 모드에서 화면을 받을 사용자 ID"}},
-            "additionalProperties": False,
-        },
-        handler=lambda a: _web().show(user_id=a.get("user_id", "")),
+        description="비밀번호 변경처럼 학생 본인이 직접 입력해야 하는 칸이 있을 때 지금 화면을 학생에게 넘깁니다. 운영자가 화면 받을 사람(SNU_VIEW_FOR)을 정해 둔 서버 브라우저 환경이면 그 사람에게 화면 보기 링크를 보내고, 아니면 학생이 자기 브라우저에서 열 주소를 돌려줍니다. 받을 사람은 호출하는 쪽이 정할 수 없습니다. 비밀번호는 도구와 AI 대화를 거치지 않습니다.",
+        schema={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=lambda _a: _web().show(user_id=__import__("snu_core.web", fromlist=["operator_view_user"]).operator_view_user()),
         read_only=False,
         access_tier="full",
+    ),
+]
+TOOLS += [
+    ToolSpec(
+        name="snu_doctor",
+        summary="기능별로 학교 화면과 아직 맞는지 점검 (읽기만, 깨진 곳은 snu web 대안)",
+        description="도서관·eTL·포털·셔틀·학과 공지·수강편람·비교과·경력개발·기숙사·체육시설(로그인 없음)과 로그인 상태·도서관 대출·좌석·eTL 과목·마이스누 학적·등록금·증명서·장학·수강신청 목록·비교과·경력개발·기숙사·예약하샤(로그인)를 각각 읽기 요청 하나로 점검해 정상·깨짐·로그인 필요를 돌려줍니다. 깨진 영역은 `use_instead`로 snu web에서 열 주소를 줍니다. 전부 도는 데 1~3분 걸립니다. `public_only`면 로그인 없는 영역만, `only`면 그 도구들만 봅니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "public_only": {"type": "boolean", "default": False},
+                "only": {"type": "array", "maxItems": 30, "items": {"type": "string", "maxLength": 60}, "default": []},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: __import__("snu_core.doctor", fromlist=["run"]).run(include_login=not a.get("public_only", False), only=a.get("only") or []),
+        read_only=True,
+        access_tier="personal-read",
     ),
 ]
 

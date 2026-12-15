@@ -208,6 +208,9 @@ def sanitize_remote_result(
                 pass
         if base_url:
             out.pop("file_path", None)
+            # the same server path is often also given as `path` for the CLI; don't send it remotely
+            if out.get("path") == raw_file_path:
+                out.pop("path", None)
 
     if raw_images is not None:
         img_urls = []
