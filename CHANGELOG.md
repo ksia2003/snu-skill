@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **CI**: every push to main runs the full macOS / Windows / Linux matrix again (the repository is public, so Actions minutes are free); tag pushes don't re-run it.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added

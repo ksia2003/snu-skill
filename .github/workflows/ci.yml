@@ -1,17 +1,11 @@
 name: CI
 
-# Pushes run Linux only: macOS minutes count 10x and Windows 2x against the private-repo quota.
-# Run the full OS matrix by hand (Actions > CI > Run workflow, full_matrix) before a release.
+# Tag pushes are not a trigger: the tagged commit was already tested when it reached main.
 on:
   push:
     branches: ["main"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      full_matrix:
-        description: "Also test macOS and Windows"
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -66,8 +60,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.full_matrix && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
-        python-version: ${{ fromJSON(inputs.full_matrix && '["3.10", "3.11", "3.12", "3.13"]' || '["3.10", "3.13"]') }}
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
