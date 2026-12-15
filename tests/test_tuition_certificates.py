@@ -643,6 +643,37 @@ class CertSafetyTest(unittest.TestCase):
             self.assertNotIn(secret, msg)
 
 
+class PrintHandoffTest(unittest.TestCase):
+    def test_checks_and_hands_off_without_sending(self):
+        c = FakeClient(_cert_data())
+        r = certificates.cert_print_handoff([{"code": "03", "korean": 2}], client=c)
+        self.assertEqual((r["ok"], r["status"], r["sent"]), (True, "ready_for_student_pc", False))
+        self.assertEqual(r["print_url"], certificates.PRINT_URL)
+        self.assertIn("재적증명서 (03)", r["pdf_alternative"])
+        self.assertIn("파이어폭스", r["limits"])
+        for name in ("findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveTsaCerteStuInfo.action"):
+            self.assertNotIn(name, c.paths())
+        list_bodies = [b["SNU"] for p, b, _ in c.calls if p.endswith("findCerteCdRegList.action")]
+        self.assertIn(certificates.INTERNET, [b.get("certeIssuMthdFg") for b in list_bodies])
+
+    def test_problems_and_open_only_on_windows_firefox(self):
+        r = certificates.cert_print_handoff(["99"], client=FakeClient(_cert_data()))
+        self.assertEqual(r["status"], "not_ready")
+        with mock.patch.object(certificates, "_firefox_path", return_value=""):
+            r = certificates.cert_print_handoff(["03"], open_browser=True, client=FakeClient(_cert_data()))
+        self.assertFalse(r["opened"])
+        with mock.patch.object(certificates, "_firefox_path", return_value="C:/ff/firefox.exe"), \
+                mock.patch("subprocess.Popen") as popen:
+            r = certificates.cert_print_handoff(["03"], open_browser=True, client=FakeClient(_cert_data()))
+        self.assertTrue(r["opened"])
+        self.assertEqual(popen.call_args[0][0], ["C:/ff/firefox.exe", "-new-tab", certificates.PRINT_URL])
+
+    def test_remote_tool_cannot_open_a_browser(self):
+        spec = next(t for t in registry.TOOLS if t.name == "mysnu_cert_print_handoff")
+        self.assertNotIn("open_browser", spec.schema["properties"])
+        self.assertEqual((spec.access_tier, spec.read_only), ("personal-read", True))
+
+
 class PostalTest(unittest.TestCase):
     """인터넷 우편신청: fees and the bank account in the preview, the page's call order on execute."""
 

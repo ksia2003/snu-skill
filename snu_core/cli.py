@@ -3120,6 +3120,27 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
+    sp_mybp = my_sub.add_parser("bill-pdf", help="이번 학기 등록금 고지서 PDF 저장 (학교 화면의 고지서 출력과 같은 PDF)")
+    sp_mybp.add_argument("--layout", type=int, default=2, choices=[1, 2], help="학교 화면의 고지서 양식 (기본 2)")
+    sp_mybp.add_argument("--reason", default="", help="학교에 기록되는 저장 사유 (기본: 본인 보관용)")
+    sp_mybp.add_argument("--out", default="", help="저장할 .pdf 경로")
+    sp_mybp.add_argument("--json", action="store_true")
+
+    def _fmt_mybp(d: dict[str, Any]) -> None:
+        if d.get("ok"):
+            print(f"저장했어: {d.get('path')} ({d.get('term', '')}, {d.get('pages')}쪽)")
+        else:
+            print(f"[못 만듦] {d.get('term', '')}")
+            for pr in d.get("problems") or []:
+                print(f"! {pr}")
+
+    sp_mybp.set_defaults(
+        func=lambda a: _emit(
+            tuition.tuition_bill_pdf(layout=a.layout, reason=a.reason, out_path=a.out), a.json, _fmt_mybp,
+            exit_code=None,
+        )
+    )
+
     sp_myi = my_sub.add_parser(
         "installment", help="등록금 분납 신청·취소 (지금 등록 학기, 기본 미리 보기, --execute 로 실제 전송)"
     )
@@ -3264,6 +3285,38 @@ def build_parser() -> argparse.ArgumentParser:
             ),
             a.json,
             _fmt_ci,
+        )
+    )
+
+    sp_cpr = cert_sub.add_parser(
+        "print", help="인터넷 출력 증명서: 미리 확인하고, 학생의 윈도우 PC 파이어폭스에서 출력하도록 넘기기"
+    )
+    sp_cpr.add_argument("certs", nargs="+", help="코드[:국문부수[:영문부수]]")
+    sp_cpr.add_argument("--identity", type=int, default=0)
+    sp_cpr.add_argument("--opt", action="append", default=[])
+    sp_cpr.add_argument("--open", action="store_true", help="이 컴퓨터가 윈도우면 파이어폭스로 출력 화면 열기")
+    sp_cpr.add_argument("--json", action="store_true")
+
+    def _fmt_cpr(d: dict[str, Any]) -> None:
+        for c in d.get("certificates") or []:
+            print(f"- {c.get('code')} {c.get('name')}: 국문 {c.get('korean')}부, 영문 {c.get('english')}부"
+                  + (f" (옵션 {c['options']})" if c.get("options") else ""))
+        for pr in d.get("problems") or []:
+            print(f"! {pr}")
+        if d.get("pdf_alternative"):
+            print(f"※ {d['pdf_alternative']}")
+        if d.get("ok"):
+            print(d.get("limits", ""))
+            for i, st in enumerate(d.get("student_steps") or [], 1):
+                print(f"  {i}. {st}")
+            print(f"  주소: {d.get('print_url')}")
+            if "opened" in d:
+                print("파이어폭스로 열었어." if d["opened"] else d.get("open_note", ""))
+
+    sp_cpr.set_defaults(
+        func=lambda a: _emit(
+            certificates.cert_print_handoff(_parse_cert_args(a.certs), identity=a.identity, options=_parse_opts(a.opt), open_browser=a.open),
+            a.json, _fmt_cpr,
         )
     )
 

@@ -337,6 +337,31 @@ def write_private_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def write_private_bytes(path: Path, data: bytes) -> None:
+    """Write `data` to `path` readable only by the owner (0600), via a temp file and rename.
+
+    A rename replaces an existing file instead of keeping its old permissions, and a symlink at
+    `path` is refused rather than followed.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_link_or_junction(path):
+        raise PermissionError(f"심볼릭 링크 파일에는 쓸 수 없어: {path}")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".part")
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def read_private_json(path: Path) -> dict[str, Any] | None:
     if not path.exists() or _is_link_or_junction(path):
         return None

@@ -1404,6 +1404,22 @@ TOOLS: list[ToolSpec] = [
         access_tier="personal-read",
     ),
     ToolSpec(
+        name="mysnu_tuition_bill_pdf",
+        summary="이번 학기 등록금 고지서 PDF 저장 (학교 화면의 고지서 출력과 같은 PDF)",
+        description="마이스누 '등록금고지서 출력' 화면의 OZ 뷰어로 이번 학기 고지서를 그려 PDF로 저장합니다(은행보관용·학생보관용). 학교 화면과 같이 고지서가 있고, 등록 대상이며, 휴학 신청자가 아니고, 출력 기간일 때만 만듭니다. 저장 전에 학교 뷰어가 요구하는 저장 사유(`reason`, 기본 '본인 보관용')가 학교에 기록됩니다. `layout`은 학교 화면의 두 양식(기본 2). 계약학과·계절학기 고지서는 아직 다루지 않습니다.",
+        schema={
+            "type": "object",
+            "properties": {
+                "layout": {"type": "integer", "enum": [1, 2], "default": 2},
+                "reason": {"type": "string", "maxLength": 100, "default": ""},
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: tuition.tuition_bill_pdf(layout=a.get("layout", 2), reason=a.get("reason", "")),
+        read_only=False,
+        access_tier="personal-read",
+    ),
+    ToolSpec(
         name="mysnu_tuition_installment",
         summary="등록금 분납 신청·신청 취소 (지금 등록 학기, 기본은 미리 보기, 전체 모드)",
         description="마이스누 분납신청 화면과 같은 요청을 만듭니다. `apply`는 학교가 정한 분납 횟수로 낼 돈을 나눈 회차별 금액(`plan`)을 보여 주고, 신청 사유(`reason`)와 학생의 보호자 동의 확인(`guardian_consent=true`)이 있어야 합니다. `cancel`은 이미 낸 분납 신청을 취소합니다. 전액 장학생·재입학생·휴학 신청자·등록 대상이 아닌 학생은 학교 규칙대로 막습니다. 기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 보낸 뒤 신청 내역에서 결과를 확인합니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 전송으로는 아직 확인하지 않았습니다(`request_verified=false`).",
@@ -1514,6 +1530,36 @@ TOOLS: list[ToolSpec] = [
         read_only=False,
         destructive=False,
         access_tier="full",
+    ),
+    ToolSpec(
+        name="mysnu_cert_print_handoff",
+        summary="인터넷 출력 증명서: 미리 확인하고 학생의 윈도우 PC에서 출력하도록 넘기기",
+        description="마이스누 '증명서 출력'(인터넷 출력)은 학교가 위변조 방지 출력 프로그램과 윈도우 파이어폭스·익스플로러로만 출력하게 해서, 마지막 출력은 학생 PC에서 해야 합니다. 이 도구는 증명서가 인터넷 출력 목록에 있는지, 발급 제한과 연도 같은 옵션이 맞는지 확인하고, 학생이 할 일(열 주소 `print_url`, 고를 증명서·부수·옵션)을 돌려줍니다. 같은 증명서를 전자증명서 PDF로 받을 수 있으면 `pdf_alternative`로 알려 줍니다. 학교에는 아무것도 보내지 않습니다.",
+        schema={
+            "type": "object",
+            "required": ["certs"],
+            "properties": {
+                "certs": {
+                    "type": "array", "minItems": 1, "maxItems": 10,
+                    "items": {
+                        "type": "object", "required": ["code"],
+                        "properties": {
+                            "code": {"type": "string", "maxLength": 4},
+                            "korean": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
+                            "english": {"type": "integer", "minimum": 0, "maximum": 5, "default": 0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "identity": {"type": "integer", "minimum": 0, "maximum": 9, "default": 0},
+                "options": {"type": "object", "maxProperties": 17, "additionalProperties": {"type": "string", "maxLength": 80}},
+            },
+            "additionalProperties": False,
+        },
+        # opening a browser is a CLI-only convenience: a remote caller's request must not launch one here
+        handler=lambda a: certificates.cert_print_handoff(a["certs"], identity=a.get("identity", 0), options=a.get("options") or {}),
+        read_only=True,
+        access_tier="personal-read",
     ),
     ToolSpec(
         name="mysnu_cert_postal_info",

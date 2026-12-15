@@ -284,7 +284,7 @@ def tuition_bill(
     result["notes"] = [
         PAYMENT_NOTE,
         "금액 단위는 원. `to_pay`가 실제로 낼 돈이고, 학생회비(`student_union_fee_optional`)는 선택 납부야.",
-        "고지서 PDF는 학교 화면의 OZ 뷰어가 저장 사유를 기록한 뒤에만 저장돼서 여기선 내려받지 않아. 필요하면 마이스누 > 등록 > 등록금고지서 출력에서 직접 저장해.",
+        "고지서 PDF는 `mysnu_tuition_bill_pdf`(snu mysnu bill-pdf)로 학교 화면과 같은 PDF를 저장할 수 있어 (출력 기간에만, 저장 사유가 학교에 기록됨).",
     ]
     if partial_errors:
         result["partial_errors"] = partial_errors
@@ -453,5 +453,90 @@ def tuition_installment(
         message=("분납 신청을 보냈고 신청 내역에서 확인했어." if action == "apply" else "분납 신청을 취소했고 내역에서 빠진 걸 확인했어.")
         if done
         else "요청은 보냈지만 신청 내역에서 결과를 확인하지 못했어. 마이스누 > 등록 > 분납신청 화면을 확인해 줘.",
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Bill PDF (OZ Report, as 등록금고지서 출력 saves it)
+# ---------------------------------------------------------------------------
+
+_BILL_REPORTS = {
+    # regStdFg -> (report file, ODI name, sends strRegStdFg)
+    "U060100002": ("uni/enro/rego/OutsidSchaffTuitNotiDocPrn.ozr", "OutsidSchaffTuitNotiDocPrn", True),  # 학점교류생
+    "U060100003": ("uni/enro/rego/SpclTlsnrTuitNotiDocPrn.ozr", "SpclTlsnrTuitNotiDocPrn", True),  # 특별청강생
+}
+_USER_NO = "__SNU_USER_NO__"
+
+
+def tuition_bill_pdf(
+    *,
+    layout: int = 2,
+    reason: str = "",
+    out_path: str = "",
+    client: Any = None,
+    exporter: Callable[..., tuple[bytes, int]] | None = None,
+) -> dict[str, Any]:
+    """Save this term's tuition bill as the PDF the school's 등록금고지서 출력 screen saves.
+
+    Checks what the screen checks first (a bill exists, registration target, not a leave applicant,
+    print period open); the save reason is recorded with the school as its viewer requires.
+    """
+    from . import library, oz_report, paths
+
+    if layout not in (1, 2):
+        raise security.InputValidationError("layout은 1 또는 2야 (학교 화면의 두 고지서 양식, 기본 2).")
+    reason_sent = " ".join(str(reason or "").split())[:100] or oz_report.DEFAULT_REASON
+    # check the destination before anything is recorded with the school
+    dest = security.validate_cli_attachment_output_path(out_path, allowed_exts=(".pdf",)) if out_path else None
+    c = _client(client)
+    t = _term_codes(c, 0, "")
+    if t["detaShtmFg"] == "U000300002":
+        raise security.InputValidationError("계절학기 고지서는 아직 PDF로 받지 못해. 마이스누 > 계절학기고지서에서 받아.")
+    info = tuition_bill(client=c, include_history=False)
+    site = info.get("site") or {}
+    problems = []
+    if info.get("contract_department"):
+        problems.append("계약학과 고지서는 학과별 양식이라 아직 이 도구로 만들지 않아. 마이스누 > 등록금고지서에서 받아.")
+    if info.get("has_bill") is False or site.get("registration_target") is False:
+        problems.append(info.get("message") or "이번 학기 등록 대상 고지서가 없어.")
+    if site.get("leave_applicant"):
+        problems.append("휴학 신청자라 학교 화면도 고지서 출력을 막아 (이 고지서로 내면 안 될 수 있어).")
+    if not site.get("bill_print_open"):
+        problems.append("지금은 학교 고지서 출력 기간이 아니야" + (f" (출력 기간: {site['print_period']})" if site.get("print_period") else "") + ".")
+    result: dict[str, Any] = {"ok": False, "term": info.get("term"), "source": "마이스누 > 등록 > 등록금고지서 출력"}
+    if info.get("partial_errors"):
+        # the school's own error text may carry personal details, so only say which check failed
+        problems.append("학교 확인 중 일부(" + ", ".join(str(e).split(":", 1)[0] for e in info["partial_errors"])
+                        + ")가 실패해서 만들지 않았어. 잠시 뒤에 다시 해 줘.")
+    if problems:
+        result.update(status="not_ready", problems=problems)
+        return result
+    base = {"strSchyy": t["schyy"], "strShtmFg": t["shtmFg"], "strDetaShtmFg": t["detaShtmFg"],
+            "strBdegrSystemFg": t.get("bdegrSystemFg", ""), "strRegObjFg": NORMAL_REG}
+    target = _first(c.call(_ENRO + "findTuitNotiDocPrn02.action", {"SNU": base}, PGM_BILL), "SNU")
+    period = _first(c.call(_ENRO + "findRecherPnfeNotiDocPrn02.action", {"SNU": base}, PGM_BILL), "SNU")
+    if not target or not period:
+        result.update(status="not_ready", problems=["다시 확인해 보니 등록 대상이나 출력 기간 정보가 없어서 만들지 않았어."])
+        return result
+    std_fg = _s(target.get("regStdFg")) or "U060100001"
+    report, odi, with_std = _BILL_REPORTS.get(std_fg) or (
+        f"uni/enro/rego/StdTuitNotiDocType{layout}Prn.ozr", f"StdTuitNotiDocType{layout}Prn", False)
+    params = {
+        "strBdegrSystemFg": t.get("bdegrSystemFg", ""), "strSchyy": t["schyy"], "strShtmFg": t["shtmFg"],
+        "strDetaShtmFg": t["detaShtmFg"], "strUserNo": _USER_NO, "strStuno": _USER_NO, "strPgmCd": PGM_BILL,
+        "strRegKndFg": _s(period.get("regKndFg")), "strRegKndUsrDef": _s(period.get("usrDef2")), "strCurrentLang": "ko",
+    }
+    if with_std:
+        params["strRegStdFg"] = std_fg
+    raw, pages = (exporter or oz_report.export_pdf)(report, odi, params, reason=reason_sent, user_placeholder=_USER_NO)
+    if dest is None:
+        stem = library.sanitize_filename(f"서울대_등록금고지서_{info.get('term') or t['schyy']}", fallback="snu_tuition_bill")
+        dest = paths.downloads_dir() / f"{stem}.pdf"
+    paths.write_private_bytes(dest, raw)
+    result.update(
+        ok=True, status="saved", path=str(dest), file_path=str(dest), pages=pages, bytes=len(raw),
+        reason_recorded=reason_sent,
+        notes=["학교 화면의 저장과 같은 PDF야. 저장 사유가 학교에 기록돼.", PAYMENT_NOTE],
     )
     return result

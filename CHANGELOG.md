@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- **Tuition bill PDF (`snu mysnu bill-pdf` / `mysnu_tuition_bill_pdf`)**: Saves this term's bill as the PDF the school's 등록금고지서 출력 screen saves. The school renders it in its OZ Report viewer; the tool opens that viewer in the login browser, records the save reason the viewer requires (`--reason`, default "본인 보관용"), confirms the viewer's PDF save, and sends the export request the viewer builds to the school's report server itself (`snu_core/oz_report.py`). As on the screen, it runs only when a bill exists, the student is a registration target, not a leave applicant, and the print period is open; the form follows the student kind (regular, 학점교류, 특별청강) and `--layout 1|2`. Contract-department and seasonal bills are not handled yet. Checked live: the viewer's export returns the real two-page bill PDF. Tools: personal-read +1.
+
+- **Internet-printed certificates handed to the student's PC (`snu mysnu cert print` / `mysnu_cert_print_handoff`)**: the school prints these only through its MarkAny anti-forgery program from Firefox or Internet Explorer on Windows, so the tool checks the request (internet-print list, issue blocks, year options), says when the same certificate is available as an e-certificate PDF, and returns the print screen address and what to pick there; `--open` opens it in Firefox when the CLI runs on that Windows PC (the remote tool never launches a browser). Nothing is sent to the school. Tools: personal-read +1.
+
+### Changed
+- **E-certificate PDF downloads and the tuition bill PDF** are written through a temp file and rename with owner-only permissions (an existing file no longer keeps its old permissions, a symlink is refused) and carry `file_path`, so remote connectors attach a signed download link.
+- **CI**: pushes run Linux only (Python 3.10 and 3.13); the macOS and Windows matrix runs on demand, since those minutes count 10x and 2x against the private repo's quota.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added

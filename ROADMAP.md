@@ -54,9 +54,11 @@ the screen structure first. Act features are on the same list.
    transfer. Still open: a live send of an installment application (request shape
    read from the site's scripts; one free e-certificate was applied for and
    downloaded live),
-   the seasonal bill's field names, and the OZ-printed internet
-   certificates and bill PDF (a proprietary report viewer; the test account
-   is on leave, so its bill print is blocked). Postal certificate
+   the seasonal bill's field names, contract-department and seasonal bill
+   PDFs (the regular bill PDF goes through the school's OZ viewer, added after 1.1.0),
+   and printing internet certificates itself (the school allows that only
+   through its MarkAny program on Windows Firefox/IE, so the tool checks the
+   request and hands the print step to the student's PC). Postal certificate
    applications and the 교육비납입증명서 notice step were added in 1.1
    (not yet sent live).
    Library seats and study rooms: done (`snu library spaces`, `snu library

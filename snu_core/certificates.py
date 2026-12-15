@@ -368,15 +368,14 @@ def cert_download(issue_id: str, *, out_path: str = "", client: Any = None) -> d
         dest.parent.mkdir(parents=True, exist_ok=True)
     else:
         dest = paths.downloads_dir() / f"{stem}.pdf"
-    fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(raw)
+    paths.write_private_bytes(dest, raw)
     return {
         "ok": True,
         "certificate": _s(row.get("certKorNm")),
         "language": _s(row.get("issuLangFgNm")),
         "valid_until": _date(row.get("valdTermToDt")) if _s(row.get("valdTermToDt")) else "",
         "path": str(dest),
+        "file_path": str(dest),
         "bytes": len(raw),
         "notes": ["진위 확인용 전자서명이 들어 있는 원본 PDF야. 내용을 고치면 진본 확인이 깨져."],
     }
@@ -889,6 +888,114 @@ def cert_postal_apply(
                  f"{total:,}원을 {repr(payer) if payer else '신청자 이름'}으로 입금해야 발송돼.")
         if new else "신청은 보냈지만 우편 신청 내역에서 새 항목을 아직 못 찾았어. 잠시 뒤 `mysnu_cert_history kind=postal`로 확인해.",
     )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Internet-printed certificates (증명서 출력): handed to the student's own Windows PC
+# ---------------------------------------------------------------------------
+
+INTERNET = "U120300006"  # 증명발급방법: 인터넷 (출력)
+PRINT_PGM = "S160101"
+PRINT_URL = "https://shine.snu.ac.kr/mysnu/subIndex_haksa.html?_portal=S%7C16%7CS160101%7Cko"
+# The school prints these only through its MarkAny anti-forgery print program, and only from
+# Firefox or Internet Explorer on Windows (its page refuses Chrome, Edge and macOS).
+PRINT_LIMITS = (
+    "학교는 인터넷 출력 증명서를 위변조 방지 출력 프로그램(MarkAny)으로만, 윈도우의 파이어폭스(또는 인터넷 익스플로러)에서만 "
+    "출력하게 해 둬 (크롬·엣지·맥은 학교 화면이 막음). 그래서 이 마지막 단계는 학생의 윈도우 PC에서 해야 해."
+)
+
+
+def _firefox_path() -> str:
+    import shutil
+    import sys
+
+    if sys.platform != "win32":
+        return ""
+    found = shutil.which("firefox")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        cand = Path(base) / "Mozilla Firefox" / "firefox.exe" if base else None
+        if cand and cand.is_file():
+            return str(cand)
+    return ""
+
+
+def cert_print_handoff(
+    certs: list[Any],
+    *,
+    identity: int = 0,
+    options: dict[str, str] | None = None,
+    open_browser: bool = False,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Check an internet-print request and hand the print step to the student's Windows PC.
+
+    Nothing is sent to the school. With `open_browser` (CLI only) and Firefox on this Windows PC,
+    the school's print screen is opened there.
+    """
+    reqs = _parse_requests(certs, max_copies=5)
+    opts = dict(options or {})
+    for k, v in opts.items():
+        if not _OPT_KEY.match(str(k)) or not _OPT_VAL.match(_s(v)):
+            raise security.InputValidationError(f"옵션 {k!r}의 이름이나 값이 이상해 (optVal1~16, 영문·숫자·쉼표).")
+    c = _client(client)
+    _info, ds, _ = _pick_identity(c, int(identity or 0))
+    ids = dict(ds, certeIssuMthdFg=INTERNET, cdGuLst="2")
+    ids.pop("elCertIssuObjYn", None)
+    printable = {_s(r.get("certCd")): r for r in _cert_rows(c, ids)}
+    electronic = {_s(r.get("certCd")) for r in _cert_rows(c, ds)}
+    problems: list[str] = []
+    steps_certs = []
+    pdf_instead = []
+    for req in reqs:
+        row = printable.get(req["code"])
+        if row is None:
+            problems.append(f"{req['code']}번 증명서는 지금 이 신분으로 인터넷 출력할 수 있는 목록에 없어.")
+            continue
+        name = _s(row.get("certKorNm"))
+        if req["english"] and _s(row.get("engCertIssuObjYn")).upper() != "Y":
+            problems.append(f"{name}: 영문으로는 발급되지 않아.")
+        problems += _option_problems(c, ds, req["code"], name, opts)
+        chosen = {k: v for k, v in opts.items() if v}
+        steps_certs.append({"code": req["code"], "name": name, "korean": req["korean"], "english": req["english"],
+                            "options": chosen or None})
+        if req["code"] in electronic and req["code"] not in _NOT_DRIVEN:
+            pdf_instead.append(f"{name} ({req['code']})")
+    blockers = _blockers(c, ids)
+    result: dict[str, Any] = {
+        "ok": not (blockers or problems),
+        "status": "ready_for_student_pc" if not (blockers or problems) else "not_ready",
+        "certificates": steps_certs,
+        "print_url": PRINT_URL,
+        "limits": PRINT_LIMITS,
+        "student_steps": [
+            "윈도우 PC에서 파이어폭스로 print_url을 연다 (크롬·엣지·맥은 학교가 막음).",
+            "서울대 통합 로그인 (모바일 인증이면 폰 앱에서 번호만 고르면 돼).",
+            "처음이면 화면 안내대로 위변조 방지 출력 프로그램을 설치한다.",
+            "증명서 출력 화면에서 아래 증명서와 부수·옵션을 고르고 출력한다.",
+        ],
+        "sent": False,
+    }
+    if pdf_instead:
+        result["pdf_alternative"] = (
+            "이 증명서는 종이 출력 대신 전자증명서 PDF로도 받을 수 있어 (무료, 진본 확인 가능): "
+            + ", ".join(pdf_instead) + ". `mysnu_cert_issue` → `mysnu_cert_download`."
+        )
+    if blockers or problems:
+        result["problems"] = blockers + problems
+        return result
+    if open_browser:
+        ff = _firefox_path()
+        if not ff:
+            result["opened"] = False
+            result["open_note"] = "이 컴퓨터는 윈도우 파이어폭스가 아니어서 열지 않았어. 학생의 윈도우 PC에서 print_url을 열어 줘."
+        else:
+            import subprocess
+
+            subprocess.Popen([ff, "-new-tab", PRINT_URL], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            result["opened"] = True
     return result
 
 
