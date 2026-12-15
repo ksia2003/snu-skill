@@ -11,7 +11,7 @@
 ### A. 터미널 AI 스킬 & 데스크톱 MCP 자동 설치 (맥 / 윈도우 / 리눅스)
 
 ```bash
-git clone <저장소_주소> snu-skill
+git clone https://github.com/ksia2003/snu-skill.git snu-skill
 cd snu-skill
 python3 install.py          # Windows는: python install.py
 ```
@@ -121,7 +121,7 @@ python3 -m unittest discover -s tests -v
 ### Install & Authenticate
 
 ```bash
-git clone <REPO_URL> snu-skill
+git clone https://github.com/ksia2003/snu-skill.git snu-skill
 cd snu-skill
 python3 install.py                     # Windows: python install.py
 python3 scripts/snu auth login --mobile --id <SNU id>   # Phone approval in the Smart Login app (no password)
