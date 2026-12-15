@@ -27,9 +27,7 @@ from __future__ import annotations
 import datetime as dt
 import html as html_lib
 import json
-import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -38,9 +36,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, mysnu, paths, security
+from . import auth, clock, mysnu, paths, security
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 
 ORIGIN = "https://career.snu.ac.kr"
 _HOST = "career.snu.ac.kr"
@@ -113,22 +111,10 @@ def _establish_cookies() -> list[dict[str, Any]]:
                 raise auth.AuthRequiredError(RELOGIN_MESSAGE)
             browser.open_url(ENTRY_URL, wait_sec=3.0)
             _wait_for_site(browser)
-            data_dir = paths.get_data_dir()
-            data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".career_capture.", suffix=".tmp")
-            os.close(fd)
-            tmp_fp = Path(tmp_name)
-            try:
-                browser.save_state(tmp_fp)
-                st = json.loads(tmp_fp.read_text(encoding="utf-8") or "{}")
-            finally:
-                try:
-                    tmp_fp.unlink()
-                except OSError:
-                    pass
+            captured = auth.capture_browser_cookies(browser, label="career", site_name="경력개발센터")
         finally:
             browser.close()
-    cookies = [c for c in (st.get("cookies") or []) if isinstance(c, dict) and _is_session_cookie(c)]
+    cookies = [c for c in captured if _is_session_cookie(c)]
     if not any(str(c.get("name")) == "user_data" for c in cookies):
         raise auth.AuthRequiredError(RELOGIN_MESSAGE)
     return cookies
@@ -415,7 +401,7 @@ def _abs(href: str) -> str:
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(KST)
+    return clock.now()
 
 
 def _parse_date(value: Any, *, default: dt.date | None = None) -> dt.date:

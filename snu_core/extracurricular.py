@@ -36,9 +36,7 @@ import datetime as dt
 import html as html_lib
 import http.cookiejar
 import json
-import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -46,9 +44,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, paths, security
+from . import auth, clock, paths, security
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 
 ORIGIN = "https://extra.snu.ac.kr"
 HOST = "extra.snu.ac.kr"
@@ -226,7 +224,7 @@ def _program_key(program_id: Any) -> tuple[str, str]:
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(KST)
+    return clock.now()
 
 
 # ---------------------------------------------------------------------------
@@ -302,22 +300,7 @@ def _capture_cookies(browser: Any) -> list[dict[str, Any]]:
                         return got
         except Exception:
             pass
-    data_dir = paths.get_data_dir()
-    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".extra_capture.", suffix=".tmp")
-    os.close(fd)
-    tmp_fp = Path(tmp_name)
-    try:
-        browser.save_state(tmp_fp)
-        st = json.loads(tmp_fp.read_text(encoding="utf-8") or "{}")
-    except Exception:
-        st = {}
-    finally:
-        try:
-            tmp_fp.unlink()
-        except OSError:
-            pass
-    return [c for c in (st.get("cookies") or []) if isinstance(c, dict)]
+    return auth.capture_browser_cookies(browser, label="extra", site_name="비교과 시스템")
 
 
 def _establish_cookies() -> list[dict[str, Any]]:

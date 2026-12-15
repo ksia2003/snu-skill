@@ -183,7 +183,7 @@ class MatchAndProxyTests(unittest.TestCase):
 
     def test_new_short_names(self):
         self.assertEqual({b["board_id"] for b in dn.match_boards("정외")}, {"psir", "psir-grad"})
-        self.assertEqual(len(dn.match_boards("기숙사")), 7)
+        self.assertEqual(len(dn.match_boards("기숙사")), 11)
         self.assertEqual({b["board_id"] for b in dn.match_boards("로스쿨")}, {"law", "law-scholar"})
 
     def test_proxied_unit_is_named_in_result_and_cli(self):

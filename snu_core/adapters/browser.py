@@ -1177,6 +1177,8 @@ class ServerBrowserAdapter:
     """Optional adapter for headless Linux environments providing `server-browser`."""
 
     name = "server-browser"
+    # `state save` can finish after our call timed out, writing its dump to the file late.
+    state_may_land_late = True
 
     def __init__(
         self,

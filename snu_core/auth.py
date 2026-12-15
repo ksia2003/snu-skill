@@ -49,6 +49,41 @@ class AuthRequiredError(RuntimeError):
     """Raised when interactive SNU SSO login is required."""
 
 
+def capture_failed_message(site_name: str) -> str:
+    return (
+        f"브라우저가 {site_name} 로그인 상태를 제때 넘겨주지 못했어(서버가 바쁠 때 생겨). "
+        "로그인이 풀린 건 아니니 잠시 뒤에 다시 해 줘."
+    )
+
+
+def capture_browser_cookies(browser: Any, *, label: str, site_name: str) -> list[dict[str, Any]]:
+    """All cookies of `browser`, through a private temp state dump in the data directory (never /tmp).
+
+    `label` names the temp file and must be one of paths.CAPTURE_LABELS, so leftovers are found.
+    Raises AuthRequiredError with a "try again shortly" message when the browser never hands the
+    cookies over, since the login itself is not lost then.
+    """
+    if label not in paths.CAPTURE_LABELS:
+        raise ValueError(f"unregistered capture label: {label}")
+    data_dir = paths.get_data_dir()
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=f".{label}_capture.", suffix=".tmp")
+    os.close(fd)
+    tmp_fp = Path(tmp_name)
+    try:
+        st = None
+        if paths.save_browser_state(browser, tmp_fp):
+            try:
+                st = json.loads(tmp_fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                st = None
+    finally:
+        tmp_fp.unlink(missing_ok=True)
+    if not isinstance(st, dict):
+        raise AuthRequiredError(capture_failed_message(site_name))
+    return [c for c in (st.get("cookies") or []) if isinstance(c, dict)]
+
+
 def _validate_trusted_auth_url(url: str) -> str:
     clean = security.validate_external_url(url)
     parsed = urllib.parse.urlparse(clean)
@@ -616,7 +651,7 @@ def _verify_and_persist_browser_etl_session(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        if not browser.save_state(tmp_path) or not paths.is_valid_browser_state_file(tmp_path):
+        if not paths.save_browser_state(browser, tmp_path):
             return None
         profile = verify_etl_cookie_opener(
             build_cookie_opener_from_state(tmp_path, require_https=True)
@@ -770,7 +805,7 @@ def auth_save() -> dict[str, Any]:
                 os.close(fd)
                 tmp_path = Path(tmp_name)
                 try:
-                    has_cand = browser.save_state(tmp_path) and paths.is_valid_browser_state_file(tmp_path)
+                    has_cand = paths.save_browser_state(browser, tmp_path)
                     browser.close_role_tab_and_maybe_browser()
                     if not has_cand:
                         raise AuthRequiredError(

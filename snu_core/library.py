@@ -30,7 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import auth, paths, security
+from . import auth, clock, paths, security
 from .adapters import delivery, pdf
 from .adapters.browser import get_browser_adapter
 
@@ -39,7 +39,7 @@ PRIMO_REST = auth.PRIMO_REST
 PROXY_PREFIX = "https://libproxy.snu.ac.kr/link.n2s?url="
 _PROXY_BASE_SAFE_CHARS = ":/?&=%+@~-._!$'()*,;"
 _PROXY_FRAG_SAFE_CHARS = ":@/-._~!$&'()*+,;="
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 MAX_PDF_DOWNLOAD_BYTES = 80 * 1024 * 1024  # 80 MB hard ceiling
 WINDOWS_RESERVED_NAMES = {
     "CON",
@@ -170,7 +170,7 @@ def parse_due_days(date_str: str) -> tuple[str, int | None]:
             continue
     if not parsed:
         return (raw, None)
-    today = dt.datetime.now(KST).date()
+    today = clock.today()
     return (parsed.strftime("%Y-%m-%d"), (parsed - today).days)
 
 
@@ -603,7 +603,7 @@ def library_hours(*, branch: str = "") -> dict[str, Any]:
 
     _, front_html = _safe_http_get_text("https://lib.snu.ac.kr/", timeout=12)
     branches_out: list[dict[str, Any]] = []
-    now_kst = dt.datetime.now(KST)
+    now_kst = clock.now()
     cur_hhmm = now_kst.hour * 100 + now_kst.minute
     prev_weekday = (now_kst.date() - dt.timedelta(days=1)).weekday()
     prev_day_type = 1 if prev_weekday == 5 else (2 if prev_weekday == 6 else 0)

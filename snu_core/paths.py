@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -375,6 +376,61 @@ def is_valid_browser_state_file(fp: Path) -> bool:
         return False
 
 
+# Every temp file a browser state dump is written to. A late dump (see
+# `save_browser_state`) can land after we removed the file, so leftovers are swept by name.
+CAPTURE_LABELS = ("mysnu", "career", "sugang", "krsv", "extra", "ssims", "sfims")
+_STATE_TEMP_GLOBS = (
+    *(f".{label}_capture.*.tmp" for label in CAPTURE_LABELS),
+    ".etl_state.*.json",
+    ".cand_state.*.json",
+    ".primo_pair.*.json",
+)
+LATE_STATE_WAIT_SEC = 60.0
+STALE_STATE_TEMP_SEC = 600.0
+
+
+def remove_stale_state_temps(data_dir: Path | None = None, *, max_age_sec: float = STALE_STATE_TEMP_SEC) -> None:
+    """Delete state dumps a late browser write left behind; they hold session cookies."""
+    base = data_dir or get_data_dir()
+    now = time.time()
+    for pattern in _STATE_TEMP_GLOBS:
+        for fp in base.glob(pattern):
+            try:
+                if fp.is_file() and not _is_link_or_junction(fp) and now - fp.stat().st_mtime > max_age_sec:
+                    fp.unlink()
+            except OSError:
+                pass
+
+
+def wait_for_browser_state(fp: Path, *, wait_sec: float, sleep_fn: Callable[[float], None] | None = None) -> bool:
+    """True once `fp` holds a valid state dump, polling up to `wait_sec` for a write that lands late."""
+    sleep = sleep_fn or time.sleep
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    while True:
+        if is_valid_browser_state_file(fp):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        sleep(1.0)
+
+
+def save_browser_state(browser: Any, fp: Path) -> bool:
+    """Dump the browser's cookies into `fp` (a private temp file); True when a valid dump is there.
+
+    A browser that may write late (the server browser) is given LATE_STATE_WAIT_SEC more after its
+    save call gave up, so a busy server doesn't look like a lost login. Older leftovers are swept.
+    """
+    remove_stale_state_temps(fp.parent)
+    try:
+        saved = bool(browser.save_state(fp))
+    except (OSError, subprocess.SubprocessError):
+        saved = False
+    if saved and is_valid_browser_state_file(fp):
+        return True
+    late = getattr(browser, "state_may_land_late", False) is True
+    return wait_for_browser_state(fp, wait_sec=LATE_STATE_WAIT_SEC if late else 0.0)
+
+
 def commit_etl_browser_state(tmp_state: Path, *, invalidate_primo_jwt: bool = True) -> bool:
     """Atomically commit validated eTL browser cookies while invalidating stale Primo JWT first (rollback on failure)."""
     if not is_valid_browser_state_file(tmp_state):
@@ -420,8 +476,7 @@ def commit_primo_session_pair(
     os.close(fd)
     tmp_state = Path(tmp_name)
     try:
-        saved = bool(browser.save_state(tmp_state))
-        valid_tmp = saved and is_valid_browser_state_file(tmp_state)
+        valid_tmp = save_browser_state(browser, tmp_state)
         if close_tab_fn is not None:
             close_tab_fn()
         if not valid_tmp:

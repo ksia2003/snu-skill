@@ -29,7 +29,6 @@ import json
 import os
 import re
 import secrets
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -37,9 +36,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, mysnu, paths, security
+from . import auth, clock, mysnu, paths, security
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 MAX_RESPONSE_BYTES = 6 * 1024 * 1024
 
 
@@ -266,22 +265,10 @@ def _establish_cookies(site: dict[str, Any]) -> list[dict[str, Any]]:
                 raise auth.AuthRequiredError(_relogin(site))
             browser.open_url(site["entry"], wait_sec=3.0)
             _wait_for_site(browser, site)
-            data_dir = paths.get_data_dir()
-            data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=f".{site['key']}_capture.", suffix=".tmp")
-            os.close(fd)
-            tmp_fp = Path(tmp_name)
-            try:
-                browser.save_state(tmp_fp)
-                st = json.loads(tmp_fp.read_text(encoding="utf-8") or "{}")
-            finally:
-                try:
-                    tmp_fp.unlink()
-                except OSError:
-                    pass
+            captured = auth.capture_browser_cookies(browser, label=f"{site['key']}", site_name=site['name'])
         finally:
             browser.close()
-    cookies = [c for c in (st.get("cookies") or []) if isinstance(c, dict) and _keep_cookie(site, c)]
+    cookies = [c for c in captured if _keep_cookie(site, c)]
     if not any(str(c.get("name")) == "JSESSIONID" for c in cookies):
         raise auth.AuthRequiredError(_relogin(site))
     return cookies
@@ -517,7 +504,7 @@ def _s(v: Any) -> str:
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(KST)
+    return clock.now()
 
 
 def _html_text(raw: Any, limit: int = 4000) -> str:

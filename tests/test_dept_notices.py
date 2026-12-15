@@ -92,6 +92,64 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(rows[1]["title"], "[장학] 교내장학금 신청 안내 & 서류")
         self.assertNotIn("Staff Person", repr(rows))
 
+    @staticmethod
+    def _feed(body_chars: int, *, empty_first: bool = False, tail: str = "</channel></rss>") -> bytes:
+        items = []
+        for i in range(3):
+            body = "<p>" + "사진" * body_chars + "</p>"  # a post body with an inlined photo
+            content = "<content:encoded/>" if (empty_first and i == 0) else f"<content:encoded><![CDATA[{body}]]></content:encoded>"
+            items.append(
+                f"<item><title>글 {i}</title><link>https://snudorm.snu.ac.kr/{i}/</link>"
+                f"<pubDate>Tue, 08 Dec 2026 10:00:00 +0000</pubDate>"
+                f"<description><![CDATA[요약 {i}]]></description>{content}</item>"
+            )
+        return f"<rss><channel><title>t</title>{''.join(items)}{tail}".encode("utf-8")
+
+    def _get_feed(self, raw: bytes, chunk_size: int = 65536):
+        """The board fetch path end to end, with the network answer replaced by `raw`."""
+        import io
+
+        class Resp(io.BytesIO):
+            headers = {"Content-Type": "application/rss+xml; charset=UTF-8"}
+
+            def geturl(self):
+                return "https://snudorm.snu.ac.kr/category/x/feed/"
+
+            def read(self, n=-1):
+                return super().read(min(n, chunk_size) if n and n > 0 else chunk_size)
+
+        class Opener:
+            def open(self, req, timeout=None):
+                return Resp(raw)
+
+        board = {"board_id": "dorm-now", "org": "관악학생생활관", "label": "생활관 NOW", "engine": "wp",
+                 "url": "https://snudorm.snu.ac.kr/category/x/"}
+        with mock.patch.object(dn.security, "build_safe_opener", return_value=Opener()), \
+                mock.patch.dict(dn.PACED_HOSTS, clear=True):
+            return dn.read_board(board)
+
+    def test_big_feed_read_without_post_bodies(self):
+        big = self._feed(400_000)  # ~7 MB on the wire, like the 생활관 NOW feed
+        self.assertGreater(len(big), dn.MAX_BYTES)
+        rows = self._get_feed(big)
+        self.assertEqual([r["title"] for r in rows], ["글 0", "글 1", "글 2"])
+        self.assertEqual(rows[0]["date"], "2026-12-08")
+
+    def test_feed_split_at_every_offset_and_empty_body(self):
+        raw = self._feed(5, empty_first=True)
+        for chunk_size in range(1, 30):
+            rows = self._get_feed(raw, chunk_size)
+            self.assertEqual([r["title"] for r in rows], ["글 0", "글 1", "글 2"], chunk_size)
+
+    def test_cut_off_feed_is_an_error_not_a_shorter_list(self):
+        with self.assertRaises(RuntimeError):
+            self._get_feed(self._feed(5, tail="<item><title>끊긴 글</title>"))
+
+    def test_feed_download_cap(self):
+        with mock.patch.object(dn, "FEED_MAX_BYTES", 1000):
+            with self.assertRaises(RuntimeError):
+                self._get_feed(self._feed(1000))
+
     def test_bbsidx_rows_without_names(self):
         with _Today():
             rows = dn.parse_link_rows(BBSIDX_PAGE, "https://physics.snu.ac.kr/boards/notice", dn.ENGINES["bbsidx"]["link"])
@@ -142,6 +200,9 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("cals", {b["board_id"] for b in dn.match_boards("식물생산과학부")})
         self.assertIn("music", {b["board_id"] for b in dn.match_boards("피아노과")})
         self.assertEqual(dn.match_boards("없는학과이름"), [])
+        dorm = {b["board_id"] for b in dn.match_boards("관악학생생활관")}
+        self.assertTrue({"dorm", "dorm-now", "dorm-lnl", "dorm-safety", "dorm-files"} <= dorm)
+        self.assertEqual(dorm, {b["board_id"] for b in dn.match_boards("기숙사")})
 
     def test_mcp_tools_are_public_read_only(self):
         for name in ("portal_dept_notices", "portal_dept_boards"):

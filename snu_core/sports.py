@@ -30,9 +30,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, paths, security
+from . import auth, clock, paths, security
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 
 ATHLETICS = "https://athletics.snu.ac.kr"
 SPOLEX = "https://spolex.snu.ac.kr"
@@ -108,7 +108,7 @@ class SessionExpired(Exception):
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(KST)
+    return clock.now()
 
 
 def _s(v: Any) -> str:

@@ -15,12 +15,11 @@ Security boundaries:
 
 from __future__ import annotations
 
-import datetime as dt
 import re
 import uuid
 from typing import Any
 
-from . import etl_acts, mysnu, security
+from . import clock, etl_acts, mysnu, security
 
 _s, _rows, _first, _int, _date, _strip_html = mysnu._s, mysnu._rows, mysnu._first, mysnu._int, mysnu._date, mysnu._strip_html
 
@@ -44,7 +43,7 @@ def client(c: Any = None) -> Any:
 
 
 def today() -> str:
-    return dt.datetime.now(mysnu.KST).strftime("%Y%m%d")
+    return clock.now().strftime("%Y%m%d")
 
 
 def first_list(data: dict[str, Any] | None) -> list[dict[str, Any]]:

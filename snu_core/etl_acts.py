@@ -35,7 +35,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import auth, etl, paths, security
+from . import auth, clock, etl, paths, security
 
 MYETL_HOST = etl.MYETL_HOST
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -247,7 +247,7 @@ def _client(client: Any = None) -> Any:
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(etl.KST)
+    return clock.now()
 
 
 def _s(v: Any) -> str:

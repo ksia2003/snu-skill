@@ -32,9 +32,9 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Any
 
-from . import etl, security
+from . import clock, etl, security
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) snu-skill/0.4"
 MAX_PORTAL_HTTP_BYTES = 4 * 1024 * 1024  # 4 MiB hard ceiling on portal HTML/JSON responses
 
@@ -342,7 +342,7 @@ def portal_calendar(
     query: str = "",
 ) -> dict[str, Any]:
     """Fetch and filter the official SNU Academic Calendar (`학년도` March..February)."""
-    now_kst = dt.datetime.now(KST)
+    now_kst = clock.now()
     default_acad_year = now_kst.year if now_kst.month >= 3 else (now_kst.year - 1)
 
     if year is not None:
@@ -1506,7 +1506,7 @@ def portal_dining(
     meal: str = "all",
 ) -> dict[str, Any]:
     """Fetch SNU campus cafeteria menus (`snuco.snu.ac.kr/foodmenu/`) for a given KST date."""
-    now_kst = dt.datetime.now(KST)
+    now_kst = clock.now()
     date_s = (date or "").strip()
     if not date_s or date_s in ("today", "오늘"):
         target_date = now_kst.date()

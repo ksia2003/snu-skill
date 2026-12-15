@@ -24,19 +24,16 @@ from __future__ import annotations
 import datetime as dt
 import html as html_lib
 import json
-import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, mysnu, paths, security
+from . import auth, clock, mysnu, paths, security
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 
 ORIGIN = "https://k-rsv.snu.ac.kr"
 BASE = "/NEW_SNU_BOOKING"
@@ -108,47 +105,6 @@ def _wait_for_site(browser: Any, *, ticks: int = 25) -> str:
     )
 
 
-_CAPTURE_PREFIX = ".krsv_capture."
-_LATE_WRITE_WAIT_SEC = 60.0
-_STALE_CAPTURE_SEC = 600.0
-_CAPTURE_FAILED_MESSAGE = (
-    "브라우저가 좌석 예약 사이트 로그인 상태를 제때 넘겨주지 못했어(서버가 바쁠 때 생겨). "
-    "로그인이 풀린 건 아니니 잠시 뒤에 다시 해 줘."
-)
-
-
-def _read_capture(fp: Path, *, wait_sec: float, sleep_fn: Callable[[float], None] = time.sleep) -> dict[str, Any] | None:
-    """Read a browser state dump, waiting for a write that lands after the save call gave up.
-
-    When `state save` times out, the browser keeps dumping and writes the file later; reading
-    the still-empty file would look like a lost login, and removing it first would leave the late
-    copy (with session cookies) behind. Returns None when no valid dump arrives in time.
-    """
-    deadline = time.monotonic() + max(0.0, wait_sec)
-    while True:
-        if paths.is_valid_browser_state_file(fp):
-            try:
-                data = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = None
-            if isinstance(data, dict):
-                return data
-        if time.monotonic() >= deadline:
-            return None
-        sleep_fn(1.0)
-
-
-def _remove_stale_captures(data_dir: Path, *, max_age_sec: float = _STALE_CAPTURE_SEC) -> None:
-    """Delete capture files a late browser write left behind; they hold session cookies."""
-    now = time.time()
-    for fp in data_dir.glob(f"{_CAPTURE_PREFIX}*.tmp"):
-        try:
-            if fp.is_file() and not fp.is_symlink() and now - fp.stat().st_mtime > max_age_sec:
-                fp.unlink()
-        except OSError:
-            pass
-
-
 def _establish_cookies() -> list[dict[str, Any]]:
     from .adapters.browser import get_browser_adapter
 
@@ -162,25 +118,10 @@ def _establish_cookies() -> list[dict[str, Any]]:
                 raise auth.AuthRequiredError(RELOGIN_MESSAGE)
             browser.open_url(ENTRY_URL, wait_sec=3.0)
             _wait_for_site(browser)
-            data_dir = paths.get_data_dir()
-            data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _remove_stale_captures(data_dir)
-            fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=_CAPTURE_PREFIX, suffix=".tmp")
-            os.close(fd)
-            tmp_fp = Path(tmp_name)
-            try:
-                saved = bool(browser.save_state(tmp_fp))
-                st = _read_capture(tmp_fp, wait_sec=0.0 if saved else _LATE_WRITE_WAIT_SEC)
-            finally:
-                try:
-                    tmp_fp.unlink()
-                except OSError:
-                    pass
+            captured = auth.capture_browser_cookies(browser, label="krsv", site_name="좌석 예약 사이트")
         finally:
             browser.close()
-    if st is None:
-        raise auth.AuthRequiredError(_CAPTURE_FAILED_MESSAGE)
-    cookies = [c for c in (st.get("cookies") or []) if isinstance(c, dict) and _is_session_cookie(c)]
+    cookies = [c for c in captured if _is_session_cookie(c)]
     if not any(str(c.get("name")) == "JSESSIONID" for c in cookies):
         raise auth.AuthRequiredError(RELOGIN_MESSAGE)
     return cookies
@@ -324,7 +265,7 @@ def _need(resp: dict[str, Any], what: str) -> dict[str, Any]:
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(KST)
+    return clock.now()
 
 
 def _s(v: Any) -> str:

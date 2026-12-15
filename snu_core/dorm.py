@@ -47,7 +47,7 @@ import urllib.parse
 from html.parser import HTMLParser
 from typing import Any, Callable
 
-from . import dept_notices, mysnu, portal, security
+from . import clock, dept_notices, mysnu, portal, security
 from . import shine_forms as sf
 
 _s, _rows, _first, _int, _date = mysnu._s, mysnu._rows, mysnu._first, mysnu._int, mysnu._date
@@ -637,7 +637,7 @@ def dorm_menu(
     *, date: str = "", meal: str = "all", query: str = "", fetcher: Callable[[str], tuple[str, str]] | None = None
 ) -> dict[str, Any]:
     """Dorm cafeteria menus (아워홈 901동, 생협 기숙사 919동) for a KST date."""
-    now = dt.datetime.now(mysnu.KST)
+    now = clock.now()
     d = _s(date)
     if not d or d in ("today", "오늘"):
         target = now.date()

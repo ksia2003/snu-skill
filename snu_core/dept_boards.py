@@ -67,6 +67,10 @@ BOARDS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...]], ...] = (
     ("dorm-regular", "관악학생생활관", "본부", "정기공지", "https://snudorm.snu.ac.kr/category/board-39-GN-r5musyF0-20220329092115/", "wp", _DORM),
     ("dorm-work", "관악학생생활관", "본부", "작업공지", "https://snudorm.snu.ac.kr/category/board-39-GN-zO08Ei5j-20220329091819/", "wp", _DORM),
     ("dorm-discipline", "관악학생생활관", "본부", "상벌 공지", "https://snudorm.snu.ac.kr/category/board-19-GN-anCE04V0-20210204014801/", "wp", _DORM),
+    ("dorm-now", "관악학생생활관", "본부", "생활관 NOW", "https://snudorm.snu.ac.kr/category/board-39-GN-BtPTD84O-20220329091731/", "wp", _DORM),
+    ("dorm-lnl", "관악학생생활관", "본부", "LnL공지", "https://snudorm.snu.ac.kr/category/board-39-GN-rj1WJYOB-20221110150428/", "wp", _DORM),
+    ("dorm-safety", "관악학생생활관", "본부", "안전교육", "https://snudorm.snu.ac.kr/category/board-19-GN-k23IYIsG-20210204014927/", "wp", _DORM),
+    ("dorm-files", "관악학생생활관", "본부", "자료실", "https://snudorm.snu.ac.kr/category/board-19-GN-aKn7T3Rw-20210204014912/", "wp", _DORM),
     # ── 전문·특수대학원 ──────────────────────────────────────────────────────
     ("dentistry", "치의학대학원", "치의학대학원", "공지사항", "https://dentistry.snu.ac.kr/fnt/nac/selectNoticeList.do?bbsId=BBS_0000000000001", "nac", ("치의학과", "치의학전문대학원", "치과대학")),
     ("law", "법학전문대학원", "법학전문대학원", "게시판", "https://law.snu.ac.kr/bbs/board.php?bo_table=normal_board", "gnuboard", ("법학대학원", "로스쿨")),

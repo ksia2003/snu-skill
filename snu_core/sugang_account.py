@@ -26,7 +26,6 @@ import json
 import os
 import random
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -120,22 +119,10 @@ def _establish_cookies() -> list[dict[str, Any]]:
                 raise auth.AuthRequiredError(RELOGIN_MESSAGE)
             browser.open_url(SSO_LOGIN_URL, wait_sec=3.0)
             _wait_for_sugang(browser)
-            data_dir = paths.get_data_dir()
-            data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".sugang_capture.", suffix=".tmp")
-            os.close(fd)
-            tmp_fp = Path(tmp_name)
-            try:
-                browser.save_state(tmp_fp)
-                st = json.loads(tmp_fp.read_text(encoding="utf-8") or "{}")
-            finally:
-                try:
-                    tmp_fp.unlink()
-                except OSError:
-                    pass
+            captured = auth.capture_browser_cookies(browser, label="sugang", site_name="수강신청 사이트")
         finally:
             browser.close()
-    cookies = [c for c in (st.get("cookies") or []) if isinstance(c, dict) and _is_sugang_cookie(c)]
+    cookies = [c for c in captured if _is_sugang_cookie(c)]
     if not cookies:
         raise auth.AuthRequiredError(RELOGIN_MESSAGE)
     return cookies

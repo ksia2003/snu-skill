@@ -20,8 +20,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import auth, library, paths, security
-from .mysnu import KST, _client, _date, _first, _int, _rows, _s
+from . import auth, clock, library, paths, security
+from .mysnu import _client, _date, _first, _int, _rows, _s
 
 PGM_ISSUE = "S160109"
 PGM_HISTORY = "S160103"
@@ -502,10 +502,7 @@ def cert_issue(
 
 
 def _today() -> "datetime.date":
-    """Today in Korea: SNU dates are KST, and a UTC server is a day behind after 15:00 UTC."""
-    import datetime as _dt
-
-    return _dt.datetime.now(KST).date()
+    return clock.today()
 
 
 def _today_minus(days: int) -> str:

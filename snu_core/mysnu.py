@@ -20,9 +20,7 @@ import datetime as dt
 import hashlib
 import html as html_lib
 import json
-import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -30,9 +28,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, paths, security
+from . import auth, clock, paths, security
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 
 SSO_ENTRY_URL = "https://my.snu.ac.kr/SSOService.do"
 SHINE_ORIGIN = "https://shine.snu.ac.kr"
@@ -153,22 +151,10 @@ def _establish_cookies() -> list[dict[str, Any]]:
             _wait_until(browser, lambda h, p: h == "my.snu.ac.kr" and p.startswith("/p/"))
             browser.open_url(SHINE_ENTRY_URL, wait_sec=2.0)
             _wait_until(browser, lambda h, p: h == "shine.snu.ac.kr")
-            data_dir = paths.get_data_dir()
-            data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".mysnu_capture.", suffix=".tmp")
-            os.close(fd)
-            tmp_fp = Path(tmp_name)
-            try:
-                browser.save_state(tmp_fp)
-                st = json.loads(tmp_fp.read_text(encoding="utf-8") or "{}")
-            finally:
-                try:
-                    tmp_fp.unlink()
-                except OSError:
-                    pass
+            captured = auth.capture_browser_cookies(browser, label="mysnu", site_name="마이스누")
         finally:
             browser.close()
-    cookies = [c for c in (st.get("cookies") or []) if isinstance(c, dict) and _is_session_cookie(c)]
+    cookies = [c for c in captured if _is_session_cookie(c)]
     if not any(_host_of(str(c.get("domain") or "")).endswith("shine.snu.ac.kr") for c in cookies):
         raise auth.AuthRequiredError(RELOGIN_MESSAGE)
     return cookies
@@ -488,7 +474,7 @@ def _current_term(c: Any) -> dict[str, Any]:
         if row.get("schyy") and row.get("shtmFg"):
             year, label, _ = _term_of(row)
             return {"year": year, "term": label, "shtmFg": _s(row.get("shtmFg"))}
-    today = dt.datetime.now(KST).date()
+    today = clock.today()
     first = 3 <= today.month <= 8
     year = today.year if today.month >= 3 else today.year - 1
     return {"year": year, "term": "1학기" if first else "2학기", "shtmFg": "U000200001" if first else "U000200002"}
@@ -789,7 +775,7 @@ def mysnu_graduation(*, client: Any = None) -> dict[str, Any]:
                 reasons.append(f"시뮬레이션의 취득학점({sim['earned_credits']})이 지금 성적표 총 학점({live_credits})과 달라")
         run_on = sim.get("run_on") or ""
         try:
-            age = (dt.datetime.now(KST).date() - dt.date.fromisoformat(run_on)).days
+            age = (clock.today() - dt.date.fromisoformat(run_on)).days
             if age > 200:
                 reasons.append(f"{run_on}에 돌린 결과야")
         except ValueError:

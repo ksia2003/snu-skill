@@ -29,7 +29,6 @@ Security invariants:
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import html
 import json
@@ -44,10 +43,10 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from . import etl, library, paths, security, sugang_depts
+from . import clock, etl, library, paths, security, sugang_depts
 from .adapters import delivery, pdf
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) snu-skill/0.4"
 
 SUGANG_HOST = "https://sugang.snu.ac.kr"
@@ -293,7 +292,7 @@ def _resolve_year_and_semester(
         shtm_fg, deta_fg, label = SEMESTER_SPECS[sem_key]
         return year, shtm_fg, deta_fg, label, True
 
-    now_kst = dt.datetime.now(KST)
+    now_kst = clock.now()
     fallback_year = year if year is not None else (now_kst.year if now_kst.month >= 2 else now_kst.year - 1)
     fallback_sem_key = sem_key or ("1" if 1 <= now_kst.month <= 6 else "2")
 

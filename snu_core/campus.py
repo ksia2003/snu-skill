@@ -35,10 +35,10 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Any, Callable
 
-from . import security
+from . import clock, security
 from .campus_buildings import BUILDINGS, CAMPUS_MAP_ENG_PDF, CAMPUS_MAP_KOR_PDF, CAMPUS_MAP_SITE
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 HOST = "www.snu.ac.kr"
 BASE = f"https://{HOST}"
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) snu-skill/0.4"
@@ -760,7 +760,7 @@ def _route_haystack(r: dict[str, Any]) -> str:
 
 
 def _parse_at(at: str) -> dt.datetime:
-    now = dt.datetime.now(KST).replace(second=0, microsecond=0)
+    now = clock.now().replace(second=0, microsecond=0)
     at = (at or "").strip()
     if not at or at == "now":
         return now

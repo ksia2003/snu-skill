@@ -37,12 +37,15 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from . import security
+from . import clock, security
 from .dept_boards import ABBREVIATIONS, BOARDS, PROXY_REASONS
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) snu-skill/0.4"
 MAX_BYTES = 4 * 1024 * 1024
+# A WordPress feed carries each post's full body (some boards inline their photos: 5.6 MB for ten
+# posts), but only title, link and date are read, so a feed may be larger on the wire.
+FEED_MAX_BYTES = 24 * 1024 * 1024
 TIMEOUT = 12.0
 MAX_WORKERS = 6
 MAX_PAGES = 5
@@ -262,7 +265,10 @@ def _http_get_once(req: urllib.request.Request, url: str, host: str) -> tuple[st
             fhost = (urllib.parse.urlsplit(final_url).hostname or "").lower()
             if fhost != host:
                 raise RuntimeError("게시판이 다른 사이트로 넘겨서 읽지 않았어.")
-            raw = resp.read(MAX_BYTES + 1)
+            if urllib.parse.urlsplit(url).path.endswith("/feed/"):
+                raw = _read_feed(resp)
+            else:
+                raw = resp.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise RuntimeError("게시판 응답이 너무 커(4 MiB 초과).")
             return _decode(raw, resp.headers.get("Content-Type", "")), final_url
@@ -273,6 +279,44 @@ def _http_get_once(req: urllib.request.Request, url: str, host: str) -> tuple[st
         raise RuntimeError(f"게시판 서버 연결에 실패했어: {reason}") from None
     except TimeoutError:
         raise RuntimeError("게시판 서버 응답이 늦어서 건너뛰었어.") from None
+
+
+_FEED_ITEM_END = b"</item>"
+_FEED_KEEP = re.compile(rb"<(title|link|pubDate)\b[^>]*>.*?</\1>", re.S | re.I)
+
+
+def _read_feed(resp: Any, chunk_size: int = 65536) -> bytes:
+    """Read an RSS feed, keeping only each post's title, link and date as it streams in.
+
+    Post bodies (some carry inlined photos, megabytes each) are dropped item by item, so at most
+    one post is held at a time; the download itself is capped at FEED_MAX_BYTES. A feed that ends
+    before ``</channel>`` is reported as an error rather than read as a shorter list.
+    """
+    kept = bytearray(b"<rss><channel>")
+    buf = bytearray()
+    total = 0
+    while True:
+        chunk = resp.read(min(chunk_size, FEED_MAX_BYTES - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > FEED_MAX_BYTES:
+            raise RuntimeError("게시판 피드가 너무 커(24 MiB 초과).")
+        buf += chunk
+        while True:
+            end = buf.find(_FEED_ITEM_END)
+            if end < 0:
+                break
+            # the feed's own title and link come before the first post; start at the post's tag
+            start = buf.find(b"<item", 0, end)
+            item = bytes(buf[max(start, 0) : end + len(_FEED_ITEM_END)])
+            del buf[: end + len(_FEED_ITEM_END)]
+            kept += b"<item>" + b"".join(m.group(0) for m in _FEED_KEEP.finditer(item)) + b"</item>"
+            if len(kept) > MAX_BYTES:
+                return bytes(kept)
+    if b"</channel>" not in buf and b"</rss>" not in buf:
+        raise RuntimeError("게시판 피드가 중간에 끊겼어.")
+    return bytes(kept + b"</channel></rss>")
 
 
 # ── parsing ─────────────────────────────────────────────────────────────────
@@ -286,7 +330,7 @@ _MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun",
 
 
 def _today() -> dt.date:
-    return dt.datetime.now(KST).date()
+    return clock.today()
 
 
 def _valid(y: int, m: int, d: int) -> str:

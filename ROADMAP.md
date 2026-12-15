@@ -15,7 +15,7 @@ links, interlibrary/purchase requests without new requests).
 Read features come a little earlier within a service, because acting needs
 the screen structure first. Act features are on the same list.
 
-1. College and department notice boards: done (121 boards: all 16
+1. College and department notice boards: done (125 boards: all 16
    colleges, 7 graduate schools, the dormitory, departments;
    `snu portal dept-notices`). Departments whose own site can't be read
    are shown their college board with the reason. Still open: the medical
@@ -122,17 +122,12 @@ Later: clinic bookings, counseling requests, password change.
 
 ## Remaining work (left after stage 9)
 
-- Four more 관악학생생활관 notice boards (생활관 NOW, LnL공지, 안전교육, 자료실) for
-  `dept_boards.py`; board ids are in the stage-9 notes but weren't fetched.
-- One shared fix for late login cookies: the library fix (commit 4ff22fd waits
-  for cookies the server browser hands over late and deletes the leftover
-  capture file) should become one shared helper used by every module that
-  captures a site's cookies after SSO (mySNU, course registration, library
-  seats, extracurricular, career, facility).
-- One shared Korea-time "today": the certificate fix (commit 9cd574e) found
-  that the server runs in UTC, so dates compared with the school's (Korean)
-  dates are off by a day. Replace every `date.today()` / `datetime.now()`
-  used for school dates with one KST helper and add tests.
+- Done in 1.1: the four more 관악학생생활관 boards (생활관 NOW, LnL공지, 안전교육,
+  자료실; feeds now drop post bodies while streaming, since 생활관 NOW inlines
+  its photos), one shared late-cookie capture (`paths.save_browser_state` and
+  `auth.capture_browser_cookies`, used by mySNU, course registration, library
+  seats, extracurricular, career, facility and the login's own saves), and one Korea-time clock (`snu_core/clock.py`, with a test
+  that fails if a module reads the server's own date).
 - One live send per new act, done by the student on their own account (see
   each module's notes), to turn `verified: false` into checked request shapes.
 

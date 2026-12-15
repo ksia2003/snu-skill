@@ -30,10 +30,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import auth, library, paths, security
+from . import auth, clock, library, paths, security
 from .adapters import delivery, pdf
 
-KST = dt.timezone(dt.timedelta(hours=9))
+KST = clock.KST
 
 ETL_PORTAL_HOST = auth.ETL_PORTAL_HOST  # https://etl.snu.ac.kr
 MYETL_HOST = auth.MYETL_HOST            # https://myetl.snu.ac.kr
@@ -841,7 +841,7 @@ def etl_assignments(
     raw_list, truncated = _myetl_paginated_list_with_meta(
         f"api/v1/courses/{cid}/assignments?{qs}", max_items=clamped
     )
-    now_kst = dt.datetime.now(KST)
+    now_kst = clock.now()
     parsed = [
         _parse_assignment_entry(
             a,
@@ -886,7 +886,7 @@ def parse_as_of(raw: str, *, now: dt.datetime | None = None) -> dt.datetime | No
         moment = dt.datetime(year, month, day, hour, minute, tzinfo=KST)
     except ValueError as e:
         raise security.InputValidationError(f"as_of 날짜가 올바르지 않아: {text}") from e
-    current = now or dt.datetime.now(KST)
+    current = now or clock.now()
     if moment > current:
         raise security.InputValidationError("as_of는 지금보다 과거여야 해(미래 날짜 재현은 지원하지 않아).")
     if moment < _AS_OF_EARLIEST:
@@ -912,7 +912,7 @@ def etl_upcoming(
     """
     window_days = max(1, min(int(days), 90))
     clamped_limit = max(1, min(int(limit), 100))
-    real_now_kst = dt.datetime.now(KST)
+    real_now_kst = clock.now()
     as_of_kst = parse_as_of(as_of, now=real_now_kst)
     replay = as_of_kst is not None
     now_kst = as_of_kst if as_of_kst is not None else real_now_kst
@@ -1025,7 +1025,7 @@ def etl_notices(*, course: str = "", days: int = 120, limit: int = 15) -> dict[s
     """Fetch course announcements across active courses or a specific course (`days` default 120)."""
     clamped = max(1, min(int(limit), 50))
     window_days = max(1, min(int(days), 365))
-    now_kst = dt.datetime.now(KST)
+    now_kst = clock.now()
     start_date = (now_kst - dt.timedelta(days=window_days)).strftime("%Y-%m-%d")
     end_date = (now_kst + dt.timedelta(days=1)).strftime("%Y-%m-%d")
 
