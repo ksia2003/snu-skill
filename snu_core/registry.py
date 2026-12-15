@@ -3451,8 +3451,8 @@ TOOLS += [
     ),
     ToolSpec(
         name="web_input",
-        summary="snu web 화면의 입력칸 채우기·선택칸 고르기·체크 (학교로 보내지 않음)",
-        description="`action`=fill(글 넣기), select(선택칸에서 value나 보이는 글로 고르기), check / uncheck(체크박스·라디오). 화면 안에서만 바뀌고 학교로는 아무것도 보내지 않습니다. 비밀번호 칸은 채우지 않습니다(학생이 직접: `web_show`). 바뀐 화면을 돌려줍니다.",
+        summary="snu web 화면의 입력칸 채우기·선택칸 고르기·체크",
+        description="`action`=fill(글 넣기), select(선택칸에서 value나 보이는 글로 고르기), check / uncheck(체크박스·라디오). 보통 화면 안에서만 바뀌지만, 바꾸자마자 저장하는 화면도 있으니 학생 뜻에 맞는 값만 넣습니다. 비밀번호 칸은 채우지 않습니다(학생이 직접: `web_show`). 바뀐 화면을 돌려줍니다.",
         schema={
             "type": "object",
             "required": ["ref", "action"],

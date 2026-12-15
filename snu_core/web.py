@@ -38,6 +38,18 @@ PAGE_NOTE = "page_text와 elements는 학교 사이트(또는 그 안의 글쓴�
 INPUT_NOTE = "입력·선택·체크는 보통 화면 안에서만 바뀌지만, 바꾸자마자 저장하는 화면도 있어. 학생 뜻에 맞는 값만 넣어."
 STALE = "화면이나 로그인이 바뀌어서 그 번호가 더는 맞지 않아. `snu web read`로 번호를 다시 받아 줘."
 
+# How an element is named, shared by the read and the find so both describe it the same way.
+# A password field's value is never part of it.
+_LABEL_JS = r"""function __snuLabel(el, tag, type){
+    var t = el.getAttribute('aria-label') || '';
+    if (!t && el.labels && el.labels.length) t = el.labels[0].innerText;
+    if (!t && tag === 'input' && ['submit','button','reset','image'].indexOf(type) >= 0) t = el.value || el.getAttribute('alt') || '';
+    if (!t && tag !== 'input' && tag !== 'textarea' && tag !== 'select') t = el.innerText || '';
+    if (!t) t = el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.name || '';
+    if (!t && el.querySelector) { var img = el.querySelector('img[alt]'); if (img) t = img.alt; }
+    return String(t).replace(/\s+/g, ' ').trim().slice(0, 120);
+}"""
+
 # Each read tags elements with a fresh token; actions find an element only under the latest token
 # and only if it still looks the way that read described it.
 _SNAPSHOT_JS = r"""(function(maxText, maxEls){
@@ -46,15 +58,7 @@ _SNAPSHOT_JS = r"""(function(maxText, maxEls){
   var map = {}, n = 0, texts = [];
   function vis(el){ var r = el.getBoundingClientRect(); if (!(r.width > 0 && r.height > 0)) return false;
     var s = el.ownerDocument.defaultView.getComputedStyle(el); return s.visibility !== 'hidden' && s.display !== 'none'; }
-  function label(el, tag, type){
-    var t = el.getAttribute('aria-label') || '';
-    if (!t && el.labels && el.labels.length) t = el.labels[0].innerText;
-    if (!t && tag === 'input' && ['submit','button','reset','image'].indexOf(type) >= 0) t = el.value || el.getAttribute('alt') || '';
-    if (!t && tag !== 'input' && tag !== 'textarea' && tag !== 'select') t = el.innerText || '';
-    if (!t) t = el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.name || '';
-    if (!t && el.querySelector) { var img = el.querySelector('img[alt]'); if (img) t = img.alt; }
-    return String(t).replace(/\s+/g, ' ').trim().slice(0, 120);
-  }
+  var label = __snuLabel;
   function walk(doc, fi){
     Array.prototype.forEach.call(doc.querySelectorAll('[data-snu-ref]'), function(el){ el.removeAttribute('data-snu-ref'); });
     if (doc.body) texts.push(doc.body.innerText || '');
@@ -89,6 +93,7 @@ _SNAPSHOT_JS = r"""(function(maxText, maxEls){
   out.text = texts.join('\n---\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').slice(0, maxText);
   return JSON.stringify(out);
 })(%d, %d)"""
+_SNAPSHOT_JS = _SNAPSHOT_JS.replace("(function(maxText, maxEls){", "(function(maxText, maxEls){" + _LABEL_JS, 1)
 
 _FIND_JS = r"""function __snuFind(ref){
   var snap = window.__snuSnap; if (!snap || !snap.map[ref]) return null;
@@ -100,8 +105,8 @@ _FIND_JS = r"""function __snuFind(ref){
   var el = f(document); if (!el) return null;
   var tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
   var kind = tag === 'a' ? 'link' : tag === 'input' ? (type || 'text') : tag;
-  return snap.map[ref].indexOf(tag + '|' + kind + '|') === 0 ? el : null;
-}"""
+  return snap.map[ref] === tag + '|' + kind + '|' + __snuLabel(el, tag, type) ? el : null;
+}""" + _LABEL_JS
 
 
 def _action_js(ref: str, body: str) -> str:
@@ -115,7 +120,11 @@ _DESCRIBE = r"""var tag = el.tagName.toLowerCase(), type = (el.getAttribute('typ
   if (tag === 'a') { d.href = String(el.getAttribute('href') || '').slice(0, 300); d.url = String(el.href).slice(0, 300); }
   if (el.getAttribute('target')) d.target = String(el.getAttribute('target')).slice(0, 40);
   var form = el.form || (el.closest && el.closest('form'));
-  if (form && (tag === 'button' || type === 'submit' || type === 'image')) d.form = {action: String(form.action || '').slice(0, 300), method: String(form.method || 'get')};
+  if (form && (tag === 'button' || type === 'submit' || type === 'image')) {
+    var act = el.getAttribute('formaction') ? el.formAction : form.action;
+    d.form = {action: String(act || '').slice(0, 300), method: String(el.getAttribute('formmethod') || form.method || 'get')};
+  }
+  if (el.disabled) d.disabled = true;
   if (el.getAttribute('onclick')) d.onclick = String(el.getAttribute('onclick')).slice(0, 200);"""
 
 
@@ -249,9 +258,10 @@ class WebSession:
             raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`로 로그인하고 `snu auth save`로 저장해 줘.")
 
         def go(b: Any) -> dict[str, Any]:
+            # until this open succeeds, the tab holds nothing that later calls may read
+            paths.write_private_json(_session_file(), {})
             if not b.load_state(state_fp):
                 raise auth.AuthRequiredError("저장된 서울대 로그인으로 브라우저를 열지 못했어. 다시 로그인해 줘.")
-            paths.write_private_json(_session_file(), {"login": _login_fingerprint(), "opened_at": int(time.time())})
             b.open_url(target, wait_sec=settle_sec)
             # follow SSO relays; stop at an interactive login page
             for tick in range(1, 11):
@@ -266,7 +276,9 @@ class WebSession:
                     continue
                 break
             self._guard(b)
-            return self._snapshot(b)
+            out = self._snapshot(b)
+            paths.write_private_json(_session_file(), {"login": _login_fingerprint(), "opened_at": int(time.time())})
+            return out
 
         return self._run(go, opening=True)
 
@@ -355,14 +367,16 @@ class WebSession:
         # The page's own confirm()/alert() would block a headless tab: accept and record them for
         # this click only, and keep a new tab from opening out of sight.
         body = r"""var w = el.ownerDocument.defaultView, top = window;
+  if (el.disabled) return JSON.stringify({error: 'disabled'});
   top.__snuDialogs = []; top.__snuOrig = [];
-  [top, w].forEach(function(x){
+  (w === top ? [top] : [top, w]).forEach(function(x){
     top.__snuOrig.push([x, x.confirm, x.alert, x.prompt]);
     x.confirm = function(m){ top.__snuDialogs.push({type: 'confirm', text: String(m).slice(0, 300), answered: 'ok'}); return true; };
     x.alert = function(m){ top.__snuDialogs.push({type: 'alert', text: String(m).slice(0, 300)}); };
     x.prompt = function(m){ top.__snuDialogs.push({type: 'prompt', text: String(m).slice(0, 300), answered: 'cancel'}); return null; };
   });
   if (el.getAttribute('target')) el.removeAttribute('target');
+  if (el.getAttribute('formtarget')) el.removeAttribute('formtarget');
   var form = el.form || (el.closest && el.closest('form')); if (form && form.getAttribute('target')) form.removeAttribute('target');
   el.click(); return JSON.stringify({clicked: true});"""
         restore = r"""(function(){ var o = window.__snuOrig || []; o.forEach(function(r){ try { r[0].confirm = r[1]; r[0].alert = r[2]; r[0].prompt = r[3]; } catch (e) {} });
@@ -375,6 +389,8 @@ class WebSession:
             if why:
                 raise security.SecurityPolicyError(why)
             res = _json(b.eval_js(_action_js(r, body), mutating=True))
+            if isinstance(res, dict) and res.get("error") == "disabled":
+                raise security.InputValidationError("지금 누를 수 없는(비활성) 버튼이야. 먼저 채워야 할 칸이 있는지 `snu web read`로 봐 줘.")
             if not isinstance(res, dict) or res.get("error") == "stale":
                 raise security.InputValidationError(STALE if isinstance(res, dict) else "누르지 못했어. `snu web read` 후 다시 해 줘.")
             self._sleep(b, settle_sec)
@@ -406,10 +422,11 @@ class WebSession:
                 raise security.InputValidationError("다른 사이트의 파일이라 여기서 받지 않아. 그 사이트를 `snu web open`으로 열고 받아 줘.")
             js = r"""(async function(u, cap){
   var r = await fetch(u, {credentials: 'include'});
-  var len = Number(r.headers.get('content-length') || 0);
-  if (len > cap) return JSON.stringify({error: 'too_big'});
-  var buf = new Uint8Array(await r.arrayBuffer());
-  if (buf.length > cap) return JSON.stringify({error: 'too_big'});
+  if (Number(r.headers.get('content-length') || 0) > cap) return JSON.stringify({error: 'too_big'});
+  var reader = r.body.getReader(), parts = [], total = 0;
+  while (true) { var c = await reader.read(); if (c.done) break; total += c.value.length;
+    if (total > cap) { try { reader.cancel(); } catch (e) {} return JSON.stringify({error: 'too_big'}); } parts.push(c.value); }
+  var buf = new Uint8Array(total), off = 0; parts.forEach(function(p){ buf.set(p, off); off += p.length; });
   var cd = r.headers.get('content-disposition') || '', bin = '', CH = 0x8000;
   for (var i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
   return JSON.stringify({status: r.status, final: r.url, type: r.headers.get('content-type') || '', cd: cd, b64: btoa(bin)});
@@ -419,8 +436,9 @@ class WebSession:
                 raise RuntimeError("파일이 너무 커서 받지 않았어 (25MB 초과).")
             if not data.get("b64") or int(data.get("status") or 0) >= 400:
                 raise RuntimeError("파일을 받지 못했어.")
-            if not _host_allowed(str(data.get("final") or "")):
-                raise security.SecurityPolicyError("파일 주소가 서울대 밖으로 넘어가서 받지 않았어.")
+            final_host = (urllib.parse.urlparse(str(data.get("final") or "")).hostname or "").lower()
+            if not _host_allowed(str(data.get("final") or "")) or final_host != page_host:
+                raise security.SecurityPolicyError("파일 주소가 다른 사이트로 넘어가서 받지 않았어.")
             raw = base64.b64decode(data["b64"])
             if len(raw) > MAX_DOWNLOAD:
                 raise RuntimeError("파일이 너무 커서 받지 않았어 (25MB 초과).")

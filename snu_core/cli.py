@@ -1442,7 +1442,7 @@ def _add_web_parser(top: Any) -> None:
     sp.set_defaults(func=lambda a: _emit(web.session().open(a.url), a.json, _fmt_web))
     sp = add("read", "지금 화면 다시 읽기 (번호 새로 받기)")
     sp.set_defaults(func=lambda a: _emit(web.session().read(), a.json, _fmt_web))
-    sp = add("fill", "입력칸에 글 넣기 (학교로 보내지 않음, 비밀번호 칸은 안 됨)")
+    sp = add("fill", "입력칸에 글 넣기 (보통 화면 안에서만 바뀜, 비밀번호 칸은 안 됨)")
     sp.add_argument("ref")
     sp.add_argument("value")
     sp.set_defaults(func=lambda a: _emit(web.session().fill(a.ref, a.value), a.json, _fmt_web))

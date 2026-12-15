@@ -128,6 +128,12 @@ feature-map services without a dedicated tool are reached through `snu web`
 (a signed-in browser the calling AI reads and drives; passwords are typed by
 the student). Dedicated tools are kept for frequent services; `snu doctor`
 reports which dedicated tools no longer match the school's screens.
+Known `snu web` limits, accepted: on the server-browser backend a page's own
+script can start a navigation to a non-SNU (even internal) address before the
+post-navigation guard closes the page (the local Chrome backend blocks such
+requests); `javascript:` links can't be checked before the click; on the local
+Chrome backend the `web` tab shares the profile's cookies with the other tabs,
+which all load the same saved login.
 
 ## Remaining work (left after stage 9)
 
