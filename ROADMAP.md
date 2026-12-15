@@ -123,7 +123,11 @@ the screen structure first. Act features are on the same list.
    student's phone approval), 함춘사 (연건) applications and 외박, which
    관악사 doesn't offer online.
 
-Later: clinic bookings, counseling requests, password change.
+Later: clinic bookings, counseling requests, password change, and the other
+feature-map services without a dedicated tool are reached through `snu web`
+(a signed-in browser the calling AI reads and drives; passwords are typed by
+the student). Dedicated tools are kept for frequent services; `snu doctor`
+reports which dedicated tools no longer match the school's screens.
 
 ## Remaining work (left after stage 9)
 

@@ -459,7 +459,7 @@ class LocalCDPBrowserAdapter:
     ) -> None:
         self.headless = headless
         self.keep_alive = keep_alive
-        self.tab_role = tab_role  # "ephemeral" | "reader" | "login"
+        self.tab_role = tab_role  # "ephemeral" | "reader" | "login" | "web" (snu web's own kept tab)
         self.require_existing_tab = require_existing_tab
         self._proc: subprocess.Popen[bytes] | None = None
         self._port: int | None = None
@@ -550,12 +550,11 @@ class LocalCDPBrowserAdapter:
             "headless": self.headless,
             "reader_target_id": prev.get("reader_target_id") or "",
             "login_target_id": prev.get("login_target_id") or "",
+            "web_target_id": prev.get("web_target_id") or "",
             "updated_at": int(time.time()),
         }
-        if self.tab_role == "reader" and self._target_id is not None:
-            rec["reader_target_id"] = self._target_id
-        elif self.tab_role == "login" and self._target_id is not None:
-            rec["login_target_id"] = self._target_id
+        if self.tab_role in ("reader", "login", "web") and self._target_id is not None:
+            rec[f"{self.tab_role}_target_id"] = self._target_id
         paths.write_private_json(self._session_file(), rec)
 
     def _try_reattach_saved(self, want_headless: bool) -> bool:
@@ -575,10 +574,8 @@ class LocalCDPBrowserAdapter:
             self._port = port
             self._attached_existing_browser = True
             self.headless = saved_headless
-            if self.tab_role == "reader":
-                self._target_id = saved.get("reader_target_id") or None
-            elif self.tab_role == "login":
-                self._target_id = saved.get("login_target_id") or None
+            if self.tab_role in ("reader", "login", "web"):
+                self._target_id = saved.get(f"{self.tab_role}_target_id") or None
             return True
         if not _is_our_browser_process(pid, prof):
             self._session_file().unlink(missing_ok=True)
@@ -712,6 +709,7 @@ class LocalCDPBrowserAdapter:
         reserved_ids = {
             saved.get("reader_target_id") or "",
             saved.get("login_target_id") or "",
+            saved.get("web_target_id") or "",
         } - {""}
 
         if self.tab_role == "ephemeral" and (self._attached_existing_browser or reserved_ids):
@@ -1133,11 +1131,9 @@ class LocalCDPBrowserAdapter:
         if port and tid:
             self._close_tab(port, tid)
         saved = self._read_session_record()
-        if self.tab_role == "login":
-            saved["login_target_id"] = ""
-        elif self.tab_role == "reader":
-            saved["reader_target_id"] = ""
-        if saved.get("reader_target_id") or saved.get("login_target_id"):
+        if self.tab_role in ("reader", "login", "web"):
+            saved[f"{self.tab_role}_target_id"] = ""
+        if saved.get("reader_target_id") or saved.get("login_target_id") or saved.get("web_target_id"):
             paths.write_private_json(self._session_file(), saved)
             self._target_id = None
         else:
@@ -1424,10 +1420,12 @@ def get_browser_adapter(
     *,
     tab_role: str = "ephemeral",
     require_existing_tab: bool = False,
+    server_profile: str | None = None,
 ) -> LocalCDPBrowserAdapter | ServerBrowserAdapter:
     backend = os.environ.get("SNU_BROWSER_BACKEND", "auto").strip().lower()
     if backend == "server-browser":
         return ServerBrowserAdapter(
+            profile=server_profile,
             keep_alive=keep_alive,
             tab_role=tab_role,
             require_existing_tab=require_existing_tab,
@@ -1445,6 +1443,7 @@ def get_browser_adapter(
     )
     if not has_gui and shutil.which("server-browser"):
         return ServerBrowserAdapter(
+            profile=server_profile,
             keep_alive=keep_alive,
             tab_role=tab_role,
             require_existing_tab=require_existing_tab,
