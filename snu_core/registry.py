@@ -112,9 +112,32 @@ TOOLS: list[ToolSpec] = [
         access_tier="full",
     ),
     ToolSpec(
+        name="auth_mobile_login",
+        summary="휴대폰 앱 승인으로 서울대 통합 로그인 시작 (비밀번호 없음)",
+        description=(
+            "학생의 Pass-Ni Smart Login 앱에 로그인 승인 요청을 보내고, 앱에서 골라야 할 번호를 돌려줍니다. "
+            "번호를 학생에게 알려 3분 안에 승인하게 한 뒤 `auth_save`를 부르면 승인을 기다렸다가 로그인을 저장합니다. "
+            "아이디는 학생에게 직접 물어보고, 한 번 주면 기억해서 다음부터는 생략할 수 있습니다."
+        ),
+        schema={
+            "type": "object",
+            "properties": {
+                "login_id": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "description": "서울대 통합 아이디 (생략하면 지난번 아이디)",
+                },
+            },
+            "additionalProperties": False,
+        },
+        handler=lambda a: auth.auth_mobile_login(a.get("login_id", "")),
+        read_only=False,
+        access_tier="full",
+    ),
+    ToolSpec(
         name="auth_save",
         summary="브라우저 로그인 세션 저장 및 검증",
-        description="열려 있는 브라우저에서 서울대 통합 로그인 완료 상태를 확인하고 서버 검증 후 세션을 저장합니다.",
+        description="열려 있는 브라우저에서 서울대 통합 로그인 완료 상태를 확인하고 서버 검증 후 세션을 저장합니다. `auth_mobile_login` 뒤에 부르면 휴대폰 승인을 최대 3분 기다립니다.",
         schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _a: auth.auth_save(),
         read_only=False,

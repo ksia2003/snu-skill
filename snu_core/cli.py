@@ -1540,9 +1540,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp_alog.add_argument("--url", default="")
     sp_alog.add_argument("--minutes", type=int, default=15)
     sp_alog.add_argument("--no-wait", action="store_true", help="창만 열고 즉시 반환 (`snu auth save`와 함께 사용)")
+    sp_alog.add_argument(
+        "--mobile", action="store_true",
+        help="휴대폰 Smart Login 앱 승인으로 로그인: 번호를 받아 앱에서 고른 뒤 `snu auth save` (비밀번호 없음)",
+    )
+    sp_alog.add_argument("--id", dest="login_id", default="", help="--mobile 에 쓸 서울대 통합 아이디 (한 번 주면 기억)")
     sp_alog.add_argument("--json", action="store_true")
 
+    def _fmt_mobile(x: dict[str, Any]) -> None:
+        if x.get("number"):
+            print(f"휴대폰 Smart Login 앱에서 번호 {x['number']} 을(를) 골라 승인해 줘 (3분 안에).")
+            print("승인했으면: snu auth save")
+        else:
+            print(x.get("message") or json.dumps(x, ensure_ascii=False))
+            if x.get("help"):
+                print(x["help"])
+
     def _cmd_alog(a: argparse.Namespace) -> int:
+        if a.mobile:
+            d = auth.auth_mobile_login(a.login_id)
+            return _emit(d, a.json, _fmt_mobile, exit_code=(0 if d.get("ok") else 1))
         d = auth.auth_login(
             target_url=a.url,
             user_id=a.user_id,

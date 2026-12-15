@@ -1,6 +1,6 @@
 # 마이스누 내 성적·졸업요건·학적·등록금·증명서·강의평가 (`snu mysnu`)
 
-본인 기록을 읽는 기능이라 서울대 통합 로그인 세션이 필요하다 (`snu auth login` 후 `snu auth save`). MCP/OpenAPI에서 읽기 도구는 `personal-read`와 `full` 모드에만 나오고 `public` 모드에서는 막힌다. 분납 신청, 증명서 발급 신청, 강의평가·강좌설문 제출은 `full` 모드에만 있고, 기본은 미리 보기라 `execute`/`--execute`를 줘야 실제로 보낸다.
+본인 기록을 읽는 기능이라 서울대 통합 로그인 세션이 필요하다 (`snu auth login --mobile`로 휴대폰 승인 또는 `snu auth login`, 그다음 `snu auth save`). MCP/OpenAPI에서 읽기 도구는 `personal-read`와 `full` 모드에만 나오고 `public` 모드에서는 막힌다. 분납 신청, 증명서 발급 신청, 강의평가·강좌설문 제출은 `full` 모드에만 있고, 기본은 미리 보기라 `execute`/`--execute`를 줘야 실제로 보낸다.
 
 | 작업 | CLI | MCP/OpenAPI 도구 |
 |---|---|---|

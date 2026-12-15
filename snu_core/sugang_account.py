@@ -99,7 +99,10 @@ def _wait_for_sugang(browser: Any, *, ticks: int = 25) -> str:
                 raise auth.AuthRequiredError(RELOGIN_MESSAGE)
             wait_fn(1.0)
             continue
-        if parsed.scheme == "https" and host == SUGANG_HOST and sso_ticks and parsed.path != _SSO_RELAY_PATH:
+        # The relay often finishes while the page is still opening, so the SSO hop is never seen here.
+        # Back on the site past the relay is enough: a session that isn't logged in is caught by
+        # the first page request (SessionExpired), and an SSO login prompt is caught above.
+        if parsed.scheme == "https" and host == SUGANG_HOST and parsed.path != _SSO_RELAY_PATH:
             return cur
         wait_fn(1.0)
     raise auth.AuthRequiredError(RELOGIN_MESSAGE)
@@ -329,11 +332,15 @@ def _image_ext(raw: bytes) -> str | None:
 
 LIST_KINDS: dict[str, dict[str, Any]] = {
     "interest": {"label": "관심강좌", "page": "/sugang/cc/cc210.action"},
-    "cart": {"label": "장바구니", "page": "/sugang/ca/ca510.action", "tt": "/sugang/ca/ca510ttajax.action"},
-    "precart": {"label": "예비장바구니", "page": "/sugang/ca/ca710.action", "tt": "/sugang/ca/ca710ttajax.action"},
+    "cart": {"label": "장바구니", "page": "/sugang/ca/ca510.action"},
+    "precart": {"label": "예비장바구니", "page": "/sugang/ca/ca710.action"},
     "registered": {"label": "수강신청내역", "page": "/sugang/ca/ca110.action"},
     "preregistered": {"label": "예비수강신청내역", "page": "/sugang/ca/ca210.action"},
 }
+# Every list page carries a hidden course-detail pane whose blank code reads "000.000 000" (seen live);
+# with that left out, a list page with no course code on it is an empty list.
+_PLACEHOLDER_CODE_RE = re.compile(r"^0{3}\.0{3}\b")
+_CODE_IN_VALUE_RE = re.compile(r'value="([A-Z0-9]{1,5}\.[0-9A-Z]{3,7}[A-Z]?)"')
 _CODE_IN_TEXT_RE = re.compile(r"[A-Z0-9]{1,5}\.[0-9A-Z]{3,7}[A-Z]?")
 
 
@@ -372,31 +379,22 @@ def sugang_my(kind: str = "cart", *, client: Any = None) -> dict[str, Any]:
 
     def _read() -> dict[str, Any]:
         out: dict[str, Any] = {"ok": True, "kind": k, "label": spec["label"]}
-        if spec.get("tt"):
-            data = c.json(spec["tt"], {"workType": "V"})
-            items = []
-            for r in data.get("LIST") or []:
-                if not isinstance(r, dict):
-                    continue
-                items.append({
-                    "course_code": str(r.get("sbjtCd") or "").strip(),
-                    "section": str(r.get("ltNo") or "").strip(),
-                    "title": str(r.get("sbjtNm") or "").strip(),
-                    "time_code": str(r.get("ltTimeForTT") or "").strip(),
-                })
-            out["courses"] = items
-            out["source"] = "시간표 비교 화면 자료"
-            if items:
-                return out
         html = c.page(spec["page"])
         rows = _parse_list_page(html)
         out["courses"] = rows
         out["source"] = "목록 화면"
         if not rows:
-            lines = _text_lines_with_codes(html)
+            lines = [ln for ln in _text_lines_with_codes(html) if not _PLACEHOLDER_CODE_RE.match(ln)]
+            for code in _CODE_IN_VALUE_RE.findall(html):  # codes kept only in form fields
+                if code not in lines:
+                    lines.append(code)
             if lines:
-                out["page_lines"] = lines
+                out["page_lines"] = lines[:60]
                 out["note"] = "목록 화면 구조를 알아보지 못해서, 과목번호가 있는 줄을 그대로 돌려줘."
+            elif 'class="course-info-list"' in html:
+                out["note"] = f"{spec['label']} 목록이 비어 있어."
+            else:
+                raise SessionExpired()  # not a list page at all (the logged-out site redirects instead)
         return out
 
     res = c.call(_read)
@@ -404,7 +402,10 @@ def sugang_my(kind: str = "cart", *, client: Any = None) -> dict[str, Any]:
     if getattr(c, "opened_new_session", False):
         res["session_note"] = DUP_LOGIN_NOTE
     res["verified"] = False
-    res["verified_note"] = "로그인한 목록 화면은 아직 실제 계정으로 확인하지 못한 구조로 읽어. 결과가 비면 사이트에서 직접 확인해 줘."
+    res["verified_note"] = (
+        "로그인과 빈 목록 화면은 실제 계정으로 확인했어. 강좌가 들어 있는 목록은 강좌 검색과 같은 화면 구조로 "
+        "읽는데 아직 실제로는 확인하지 못했어. 결과가 이상하면 사이트에서 직접 확인해 줘."
+    )
     return res
 
 

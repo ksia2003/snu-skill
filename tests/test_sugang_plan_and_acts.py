@@ -353,13 +353,50 @@ class ActTest(_TmpData):
 
 
 class MyListTest(_TmpData):
-    def test_cart_from_timetable_json(self):
-        c = FakeClient(answers=[{"LIST": [{"sbjtCd": "X100.001", "ltNo": "001", "sbjtNm": "가상수학", "ltTimeForTT": "x"}]}])
+    def test_cart_read_from_its_list_page(self):
+        # The cart page calls no separate timetable endpoint (seen live). A cart with courses hasn't
+        # been seen yet; it is assumed to use the catalog search markup its empty page carries.
+        html = """<div class="course-info-list"><div class="course-info-item"><div class="left">
+          <input type="hidden" name="sbjtNm" value="가상수학" /><input type="hidden" name="sbjtCd" value="X100.001" />
+          <input type="hidden" name="ltNo" value="001" /></div>
+          <div><div class="course-name">[학사] [전필] <strong>가상수학</strong></div>
+          <ul class="course-info"><li class="txt"><span>교수A</span><span>가상학과</span><span>X100.001(001)</span></li>
+          <li class="txt"><span>수강신청인원/정원(재학생) <em>0/70 (70)</em></span><span>학점 <em>3</em></span></li></ul></div>
+        </div></div>"""
+        c = FakeClient(answers=[html])
         r = sugang_account.sugang_my("cart", client=c)
         self.assertEqual(r["count"], 1)
-        self.assertEqual(r["courses"][0]["title"], "가상수학")
-        self.assertEqual(c.sent[0], ("/sugang/ca/ca510ttajax.action", {"workType": "V"}))
+        self.assertEqual((r["courses"][0]["course_code"], r["courses"][0]["title"]), ("X100.001", "가상수학"))
+        self.assertEqual(c.sent, [("/sugang/ca/ca510.action", None)])
         self.assertIn("session_note", r)
+
+    def test_empty_list_page_is_empty_not_unrecognized(self):
+        # the three empty shapes seen live, each with the detail pane's "000.000 000" placeholder
+        pane = '<ul class="cd-info"><li id="sbjtCd-ltNo">000.000 000</li></ul>'
+        pages = {
+            "cart": '<form name="CA510"><div class="course-info-list"> </div></form>',
+            "interest": '<div class="course-info-list"><div class="no-con">아직 저장된 관심강좌가 없습니다.</div>'
+                        '<div class="course-fab"><button>장바구니 담기</button></div></div>',
+            "registered": '<div class="course-info-list"><!-- <div class="no-con">수강신청 내역이 없습니다.</div> --></div>',
+        }
+        labels = {"cart": "장바구니", "interest": "관심강좌", "registered": "수강신청내역"}
+        for kind, html in pages.items():
+            r = sugang_account.sugang_my(kind, client=FakeClient(answers=[html + pane]))
+            self.assertEqual((r["count"], r["courses"]), (0, []), kind)
+            self.assertNotIn("page_lines", r)
+            self.assertEqual(r["note"], f"{labels[kind]} 목록이 비어 있어.")
+
+    def test_codes_only_in_form_fields_are_not_called_empty(self):
+        html = ('<div class="course-info-list"><li><input type="hidden" name="sbjtCd" value="X100.001">가상수학</li></div>'
+                '<input type="hidden" name="sbjtCd" id="layer_sbjtCd"/>')
+        r = sugang_account.sugang_my("cart", client=FakeClient(answers=[html]))
+        self.assertEqual(r["page_lines"], ["X100.001"])
+        self.assertNotIn("비어", r["note"])
+
+    def test_page_without_a_list_is_not_an_empty_list(self):
+        c = FakeClient(answers=["<html><body>로그인이 필요합니다</body></html>"])
+        with self.assertRaises(sugang_account.SessionExpired):
+            sugang_account.sugang_my("cart", client=c)
 
     def test_registered_page_fallback_lines(self):
         html = "<html><script>var a='X999.999';</script><table><tr><td>X100.001</td><td>001</td><td>가상수학</td></tr></table></html>"
@@ -393,11 +430,11 @@ class ClientTest(_TmpData):
             return [{"domain": "sugang.snu.ac.kr", "name": "JSESSIONID", "value": f"s{len(established)}", "path": "/"},
                     {"domain": "other.example", "name": "x", "value": "y"}]
 
-        ok = (200, "application/json", b'{"LIST": []}', "https://sugang.snu.ac.kr/sugang/ca/ca510ttajax.action")
+        ok = (200, "application/json", b'{"LIST": []}', "https://sugang.snu.ac.kr/sugang/ca/ca501ajax.action")
         to_main = (200, "text/html", b"<html></html>", "https://sugang.snu.ac.kr/sugang/co/co010.action")
         answers = [to_main, ok]
         c = sugang_account.SugangClient(establish=establish, transport=self._transport(answers, seen))
-        data = c.call(lambda: c.json("/sugang/ca/ca510ttajax.action", {"workType": "V"}))
+        data = c.call(lambda: c.json("/sugang/ca/ca501ajax.action", {"workType": "V"}))
         self.assertEqual(data, {"LIST": []})
         self.assertEqual(len(established), 2)  # first session ended -> reopened once
         self.assertEqual(seen[-1][2], {"JSESSIONID": "s2", "enter": "Y"})
@@ -407,7 +444,7 @@ class ClientTest(_TmpData):
             self.assertEqual(stat.S_IMODE(sugang_account.state_file().stat().st_mode), 0o600)
         # A new client reuses the cached session without a browser.
         c2 = sugang_account.SugangClient(establish=establish, transport=self._transport([ok], seen))
-        c2.call(lambda: c2.json("/sugang/ca/ca510ttajax.action", {"workType": "V"}))
+        c2.call(lambda: c2.json("/sugang/ca/ca501ajax.action", {"workType": "V"}))
         self.assertEqual(len(established), 2)
         self.assertFalse(c2.opened_new_session)
         # A new SSO login makes the cache stale.
@@ -416,7 +453,7 @@ class ClientTest(_TmpData):
             {"cookies": [{"domain": "nsso.snu.ac.kr", "name": "JSESSIONID", "value": "sso2", "path": "/"}]},
         )
         c3 = sugang_account.SugangClient(establish=establish, transport=self._transport([ok], seen))
-        c3.call(lambda: c3.json("/sugang/ca/ca510ttajax.action", {"workType": "V"}))
+        c3.call(lambda: c3.json("/sugang/ca/ca501ajax.action", {"workType": "V"}))
         self.assertEqual(len(established), 3)
 
     def test_logged_out_twice_asks_for_login_and_image_check(self):
@@ -456,6 +493,11 @@ class ClientTest(_TmpData):
                          "https://sugang.snu.ac.kr/sugang/co/co010.action"])
             )
             self.assertEqual(url, "https://sugang.snu.ac.kr/sugang/co/co010.action")
+            # The relay finished while the page was opening (seen live): already back on the site.
+            self.assertEqual(
+                sugang_account._wait_for_sugang(Browser(["https://sugang.snu.ac.kr/sugang/co/co010.action"]), ticks=3),
+                "https://sugang.snu.ac.kr/sugang/co/co010.action",
+            )
             # Still on the site's own relay page: not logged in yet.
             with self.assertRaises(auth.AuthRequiredError):
                 sugang_account._wait_for_sugang(Browser(["https://sugang.snu.ac.kr/SSOService.do"]), ticks=3)

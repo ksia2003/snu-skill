@@ -761,12 +761,181 @@ def auth_login(
             browser.close()
 
 
+# ---------------------------------------------------------------------------
+# Mobile-approval login (Pass-Ni Smart Login): the tool starts it, the student approves on the phone
+# ---------------------------------------------------------------------------
+
+# mySNU's SSO entry goes straight to the SSO login page when logged out (the library entry stops at
+# its own login screen first).
+MOBILE_LOGIN_ENTRY_URL = "https://my.snu.ac.kr/SSOService.do"
+_MOBILE_LOGIN_HOST = "nsso.snu.ac.kr"
+_MOBILE_LOGIN_PATH = "/sso/usr/snu/mfa/login/view"
+MOBILE_PUSH_SEC = 180  # the page's own countdown (3 minutes)
+MOBILE_REGISTER_HELP = (
+    "모바일 인증을 처음 쓰려면 휴대폰에 Pass-Ni Smart Login 앱을 설치하고, 서울대 통합 로그인 화면의 "
+    "'모바일 인증 신규 등록'에서 본인 인증 후 한 번 등록해야 해 (학생이 직접)."
+)
+
+# Runs on the SSO login page: types the id and presses the page's own "모바일 인증 요청". The page
+# reports errors with alert(), which would block a headless browser, so alerts are kept in
+# window.__snuAlerts for the caller (and for the approval wait) instead.
+_PUSH_START_JS = """(function(id){
+  window.__snuAlerts = [];
+  window.alert = function(m){ window.__snuAlerts.push(String(m)); };
+  var f = document.getElementById('push_login_id');
+  if (!f || typeof idTokenCreateApp !== 'function') { return JSON.stringify({state: 'no_form'}); }
+  f.value = id;
+  var err = '';
+  try { idTokenCreateApp(); } catch (e) { err = String(e).slice(0, 200); }
+  var n = document.getElementById('crtfc_no');
+  return JSON.stringify({state: 'sent', number: n ? (n.textContent || '').trim() : '', alerts: window.__snuAlerts, error: err});
+})(%s)"""
+_ALERTS_JS = "JSON.stringify(window.__snuAlerts || [])"
+
+
+def _mobile_state_file() -> Path:
+    return paths.get_data_dir() / "mobile_login.json"
+
+
+def _valid_login_id(login_id: Any) -> str:
+    uid = str(login_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{2,40}", uid):
+        raise security.InputValidationError("서울대 통합 아이디 형식이 이상해 (영문·숫자·._- 2~40자).")
+    return uid
+
+
+def _json_value(raw: Any) -> Any:
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return None
+    return raw
+
+
+def _on_mobile_login_page(url: str) -> bool:
+    p = urllib.parse.urlparse(url or "")
+    return p.scheme == "https" and (p.hostname or "").lower() == _MOBILE_LOGIN_HOST and p.path == _MOBILE_LOGIN_PATH
+
+
+def auth_mobile_login(login_id: str = "", *, wait_fn: Any = None) -> dict[str, Any]:
+    """Ask SNU SSO to push a login approval to the student's Smart Login app (no password).
+
+    Returns the number the student picks in the app. The page stays open in the login browser and
+    finishes the login itself once approved; `auth_save` then waits for that and stores the session.
+    The id is remembered in the private data directory, so later calls may leave it out.
+    """
+    with paths.browser_operation_lock():
+        state = paths.read_private_json(_mobile_state_file()) or {}
+        remembered = str(state.get("login_id") or "")
+        uid = str(login_id or "").strip() or remembered
+        if not uid:
+            raise security.InputValidationError("서울대 통합 아이디를 줘 (학생에게 직접 물어봐야 해). 한 번 주면 기억해.")
+        uid = _valid_login_id(uid)
+        # Any earlier request is over once a new one starts, whatever its outcome.
+        paths.write_private_json(_mobile_state_file(), {"login_id": remembered})
+        browser = get_browser_adapter(headless=True, keep_alive=True, tab_role="login")
+        try:
+            if hasattr(browser, "stop_interactive_view"):
+                browser.stop_interactive_view()
+            wait = wait_fn or getattr(browser, "wait", time.sleep)
+            browser.open_url(MOBILE_LOGIN_ENTRY_URL, wait_sec=3.0)
+            for _ in range(15):
+                cur = browser.get_url() or ""
+                host = (urllib.parse.urlparse(cur).hostname or "").lower()
+                if _on_mobile_login_page(cur):
+                    break
+                if host == "my.snu.ac.kr" and urllib.parse.urlparse(cur).path.startswith("/p/"):
+                    # SSO doesn't tell us which id is signed in, so only the id that signed in here
+                    # last time counts as "this student".
+                    if remembered and uid.lower() == remembered.lower():
+                        return {
+                            "ok": True,
+                            "status": "already_logged_in",
+                            "message": "이미 서울대 통합 로그인이 돼 있어. `auth_save`(snu auth save)로 저장만 하면 돼.",
+                        }
+                    return {
+                        "ok": False,
+                        "status": "logged_in_unknown_account",
+                        "message": (
+                            "로그인 브라우저에 이미 서울대 통합 로그인이 있는데, 어느 계정인지 확인할 수 없어 "
+                            f"({'지난번에 쓴 아이디와 달라' if remembered else '이 도구로 로그인한 기록이 없어'}). "
+                            "그 로그인이 이 학생 것이면 `auth_save`(snu auth save)로 저장하고, 다른 계정이면 "
+                            "마이스누에서 로그아웃한 뒤 다시 요청해 줘."
+                        ),
+                    }
+                wait(1.0)
+            else:
+                raise RuntimeError("서울대 통합 로그인 화면이 열리지 않았어. 잠시 뒤에 다시 해 줘.")
+            res = _json_value(browser.eval_js(_PUSH_START_JS % json.dumps(uid), mutating=True)) or {}
+            if not isinstance(res, dict) or res.get("state") != "sent":
+                raise RuntimeError("서울대 통합 로그인 화면의 모바일 인증 칸을 찾지 못했어. 화면 구조가 바뀌었을 수 있어.")
+            number = str(res.get("number") or "").strip()
+            alerts = [str(a) for a in (res.get("alerts") or [])]
+            if alerts or res.get("error") or not re.fullmatch(r"\d{1,4}", number):
+                return {
+                    "ok": False,
+                    "status": "rejected",
+                    "message": alerts[-1] if alerts else (res.get("error") or "모바일 인증 요청이 거절됐어."),
+                    "help": MOBILE_REGISTER_HELP,
+                }
+            started = int(time.time())
+            paths.write_private_json(
+                _mobile_state_file(), {"login_id": uid, "started_at": started, "pending_until": started + MOBILE_PUSH_SEC}
+            )
+        finally:
+            browser.close()
+    return {
+        "ok": True,
+        "status": "waiting_for_phone",
+        "number": number,
+        "expires_in_sec": MOBILE_PUSH_SEC,
+        "message": (
+            f"학생 휴대폰의 Pass-Ni Smart Login 앱에 승인 요청을 보냈어. 앱에서 번호 {number}을(를) 고르고 "
+            "승인해 달라고 해 (3분 안에). 그다음 `auth_save`(snu auth save)를 부르면 승인을 기다렸다가 로그인을 저장해."
+        ),
+    }
+
+
+def _wait_mobile_approval(browser: Any, *, until: float, sleep_fn: Any = None) -> None:
+    """Wait while the login page is still waiting for the phone; raise if it expired or failed."""
+    sleep = sleep_fn or getattr(browser, "wait", time.sleep)
+    while True:
+        cur = browser.get_url() or ""
+        host = (urllib.parse.urlparse(cur).hostname or "").lower()
+        if _on_mobile_login_page(cur):
+            alerts = _json_value(browser.eval_js(_ALERTS_JS))
+            if isinstance(alerts, list) and alerts:
+                raise AuthRequiredError(
+                    f"모바일 인증이 끝나지 않았어: {str(alerts[-1])[:200]} `snu auth login --mobile`로 다시 요청해 줘."
+                )
+        elif not (host == _MOBILE_LOGIN_HOST or host.endswith("." + _MOBILE_LOGIN_HOST)):
+            sleep(2.0)  # let the landing page finish its own redirects
+            return
+        if time.time() > until:
+            raise AuthRequiredError(
+                "3분 안에 휴대폰 승인이 확인되지 않았어. `snu auth login --mobile`로 새 번호를 받아 다시 해 줘."
+            )
+        sleep(2.0)
+
+
 def auth_save() -> dict[str, Any]:
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=True, tab_role="login")
         try:
             if hasattr(browser, "stop_interactive_view"):
                 browser.stop_interactive_view()
+            mobile = paths.read_private_json(_mobile_state_file()) or {}
+            pending_until = int(mobile.get("pending_until") or 0)
+            if pending_until and time.time() <= pending_until:
+                try:
+                    # the page's own countdown is 3 minutes; a few seconds more covers its final check
+                    _wait_mobile_approval(browser, until=pending_until + 10)
+                except AuthRequiredError:
+                    paths.write_private_json(_mobile_state_file(), {"login_id": mobile.get("login_id") or ""})
+                    raise
+            if pending_until:
+                paths.write_private_json(_mobile_state_file(), {"login_id": mobile.get("login_id") or ""})
             token = _extract_jwt_from_adapter(browser)
             verified = verify_candidate_user_jwt(token) if token else None
             if verified is not None and token is not None:

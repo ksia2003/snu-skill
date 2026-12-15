@@ -35,11 +35,11 @@
 
 ## 4. 수강신청 실행 (`my`, `act`)
 
-- **로그인**: `snu auth login`으로 저장한 통합 로그인(SSO)으로 수강신청 사이트 세션을 한 번 열고, 수강신청 사이트 쿠키만 `sugang_state.json`(`0600`)에 저장해 다시 쓴다. 세션이 끝나면 한 번 다시 열고, 그래도 안 되면 `[재로그인 필요]`로 끝난다. 수강신청 사이트는 한 계정에 한 세션만 허락하므로, 이 도구가 세션을 열면 다른 브라우저에 열린 수강신청 화면은 로그아웃된다(응답의 `session_note`).
+- **로그인**: `snu auth login --mobile`(휴대폰 승인) 또는 `snu auth login` 뒤 `snu auth save`로 저장한 통합 로그인(SSO)으로 수강신청 사이트 세션을 한 번 열고, 수강신청 사이트 쿠키만 `sugang_state.json`(`0600`)에 저장해 다시 쓴다. 세션이 끝나면 한 번 다시 열고, 그래도 안 되면 `[재로그인 필요]`로 끝난다. 수강신청 사이트는 한 계정에 한 세션만 허락하므로, 이 도구가 세션을 열면 다른 브라우저에 열린 수강신청 화면은 로그아웃된다(응답의 `session_note`).
 - **동작**: `interest_add`/`interest_remove`(관심강좌), `cart_add`/`cart_remove`(장바구니), `precart_add`/`precart_remove`(예비 장바구니), `register`/`cancel`(수강신청·취소), `preregister`/`precancel`(예비수강신청·취소).
 - **미리 보기가 기본**: `--execute` 없이 부르면 아무것도 보내지 않고, 보낼 주소와 양식(`would_send`)과 강좌 정보·경고만 돌려준다(`status: preview`, `sent: false`). 로그인도 필요 없다.
 - **보안숫자**: 수강신청·취소와 예비수강신청은 사이트가 사람에게 보여 주는 보안숫자를 요구한다. 이 도구는 숫자를 읽거나 우회하지 않는다. `--execute`만 주면 보안숫자 그림을 `downloads/`(`0600`)에 저장하고 `status: needs_security_code`와 그림 경로(MCP에서는 그림 자체)를 돌려준다. 사람이 읽은 숫자를 `--code`로 다시 부르면 그때 보낸다. 그 사이 세션이 바뀌면 새 그림을 다시 준다.
 - **재수강 확인**: 사이트가 재이수 과목이라고 확인을 물으면 `status: needs_retake_confirmation`으로 멈춘다. `--confirm-retake`로 다시 부르면 동의하고 보낸다.
 - **결과**: `done`(사이트가 받아들임), `refused`(사이트의 거절 문구를 `message`로 그대로), `taken_over`(다른 곳에서 수강신청 사이트에 로그인해 이 세션이 끊김).
-- **확인 안 된 부분**: 담기와 수강신청 요청 모양은 사이트 스크립트에서 확인했다. 빼기(`*_remove`, `precancel`)의 요청 모양과 `my`의 신청 내역 화면 구조는 로그인한 화면을 직접 못 봐서 사이트 스크립트로 추정했고, 응답에 `request_verified: false` / `verified: false`로 표시된다. 수강신청 기간 밖에는 사이트가 거절한다.
+- **확인 안 된 부분**: 담기와 수강신청 요청 모양은 사이트 스크립트에서 확인했다. 빼기(`*_remove`, `precancel`)의 요청 모양은 사이트 스크립트로 추정했다. `my`의 다섯 목록은 실제 계정으로 로그인해 빈 목록까지 확인했고, 강좌가 들어 있는 목록은 강좌 검색과 같은 화면 구조로 가정해 읽는다(과목번호가 보이는데 해석하지 못하면 그 줄을 그대로 돌려준다). 추정한 부분은 응답에 `request_verified: false` / `verified: false`로 표시된다. 수강신청 기간 밖에는 사이트가 거절한다.
 - **권한**: `sugang_act`는 `full` 모드에서만, `sugang_my`·`sugang_history_check`는 `personal-read` 이상에서만 노출된다. `public` 모드에서 부르면 도구가 없다는 오류가 난다.
