@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **Docs: web AI apps are not supported**: README and SKILL.md no longer offer the skill to web AI apps (Gemini app/web, ChatGPT, claude.ai). Their skill sandboxes cannot reach SNU sites, so the skill works only when installed on the student's own computer and used from an AI running there; SKILL.md tells an AI that finds itself in such an app to say so plainly instead of proposing a server.
+
 ## [1.2.1] - 2026-12-15
 
 ### Changed

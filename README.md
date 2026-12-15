@@ -1,10 +1,12 @@
-# `snu-skill` — 서울대학교(SNU) 범용 AI 스킬 & 웹 커넥터
+# `snu-skill` — 서울대학교(SNU) 범용 AI 스킬
 
-서울대학교 구성원이 **터미널형 AI(Claude Code, Codex, Gemini CLI, Antigravity 등)**, **데스크톱 AI(Claude Desktop, Cursor)**, 그리고 **웹사이트 AI(ChatGPT Custom GPT Actions, 원격 MCP 커넥터)** 어디서든 똑같이 설치·연결해 서울대 서비스를 조작하고 논문·전자책을 바로 받아 읽을 수 있게 만든 개인용 도구입니다.
+서울대학교 구성원이 **자기 컴퓨터에서 도는 AI** — 터미널형 AI(Claude Code, Codex, Gemini CLI, Antigravity 등)나 데스크톱 AI(Claude Desktop, Cursor) — 에 설치해 서울대 서비스를 조작하고 논문·전자책을 바로 받아 읽을 수 있게 만든 개인용 도구입니다.
+
+> **웹 AI 앱에서는 쓸 수 없습니다.** Gemini 앱·웹, ChatGPT, claude.ai 같은 웹 AI에 스킬 파일만 올려서는 동작하지 않습니다. 이 스킬은 서울대 사이트에 직접 접속하는 프로그램인데, 웹 AI의 스킬 실행 환경은 외부 사이트 접속을 막습니다. 반드시 본인 컴퓨터에 설치하고, 그 컴퓨터에서 도는 AI로 써야 합니다.
 
 - **필수 외부 파이썬 패키지 0개**: Python 3.10 이상 표준 라이브러리와 본인 컴퓨터의 일반 브라우저(Chrome / Edge / Brave / Chromium)만으로 맥·윈도우·리눅스에서 바로 동작합니다.
   *(PDF 고화질 이미지 변환·텍스트 추출은 Linux/macOS의 `Poppler`(`pdftoppm`/`pdftotext`)가 있으면 자동 사용하며, 없는 윈도우·맥 환경에서는 저장소 폴더에서 `pip install ".[pdf]"` 또는 `pip install "snu-skill[pdf]"` 한 줄로 활성화됩니다.)*
-- **개인정보 완전 격리**: 로그인 쿠키·토큰·내려받은 문서는 이 저장소 폴더 안이 아니라 운영체제 표준 개인 데이터 폴더(`~/.local/share/snu`, `~/Library/Application Support/snu`, `%LOCALAPPDATA%\snu`)에 격리 저장되며, 원격 커넥터에서는 인증 파일 접근과 임의 로컬 경로 쓰기가 원천 차단됩니다.
+- **개인정보 완전 격리**: 로그인 쿠키·토큰·내려받은 문서는 이 저장소 폴더 안이 아니라 운영체제 표준 개인 데이터 폴더(`~/.local/share/snu`, `~/Library/Application Support/snu`, `%LOCALAPPDATA%\snu`)에 격리 저장되며.
 
 ## 1. 빠른 설치
 
@@ -18,23 +20,6 @@ python3 install.py          # Windows는: python install.py
 
 - 현재 컴퓨터에 있는 AI 도구 폴더(`~/.claude/skills/snu`, `~/.agents/skills/snu`, `~/.codex/skills/snu`, `~/.gemini/skills/snu`, `~/.gemini/config/skills/snu`, `~/.cursor/mcp.json`)를 감지해 기존 링크·폴더·설정을 덮어쓰지 않고 안전하게 연결합니다(기존 항목 교체 시에만 `--force` 사용).
 - Claude Desktop 등록: `python3 install.py --target claude-desktop`
-
-### B. 웹사이트 AI 플러그인 / 원격 커넥터 연결
-
-```bash
-# 1. 보안 연결 토큰 확인 (타인 공유 금지)
-python3 scripts/snu serve --show-token
-
-# 2. 원격 MCP(/mcp) + OpenAPI 3.1(/openapi.json) 서버 실행
-python3 scripts/snu serve --port 8765 --public-url https://내-터널-주소.example.com
-```
-
-- **권한 모드 분리 (`--access-mode`)**:
-  - `--access-mode public`: 비로그인 공개 도서관·eTL 공개강좌·학사일정·공지·학식·수강편람·실시간 여석 조회만 노출 (개인 대출·계정 정보, 문서 다운로드·계정 상태 변경 및 임의 로컬 파일 쓰기 차단)
-  - `--access-mode personal-read` (또는 `--read-only`): 본인 전용 대출 조회 및 원문 열람만 허용 (예약·연장·취소 차단)
-  - `--access-mode full` (기본값): 본인 전용 전체 기능
-- **ChatGPT Custom GPT Actions**: 스키마 URL에 `https://내-터널-주소.example.com/openapi.json`, 인증은 `API Key (Bearer)` 선택 후 토큰 입력
-- **원격 MCP 클라이언트 (`/mcp`)**: `Authorization: Bearer <토큰>` 헤더 사용 (자세한 안내: [references/connectors.md](references/connectors.md))
 
 ## 2. 서울대 통합 로그인 & eTL 토큰 설정 (최초 1회)
 
@@ -116,7 +101,7 @@ python3 -m unittest discover -s tests -v
 
 ## 5. Quick Start (English)
 
-`snu-skill` is a zero-dependency (`Python >= 3.10` standard library only) Seoul National University CLI skill, local `stdio` MCP server, and remote Web AI Connector (Streamable HTTP MCP `/mcp` + OpenAPI 3.1 `/openapi.json`). All session cookies, tokens, and downloaded documents are isolated outside the repository in OS-native private user data directories (`~/.local/share/snu`, `~/Library/Application Support/snu`, `%LOCALAPPDATA%\snu`).
+`snu-skill` is a zero-dependency (`Python >= 3.10` standard library only) Seoul National University CLI skill and local `stdio` MCP server for AIs that run on your own computer. **It does not work in web AI apps** (Gemini app/web, ChatGPT, claude.ai): their skill sandboxes block the SNU sites it has to reach, so install it on your computer and use it from an AI running there. All session cookies, tokens, and downloaded documents are isolated outside the repository in OS-native private user data directories (`~/.local/share/snu`, `~/Library/Application Support/snu`, `%LOCALAPPDATA%\snu`).
 
 ### Install & Authenticate
 
@@ -130,7 +115,7 @@ python3 scripts/snu auth login         # Or sign in via your local Chrome/Edge b
 python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr personal access token
 ```
 
-### Core Modules (156 Unified CLI / MCP / OpenAPI Tools)
+### Core Modules (156 Unified CLI / MCP Tools)
 - **`snu library`**: Search SNU Central Library books, ebooks, articles, theses, course reserves, and Korean ebook platforms (`Bookcube`, `Yes24`, `Kyobo`); check live branch hours, loan status, renewals, holds, PDF downloads, TOC/keyword search (`pdf-toc`), page rendering (`pdf-view`), and web-reader batch capture (`web-view`).
 - **`snu etl`**: Browse public New eTL notices / SNUON / e-Class courses (`public`), or manage your enrolled courses (`courses`), upcoming assignment & quiz deadlines (`upcoming`, `assignments`), announcements (`notices`), weekly lecture materials (`materials`), downloads (`download`), and slide viewing (`view`).
 - **`snu portal`** *(no login required)*: Query the official SNU Academic Calendar (`calendar`), unified campus/mySNU/registration notices (`notices`), and daily menus/hours across all 14 campus cafeterias (`dining`).
@@ -140,11 +125,5 @@ python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr pe
 - **`snu library seat`**: Live seat counts, seat and study-room booking, cancel, return, extend and move.
 - **`snu sugang`** *(no login required for catalog/seats)*: Search SNU Course Catalog (`search`), inspect full syllabi, grading weights, AI policies, weekly schedules, and linked Central Library textbooks (`syllabus`), check real-time seat/quota/cart competition (`seats`), download/view attached syllabus files (`download`, `view`), list sub-majors (`majors`, `search --major`), check a timetable for clashes, credit totals, full sections and prerequisites (`plan`), check past courses and retake eligibility (`history`, login), list your interest courses, cart and registrations (`my`, login), and add/remove interest courses and cart items or register/drop (`act`, full mode; preview by default, the security digits are typed by a person).
 
-### Connect Desktop & Website AIs
+### Connect Desktop AIs
 - **Claude Desktop / Cursor (`stdio` MCP)**: `python3 install.py --target claude-desktop` (or `--target cursor`)
-- **ChatGPT Actions / Remote MCP (`snu serve`)**:
-  ```bash
-  python3 scripts/snu serve --show-token
-  python3 scripts/snu serve --port 8765 --access-mode personal-read --public-url https://your-tunnel.example.com
-  ```
-  - Access modes: `public` (38 unauthenticated read-only tools; blocks personal account data, document downloads, mutations, and arbitrary local file writes), `personal-read` (108 read/download/view tools), `full` (all 156 tools). See [references/connectors.md](references/connectors.md) for details.

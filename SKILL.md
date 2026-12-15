@@ -33,11 +33,10 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 이 스킬은 서울대 사이트에 직접 접속하는 명령을 돌려야 한다. 쓰기 전에 지금 환경이 어느 쪽인지 본다.
 
 - **명령을 돌릴 수 있고 인터넷이 된다** (Claude Code, Codex 같은 터미널 AI, 학생 컴퓨터): 그대로 쓴다.
-- **도구 목록에 `auth_status`, `web_open` 같은 snu 도구가 보인다** (로컬 MCP 또는 원격 MCP 연결): 명령 대신 그 도구를 쓴다.
-- **둘 다 아니다** (웹사이트 AI에 이 설명서만 올라온 경우, 인터넷이 막힌 샌드박스): 직접 할 수 없다고 솔직히 말하고, 학생에게 다음 중 하나를 안내한다.
+- **도구 목록에 `auth_status`, `web_open` 같은 snu 도구가 보인다** (로컬 MCP 연결): 명령 대신 그 도구를 쓴다.
+- **둘 다 아니다** (Gemini 앱·웹, ChatGPT, claude.ai 같은 웹 AI에 이 설명서만 올라온 경우, 인터넷이 막힌 샌드박스): 여기서는 이 스킬을 쓸 수 없다고 솔직히 말한다. 웹 AI 앱에서 쓰는 방법은 없고, 서버를 대신 차려 주겠다고 제안하지도 않는다. 학생 본인 컴퓨터에서 쓰려면 다음 중 하나를 안내한다.
   1. 컴퓨터에서 Claude Code·Codex 같은 AI를 쓴다면: 스킬 폴더에서 `python3 install.py` (윈도우는 `python install.py`). 그 AI에서 바로 쓸 수 있다.
   2. Claude 데스크톱 앱을 쓴다면: `python3 install.py --target claude-desktop` 후 앱을 다시 켠다.
-  3. 웹사이트 AI(claude.ai, ChatGPT)만 쓴다면: 학생 컴퓨터에서 `python3 scripts/snu serve --show-token`으로 서버를 켜고, 인터넷 주소(터널)를 그 AI의 커넥터 설정에 넣는다(`references/connectors.md`). 컴퓨터가 켜져 있어야 한다.
   처음 쓸 때 로그인은 `snu auth login --mobile --id <통합아이디>` → 폰 앱에서 번호 승인 → `snu auth save`.
 
 ## 1. 서울대 통합 로그인 (`snu auth`)
@@ -307,5 +306,5 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 - 캠퍼스 셔틀 시간표·건물 찾기 안내: [references/campus.md](references/campus.md)
 - 마이스누 내 성적·졸업요건·학적 안내: [references/mysnu.md](references/mysnu.md)
 - 수강편람 강좌·강의계획서·실시간 여석·도서관 교재 연동, 시간표 확인, 수강신청 실행 안내: [references/sugang.md](references/sugang.md)
-- 웹사이트 AI 플러그인/커넥터(`snu serve`) 및 로컬 MCP(`snu mcp`): [references/connectors.md](references/connectors.md)
+- 로컬 MCP(`snu mcp`, Claude Desktop·Cursor) 연결: [references/connectors.md](references/connectors.md)
 - 차기 서울대 서비스 모듈 확장 규약: [references/extending.md](references/extending.md)
