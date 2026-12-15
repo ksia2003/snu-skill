@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import auth, clock, library, paths, security
+from . import shine_forms as sf
 from .mysnu import _client, _date, _first, _int, _rows, _s
 
 PGM_ISSUE = "S160109"
@@ -41,10 +42,25 @@ PURPOSES = {
     "A017800029": "기타",
 }
 # Year choice a certificate needs (optVal key, SHINE endpoint that lists the choices)
-_YEAR_OPTIONS = {"22": ("optVal4", "/cer/ctis/ctis/findCerteStuInfo.action")}
-# Certificates whose SHINE flow has an extra confirmation screen this tool does not drive yet
+_YEAR_OPTIONS = {
+    "22": ("optVal4", "/cer/ctis/ctis/findCerteStuInfo.action"),
+    "65": ("optVal16", "/cer/ctis/ctis/findCerteStuInfo6.action"),
+}
+# 교육비납입증명서 (연말정산용): issued only in the NTS year-end tax window the school sets, and the
+# school screen makes the student acknowledge a notice first (PaidCfmDocPop.html).
+TAX_CERT = "65"
+_TAX_PERIOD_PATH = "/cer/ctis/ctis/findCerteStuInfo7.action"
+TAX_NOTICE = {
+    "id": "paid_doc_notice",
+    "text": (
+        "[안내문] 소득세법 개정으로 연말정산 교육비 공제 시 직계비속 등(학생)이 한국장학재단에서 학자금대출하여 "
+        "납부한 교육비는 부모의 교육비 공제 대상에서 제외됩니다. 과다세액공제를 받은 경우 향후 가산세가 추징될 수 "
+        "있으니 유의하시기 바랍니다. 위 사항을 숙지하였습니다."
+    ),
+    "required": True,
+}
+# Certificates whose SHINE flow this tool does not drive
 _NOT_DRIVEN = {
-    "65": "교육비납입증명서(연말정산용)는 학교 화면에서 추가 확인 창을 거쳐야 해서 아직 이 도구로 신청하지 않아. 마이스누 > 증명서 > 전자증명서 발급에서 신청해.",
     "64": "교원자격증 증명서는 학교 화면에서 SNU 비밀번호를 한 번 더 입력해야 해서 이 도구로 신청하지 않아 (비밀번호는 다루지 않아). 마이스누 > 증명서 > 전자증명서 발급에서 신청해.",
 }
 _OPT_KEY = re.compile(r"^optVal(1[0-6]|[1-9]|68)$")
@@ -170,6 +186,20 @@ def _year_choices(c: Any, ds: dict[str, Any], cert: str) -> list[dict[str, str]]
     return [{"value": _s(r.get("yearCd")), "name": _s(r.get("yearCdNm") or r.get("korNm"))} for r in rows if _s(r.get("yearCd"))]
 
 
+def _tax_period(c: Any, ds: dict[str, Any]) -> dict[str, Any]:
+    """The 교육비납입증명서 issue window, as the school screen checks it before sending."""
+    body = dict(ds, persNo=ds.get("gubun"))
+    rows = next((v for v in c.call(_TAX_PERIOD_PATH, {"SNU": body}, PGM_ISSUE).values() if isinstance(v, list)), []) or []
+    if not rows or not isinstance(rows[0], dict):
+        return {"open": False}
+    r = rows[0]
+    fr, to, today = _s(r.get("recvFrDt")), _s(r.get("recvToDt")), _s(r.get("sysDt"))
+    out: dict[str, Any] = {"open": _s(r.get("recvDtYn")).upper() != "N" and bool(fr and to and today) and fr <= today <= to}
+    if fr and to:
+        out["from"], out["to"] = _date(fr), _date(to)
+    return out
+
+
 def _cert_public(r: dict[str, Any], conds: dict[str, list[dict[str, str]]]) -> dict[str, Any]:
     code = _s(r.get("certCd"))
     out = {
@@ -198,13 +228,15 @@ def cert_list(*, identity: int = 0, client: Any = None) -> dict[str, Any]:
     conds = _conditions(c)
     certs = [_cert_public(r, conds) for r in rows if _s(r.get("certCd"))]
     for cert in certs:
-        if cert["code"] in _YEAR_OPTIONS:
-            try:
+        try:
+            if cert["code"] in _YEAR_OPTIONS:
                 cert["year_choices"] = _year_choices(c, ds, cert["code"])
-            except auth.AuthRequiredError:
-                raise
-            except Exception:
-                pass
+            if cert["code"] == TAX_CERT:
+                cert["issue_window"] = _tax_period(c, ds)
+        except auth.AuthRequiredError:
+            raise
+        except Exception:
+            pass
     result: dict[str, Any] = {
         "ok": True,
         "source": "마이스누 > 증명서 > 전자증명서 발급",
@@ -382,10 +414,17 @@ def cert_issue(
     identity: int = 0,
     purpose: str = "",
     options: dict[str, str] | None = None,
+    confirmations: Any = None,
     execute: bool = False,
     client: Any = None,
 ) -> dict[str, Any]:
-    """Apply for electronic certificates. Preview (nothing sent) unless `execute=True`."""
+    """Apply for electronic certificates. Preview (nothing sent) unless `execute=True`.
+
+    A statement the school screen makes the student acknowledge (the 교육비납입증명서 notice) is listed
+    under `needs_confirmation`; it is sent only with that id in `confirmations`.
+    """
+    given = sf.norm_confirmations(confirmations)
+    confirm: list[dict[str, Any]] = []
     reqs = _parse_requests(certs)
     opts = dict(options or {})
     for k, v in opts.items():
@@ -413,15 +452,25 @@ def cert_issue(
             problems.append(f"{name}: 영문으로는 발급되지 않아.")
         if (_int(row.get("korIssuAmt")) or 0) * req["korean"] + (_int(row.get("engIssuAmt")) or 0) * req["english"] > 0:
             problems.append(f"{name}: 수수료가 있어서 이 도구로는 신청하지 않아. 마이스누 화면에서 직접 결제하고 신청해.")
+        if req["code"] == TAX_CERT:
+            period = _tax_period(c, ds)
+            if not period["open"]:
+                when = f" (발급 기간: {period['from']} ~ {period['to']})" if period.get("from") else ""
+                problems.append(f"{name}: 지금은 발급 기간이 아니야{when}. 국세청 연말정산 간소화 서비스 기간에만 발급돼.")
+            confirm.append(dict(TAX_NOTICE))
         if req["code"] in _YEAR_OPTIONS:
             key = _YEAR_OPTIONS[req["code"]][0]
-            if not _s(opts.get(key)):
-                choices = _year_choices(c, ds, req["code"])
+            choices = _year_choices(c, ds, req["code"])
+            if req["code"] == TAX_CERT and not choices:
+                problems.append(f"{name}: 출력할 수 있는 교육비납입 내역이 없어 (그해 낸 교육비가 없거나 아직 집계 전).")
+            elif not _s(opts.get(key)):
                 problems.append(
                     f"{name}: 연도를 골라야 해. options에 `{key}`로 "
                     + ", ".join(f"{x['value']}({x['name']})" for x in choices[:12])
                     + " 중 하나를 줘."
                 )
+            elif req["code"] == TAX_CERT and _s(opts.get(key)) not in {x["value"] for x in choices}:
+                problems.append(f"{name}: `{key}`는 " + ", ".join(x["value"] for x in choices[:12]) + " 중 하나여야 해.")
         selected.append((req, row, name))
     if any(r["english"] for r in reqs) and not purpose:
         problems.append("영문 증명서는 사용처(`purpose`)가 필요해: " + ", ".join(f"{k}({v})" for k, v in PURPOSES.items()))
@@ -438,9 +487,15 @@ def cert_issue(
         "purpose": PURPOSES.get(purpose, "") or None,
     }
     result = {k: v for k, v in result.items() if v is not None}
+    if confirm:
+        result["needs_confirmation"] = confirm
+    if any(req["code"] == TAX_CERT for req, _r, _n in selected):
+        result["verified"] = False
+        result["verified_note"] = "교육비납입증명서는 학교 화면 코드대로 보내지만 실제 신청으로는 아직 확인하지 못했어."
     if blockers or problems:
         result.update(ok=False, status="not_ready", problems=blockers + problems)
         return result
+    lacking = sf.missing_confirmations(confirm, given)
 
     grid = []
     for req, row, _name in selected:
@@ -471,11 +526,20 @@ def cert_issue(
         "optVal15": opt_block.get("optVal15", ""), "STUNO": ds.get("strStuno"), "SCHYY_SHTM_FG": _s(opts.get("optVal68")),
         "strPgmCd": PGM_ISSUE, "streStuno": ds.get("streStuno"),
     }
+    if execute and lacking:
+        result.update(
+            ok=False,
+            status="needs_confirmation",
+            missing_confirmations=[x["id"] for x in lacking],
+            message="학생 본인이 확인해야 하는 안내가 남아서 보내지 않았어. 학생에게 문구를 보여 주고, 확인한 항목 id를 confirmations로 넘겨.",
+        )
+        return result
     if not execute:
         result.update(
             status="preview",
             message="전자증명서 발급 신청을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 신청해 (무료). "
-            "신청이 끝나면 `mysnu_cert_history`에서 발급 상태를 보고 `mysnu_cert_download`로 PDF를 받아.",
+            "신청이 끝나면 `mysnu_cert_history`에서 발급 상태를 보고 `mysnu_cert_download`로 PDF를 받아."
+            + (" 보내기 전에 `needs_confirmation`의 안내문을 학생에게 보여 주고, 학생이 확인하면 그 id를 confirmations로 넘겨." if confirm else ""),
         )
         return result
 

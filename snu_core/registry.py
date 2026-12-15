@@ -1471,7 +1471,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="mysnu_cert_issue",
         summary="전자증명서 발급 신청 (무료, 국문·영문 부수, 기본은 미리 보기, 전체 모드)",
-        description="마이스누 전자증명서 발급 화면과 같은 순서(신청 목록 비우기 → 담기 → 신청)로 전자증명서를 신청합니다. `certs`는 `[{\"code\": \"03\", \"korean\": 1, \"english\": 0}]`처럼 `mysnu_cert_list`의 코드와 국문·영문 부수(각 0~5부)입니다. 영문이 있으면 사용처 `purpose`(목록의 코드)가 필요하고, 등록금납부확인서처럼 연도를 고르는 증명서는 `options`에 해당 `optVal` 값을 줍니다(없으면 선택지를 돌려줌). 석차 표시 같은 출력 옵션도 `options`로 넘길 수 있습니다. 전자증명서는 무료이며, 수수료가 붙은 증명서는 신청하지 않습니다. 기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 신청한 뒤 발급 내역에서 새 항목을 확인합니다. 신청 뒤 `mysnu_cert_download`로 PDF를 받습니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 신청으로는 아직 확인하지 않았습니다(`request_verified=false`).",
+        description="마이스누 전자증명서 발급 화면과 같은 순서(신청 목록 비우기 → 담기 → 신청)로 전자증명서를 신청합니다. `certs`는 `[{\"code\": \"03\", \"korean\": 1, \"english\": 0}]`처럼 `mysnu_cert_list`의 코드와 국문·영문 부수(각 0~5부)입니다. 영문이 있으면 사용처 `purpose`(목록의 코드)가 필요하고, 등록금납부확인서처럼 연도를 고르는 증명서는 `options`에 해당 `optVal` 값을 줍니다(없으면 선택지를 돌려줌). 석차 표시 같은 출력 옵션도 `options`로 넘길 수 있습니다. 교육비납입증명서(65)는 연말정산 기간에만 발급되고, 학교 화면의 안내문(학자금대출 납부분 공제 제외)을 학생이 확인해야 합니다: 미리 보기의 `needs_confirmation` 문구를 학생에게 보여 주고 확인한 id를 `confirmations`로 넘깁니다. 전자증명서는 무료이며, 수수료가 붙은 증명서는 신청하지 않습니다. 기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 신청한 뒤 발급 내역에서 새 항목을 확인합니다. 신청 뒤 `mysnu_cert_download`로 PDF를 받습니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 신청으로는 아직 확인하지 않았습니다(`request_verified=false`).",
         schema={
             "type": "object",
             "required": ["certs"],
@@ -1499,12 +1499,17 @@ TOOLS: list[ToolSpec] = [
                     "additionalProperties": {"type": "string", "maxLength": 80},
                     "description": "학교 화면 옵션 값 (`optVal1`~`optVal16`), 예: {\"optVal4\": \"2025\"}",
                 },
+                "confirmations": {
+                    "type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 60}, "default": [],
+                    "description": "학생이 직접 읽고 확인한 안내 id (`needs_confirmation`의 id, 예: paid_doc_notice)",
+                },
                 "execute": {"type": "boolean", "default": False, "description": "true면 실제로 신청 (기본 false = 미리 보기)"},
             },
             "additionalProperties": False,
         },
         handler=lambda a: certificates.cert_issue(
-            a["certs"], identity=a.get("identity", 0), purpose=a.get("purpose", ""), options=a.get("options") or {}, execute=a.get("execute", False)
+            a["certs"], identity=a.get("identity", 0), purpose=a.get("purpose", ""), options=a.get("options") or {},
+            confirmations=a.get("confirmations"), execute=a.get("execute", False),
         ),
         read_only=False,
         destructive=False,

@@ -328,7 +328,8 @@ class CertListHistoryTest(unittest.TestCase):
         self.assertFalse(by["19"]["english"])
         self.assertEqual(by["03"]["print_options"], [{"code": "U120700001", "name": "석차표시"}])
         self.assertEqual(by["22"]["year_choices"][0], {"value": "2098", "name": "2098년 전체"})
-        self.assertFalse(by["65"]["issue_here"])
+        self.assertNotIn("issue_here", by["65"])  # driven now (year, period and notice handled)
+        self.assertEqual(by["65"]["year_choices"], [])
         self.assertEqual(by["77"]["fee_korean"], 1000)
         dumped = json.dumps(r, ensure_ascii=False)
         for secret in (FAKE_RESIDENT_NO, "홍길동", "2099-00000"):
@@ -453,7 +454,7 @@ class CertIssueTest(unittest.TestCase):
         c = FakeClient(_cert_data())
         cases = [
             ([{"code": "99"}], {}, "", "목록에 없어"),
-            ([{"code": "65"}], {}, "", "추가 확인 창"),
+            ([{"code": "65"}], {}, "", "발급 기간"),
             ([{"code": "19", "english": 1}], {}, "A017800001", "영문으로는 발급되지 않아"),
             ([{"code": "77"}], {}, "", "수수료"),
             ([{"code": "22"}], {}, "", "optVal4"),
@@ -525,6 +526,63 @@ class CertIssueTest(unittest.TestCase):
         r = certificates.cert_issue(["03"], execute=True, client=c)
         self.assertEqual(r["status"], "basket_failed")
         self.assertNotIn("saveTsaCerteStuInfo.action", c.paths())
+
+
+class TaxCertTest(unittest.TestCase):
+    """교육비납입증명서: the year-end tax window, a year with payments, and the student's acknowledgement."""
+
+    PERIOD_OPEN = {"WSD_CERTINFO": [{"recvDtYn": "Y", "sysDt": "20990120", "recvFrDt": "20990115", "recvToDt": "20990228"}]}
+    YEARS = {"WSD_CERTINFO": [{"yearCd": "2098", "korNm": "2098년"}]}
+
+    def _data(self, period=None, years=None, saved=None):
+        over = {
+            "/cer/ctis/ctis/findCerteStuInfo7.action": period if period is not None else self.PERIOD_OPEN,
+            "/cer/ctis/ctis/findCerteStuInfo6.action": years if years is not None else self.YEARS,
+            SSFC + "findCerteCdRegTmpList.action": {"dGridCert002": [{"certCd": "65", "korCnt": 1, "engCnt": 0}]},
+        }
+        if saved is not None:
+            over[SSFC + "saveTsaCerteStuInfo.action"] = lambda _c: saved.update(done=True) or {}
+        return _cert_data(**over)
+
+    def test_preview_shows_the_notice_to_confirm(self):
+        r = certificates.cert_issue(["65"], options={"optVal16": "2098"}, client=FakeClient(self._data()))
+        self.assertEqual(r["status"], "preview")
+        self.assertEqual([x["id"] for x in r["needs_confirmation"]], ["paid_doc_notice"])
+        self.assertIn("학자금대출", r["needs_confirmation"][0]["text"])
+        self.assertFalse(r["verified"])
+
+    def test_not_sent_without_the_students_confirmation(self):
+        saved = {}
+        c = FakeClient(self._data(saved=saved))
+        r = certificates.cert_issue(["65"], options={"optVal16": "2098"}, execute=True, client=c)
+        self.assertEqual((r["status"], r["missing_confirmations"]), ("needs_confirmation", ["paid_doc_notice"]))
+        self.assertNotIn("findCerteCdRegTmpAllDel.action", c.paths())
+        self.assertFalse(saved)
+
+    def test_sent_with_confirmation_and_year(self):
+        saved = {}
+        c = FakeClient(self._data(saved=saved))
+        certificates.cert_issue(["65"], options={"optVal16": "2098"}, confirmations=["paid_doc_notice"], execute=True, client=c)
+        self.assertTrue(saved.get("done"))
+        tmp_body = next(b for p, b, _ in c.calls if p.endswith("findCerteCdRegTmpList.action"))
+        self.assertEqual(tmp_body["SNU"]["optVal16"], "2098")
+
+    def test_window_years_and_choice_are_checked(self):
+        cases = [
+            (self._data(period={"WSD_CERTINFO": [{"recvDtYn": "Y", "sysDt": "20990301", "recvFrDt": "20990115", "recvToDt": "20990228"}]}),
+             {"optVal16": "2098"}, "2099-01-15 ~ 2099-02-28"),
+            (self._data(period={"WSD_CERTINFO": None}), {"optVal16": "2098"}, "발급 기간이 아니야"),
+            (self._data(years={"WSD_CERTINFO": None}), {}, "교육비납입 내역이 없어"),
+            (self._data(), {}, "optVal16"),
+            (self._data(), {"optVal16": "2090"}, "중 하나여야"),
+        ]
+        for data, opts, word in cases:
+            with self.subTest(word=word):
+                c = FakeClient(data)
+                r = certificates.cert_issue(["65"], options=opts, confirmations=["paid_doc_notice"], execute=True, client=c)
+                self.assertEqual(r["status"], "not_ready")
+                self.assertTrue(any(word in p for p in r["problems"]), r["problems"])
+                self.assertNotIn("saveTsaCerteStuInfo.action", c.paths())
 
 
 class ToolsAndCliTest(unittest.TestCase):

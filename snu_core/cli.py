@@ -3210,6 +3210,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ci.add_argument("--identity", type=int, default=0)
     sp_ci.add_argument("--purpose", default="", choices=[""] + list(certificates.PURPOSES), help="영문 증명서 사용처 코드")
     sp_ci.add_argument("--opt", action="append", default=[], help="학교 화면 옵션, 예: optVal4=2025 (여러 번)")
+    sp_ci.add_argument("--confirm", action="append", default=[], help="학생이 직접 확인한 안내 id (예: paid_doc_notice)")
     sp_ci.add_argument("--execute", action="store_true", help="실제로 신청 (없으면 미리 보기)")
     sp_ci.add_argument("--json", action="store_true")
 
@@ -3244,6 +3245,8 @@ def build_parser() -> argparse.ArgumentParser:
         print(f"상태: {d.get('status', '')}")
         for pr in d.get("problems") or []:
             print(f"! {pr}")
+        for cf in d.get("needs_confirmation") or []:
+            print(f"? 학생 확인 필요 [{cf.get('id')}]: {cf.get('text')}")
         for it in d.get("new_items") or []:
             print(f"- 새 발급: {it.get('id')} {it.get('certificate', '')} ({it.get('status', '')})")
         if d.get("message"):
@@ -3252,7 +3255,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ci.set_defaults(
         func=lambda a: _emit(
             certificates.cert_issue(
-                _parse_cert_args(a.certs), identity=a.identity, purpose=a.purpose, options=_parse_opts(a.opt), execute=a.execute
+                _parse_cert_args(a.certs), identity=a.identity, purpose=a.purpose, options=_parse_opts(a.opt),
+                confirmations=a.confirm, execute=a.execute,
             ),
             a.json,
             _fmt_ci,
