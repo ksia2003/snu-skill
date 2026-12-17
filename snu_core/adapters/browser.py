@@ -920,14 +920,29 @@ class LocalCDPBrowserAdapter:
                     item["expires"] = exp_num
                 clean_cookies.append(item)
 
-            self._cdp_call("Network.enable")
-            self._cdp_call("Network.clearBrowserCookies")
+            try:
+                self._cdp_call("Network.enable")
+                self._cdp_call("Network.clearBrowserCookies")
+            except security.SecurityPolicyError:  # a PermissionError, so an OSError: keep it fail-closed
+                raise
+            except (OSError, EOFError) as e:
+                # a dropped or timed-out debugging connection: the saved login is still fine
+                raise _browser_unavailable() from e
+            except RuntimeError as e:
+                # Chrome missing, its profile in use, or it never came up: keep that message, but
+                # as a browser problem, not as a lost login
+                raise _browser_unavailable(str(e)) from e
             if clean_cookies:
                 try:
                     self._cdp_call("Network.setCookies", {"cookies": clean_cookies})
                 except security.SecurityPolicyError:
                     raise
-                except Exception:
+                except (OSError, EOFError) as e:
+                    raise _browser_unavailable() from e
+                except Exception as e:
+                    if _cdp_browser_gone(e):
+                        raise _browser_unavailable() from e
+                    # some cookie was refused: set the others one by one
                     loaded_any = False
                     for single in clean_cookies:
                         try:
@@ -935,14 +950,20 @@ class LocalCDPBrowserAdapter:
                             loaded_any = True
                         except security.SecurityPolicyError:
                             raise
-                        except Exception:
+                        except (OSError, EOFError) as e:
+                            raise _browser_unavailable() from e
+                        except Exception as e:
+                            if _cdp_browser_gone(e):
+                                raise _browser_unavailable() from e
                             continue
                     if not loaded_any:
                         return False
             return True
         except security.SecurityPolicyError:
             raise
-        except Exception:
+        except (OSError, ValueError, TypeError, AttributeError):
+            # an unreadable or malformed saved state (browser failures were turned into
+            # BrowserUnavailableError above, which is not caught here)
             return False
 
     def save_state(self, state_path: Path) -> bool:
@@ -1268,33 +1289,45 @@ class ServerBrowserAdapter:
 
             clear_cmd: list[str] = ["cookies", "clear"]
             if not all_cmds:
-                proc_clear = self._run(["cookies", "clear"], timeout=15)
+                proc_clear = self._run_or_unavailable(["cookies", "clear"], timeout=15)
                 return proc_clear.returncode == 0
-            proc = self._run(
+            proc = self._run_or_unavailable(
                 ["batch"],
                 timeout=25,
                 stdin_text=json.dumps([clear_cmd, *all_cmds], ensure_ascii=False),
             )
-            if (
-                proc.returncode == 0
-                and "✗" not in (proc.stdout or "")
-                and "✗" not in (proc.stderr or "")
-            ):
+            if _server_run_ok(proc):
                 return True
             if core_cmds:
-                proc_core = self._run(
+                proc_core = self._run_or_unavailable(
                     ["batch"],
                     timeout=25,
                     stdin_text=json.dumps([clear_cmd, *core_cmds], ensure_ascii=False),
                 )
-                return (
-                    proc_core.returncode == 0
-                    and "✗" not in (proc_core.stdout or "")
-                    and "✗" not in (proc_core.stderr or "")
-                )
+                return _server_run_ok(proc_core)
             return False
-        except Exception:
+        except Exception as e:
+            from ..auth import BrowserUnavailableError
+
+            if isinstance(e, BrowserUnavailableError):
+                raise
             return False
+
+    def _run_or_unavailable(
+        self, args: list[str], timeout: int, stdin_text: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """`_run`, but a browser that times out, is missing or whose daemon stops answering raises
+        BrowserUnavailableError: the saved login is fine then, and trying again at once on the
+        same stuck daemon only doubles the wait."""
+        try:
+            proc = self._run(args, timeout=timeout, stdin_text=stdin_text)
+        except security.SecurityPolicyError:
+            raise
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise _browser_unavailable() from e
+        if not _server_run_ok(proc) and _server_daemon_failed(proc):
+            raise _browser_unavailable()
+        return proc
 
     def save_state(self, state_path: Path) -> bool:
         # A busy server (many browser processes) can take well over 20 s to dump state:
@@ -1412,6 +1445,43 @@ class ServerBrowserAdapter:
 
     def close(self) -> None:
         pass
+
+
+def _browser_unavailable(message: str = "") -> Exception:
+    from ..auth import BrowserUnavailableError, browser_unavailable_message
+
+    return BrowserUnavailableError(message or browser_unavailable_message())
+
+
+def _cdp_browser_gone(e: BaseException) -> bool:
+    """A CDP error reply that means the tab or browser went away, not that a cookie was refused."""
+    text = str(e).lower()
+    return any(m in text for m in ("target closed", "session closed", "disconnected", "no target with given id"))
+
+
+def _server_run_ok(proc: subprocess.CompletedProcess[str]) -> bool:
+    return proc.returncode == 0 and "✗" not in (proc.stdout or "") and "✗" not in (proc.stderr or "")
+
+
+# What server-browser prints when its daemon or Chrome itself fails, as opposed to one cookie
+# being refused ("✗ CDP error (Network.setCookies): Invalid cookie fields"), which means the saved
+# state itself is unusable.
+_SERVER_DAEMON_FAILURES = (
+    "✗ failed to read",
+    "✗ failed to connect",
+    "connection refused",
+    "(os error",
+    "timed out",
+    "disconnected",
+    "target closed",
+)
+
+
+def _server_daemon_failed(proc: subprocess.CompletedProcess[str]) -> bool:
+    text = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+    if "invalid cookie" in text and not any(m in text for m in ("target closed", "disconnected", "(os error")):
+        return False  # a refused cookie: the state is the problem, and the core-cookie retry may still work
+    return any(m in text for m in _SERVER_DAEMON_FAILURES)
 
 
 def get_browser_adapter(

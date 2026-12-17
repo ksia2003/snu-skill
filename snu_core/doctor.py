@@ -73,6 +73,8 @@ def run(
         start = time.monotonic()
         try:
             row["status"] = _status_of(handler(dict(args)))
+        except auth.BrowserUnavailableError:
+            row["status"] = "retry"  # the login browser was busy: says nothing about the site or the login
         except auth.AuthRequiredError:
             row["status"] = "login_needed"
         except security.InputValidationError as e:
@@ -85,11 +87,13 @@ def run(
         if row["status"] == "broken":
             row["use_instead"] = f"snu web open {page}"
         rows.append(row)
-    counts = {k: sum(1 for r in rows if r["status"] == k) for k in ("ok", "broken", "login_needed")}
+    counts = {k: sum(1 for r in rows if r["status"] == k) for k in ("ok", "broken", "login_needed", "retry")}
     out: dict[str, Any] = {"ok": counts["broken"] == 0, "counts": counts, "checks": rows}
     if counts["broken"]:
         out["note"] = ("깨진 영역은 학교 화면이 바뀌었을 수 있어. 고쳐질 때까지 `use_instead`의 주소를 `snu web`으로 열어 같은 일을 할 수 있어. "
                        "잠깐 학교 서버 문제일 수도 있으니 한 번 더 돌려 봐.")
+    if counts["retry"]:
+        out["retry"] = "로그인용 브라우저가 바빠서 못 본 영역이 있어. 로그인이 풀린 건 아니니 잠시 뒤 다시 점검해."
     if counts["login_needed"]:
         out["login"] = "로그인이 필요한 영역은 `snu auth login --mobile` → 폰 승인 → `snu auth save` 뒤 다시 점검해."
     return out

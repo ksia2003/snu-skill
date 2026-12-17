@@ -1407,11 +1407,14 @@ def _add_doctor_parser(top: Any) -> None:
     sp.add_argument("--public-only", action="store_true", help="로그인 없는 기능만")
     sp.add_argument("--only", action="append", default=[], help="이 도구만 (여러 번)")
     sp.add_argument("--json", action="store_true")
-    marks = {"ok": "정상", "broken": "깨짐", "login_needed": "로그인 필요"}
+    marks = {"ok": "정상", "broken": "깨짐", "login_needed": "로그인 필요", "retry": "다시 점검"}
 
     def fmt(d: dict[str, Any]) -> None:
         c = d.get("counts") or {}
-        print(f"정상 {c.get('ok', 0)} / 깨짐 {c.get('broken', 0)} / 로그인 필요 {c.get('login_needed', 0)}")
+        line = f"정상 {c.get('ok', 0)} / 깨짐 {c.get('broken', 0)} / 로그인 필요 {c.get('login_needed', 0)}"
+        if c.get("retry"):
+            line += f" / 다시 점검 {c['retry']}"
+        print(line)
         for r in d.get("checks") or []:
             line = f"- [{marks.get(r['status'], r['status'])}] {r['area']} ({r['tool']}, {r.get('seconds', 0)}초)"
             if r.get("error"):
@@ -1419,7 +1422,7 @@ def _add_doctor_parser(top: Any) -> None:
             print(line)
             if r.get("use_instead"):
                 print(f"    대신: {r['use_instead']}")
-        for k in ("note", "login"):
+        for k in ("note", "retry", "login"):
             if d.get(k):
                 print(f"※ {d[k]}")
 
@@ -1634,9 +1637,13 @@ def build_parser() -> argparse.ArgumentParser:
                     f"서울대 eTL 단독 인증됨({res.get('etl_token_source')}): {res['user_name']} "
                     f"[도서관 통합 로그인은 미연결] (데이터 폴더: {res['data_dir']})"
                 )
+        elif res.get("browser_unavailable"):
+            print(f"[브라우저 문제] {res.get('message')}")
         else:
             print(f"재로그인 필요: {res.get('message')}")
-        return 0 if res["authenticated"] else 3
+        if res["authenticated"]:
+            return 0
+        return 1 if res.get("browser_unavailable") else 3
 
     sp_ast.set_defaults(func=_cmd_ast)
 
@@ -4245,6 +4252,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except auth.BrowserUnavailableError as e:
+        msg_b = security.sanitize_error_text(str(e))
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "browser_unavailable": True, "error": msg_b}, ensure_ascii=False))
+        else:
+            print(f"[브라우저 문제] {msg_b}", file=sys.stderr)
+        return 1
     except auth.AuthRequiredError as e:
         msg_e = security.sanitize_error_text(str(e))
         if getattr(args, "json", False):

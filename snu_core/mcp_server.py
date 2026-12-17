@@ -407,6 +407,16 @@ def handle_jsonrpc_message(
                     "id": req_id,
                     "result": {"isError": is_tool_error, "content": content_blocks},
                 }
+            except auth.BrowserUnavailableError as be:
+                err_txt = security.sanitize_error_text(str(be))
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": f"[브라우저 문제] {err_txt}"}],
+                    },
+                }
             except auth.AuthRequiredError as ae:
                 err_txt = security.sanitize_error_text(str(ae))
                 return {
@@ -1088,6 +1098,12 @@ def create_http_connector_server(
                     self._send_json(400, {"ok": False, "error": security.sanitize_error_text(str(ve))}, allowed_origin=origin)
                 except security.SecurityPolicyError as se:
                     self._send_json(403, {"ok": False, "error": security.sanitize_error_text(str(se))}, allowed_origin=origin)
+                except auth.BrowserUnavailableError as be:
+                    self._send_json(
+                        200,
+                        {"ok": False, "browser_unavailable": True, "error": security.sanitize_error_text(str(be))},
+                        allowed_origin=origin,
+                    )
                 except auth.AuthRequiredError as ae:
                     self._send_json(
                         200,

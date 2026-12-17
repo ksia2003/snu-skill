@@ -49,6 +49,22 @@ class AuthRequiredError(RuntimeError):
     """Raised when interactive SNU SSO login is required."""
 
 
+class BrowserUnavailableError(AuthRequiredError):
+    """The login browser did not answer in time; the saved login itself is fine.
+
+    A subclass on purpose: many readers pass login errors up and turn every other error into an
+    empty result, so this one must travel the same way. Only the outer layers (CLI, MCP, doctor,
+    auth status) tell it apart, so the student is not sent through a new phone login for nothing.
+    """
+
+
+def browser_unavailable_message() -> str:
+    return (
+        "로그인용 브라우저가 응답하지 않아서 저장된 로그인 상태를 제때 넘겨주지 못했어"
+        "(컴퓨터가 바쁘거나 브라우저가 멈췄을 때 생겨). 로그인이 풀린 건 아니니 잠시 뒤에 같은 명령을 다시 해 줘."
+    )
+
+
 def capture_failed_message(site_name: str) -> str:
     return (
         f"브라우저가 {site_name} 로그인 상태를 제때 넘겨주지 못했어(서버가 바쁠 때 생겨). "
@@ -80,7 +96,7 @@ def capture_browser_cookies(browser: Any, *, label: str, site_name: str) -> list
     finally:
         tmp_fp.unlink(missing_ok=True)
     if not isinstance(st, dict):
-        raise AuthRequiredError(capture_failed_message(site_name))
+        raise BrowserUnavailableError(capture_failed_message(site_name))
     return [c for c in (st.get("cookies") or []) if isinstance(c, dict)]
 
 
@@ -326,7 +342,8 @@ def refresh_user_jwt(*, state_file: Path | None = None) -> str:
                 token = _extract_jwt_from_adapter(browser)
                 if token and verify_candidate_user_jwt(token) is not None:
                     if not paths.commit_primo_session_pair(browser, token):
-                        raise AuthRequiredError("갱신된 브라우저 쿠키 상태를 저장하지 못했어.")
+                        # the library just issued a fresh token, so the login is fine; only the save failed
+                        raise BrowserUnavailableError(browser_unavailable_message())
                     return token
                 wait_fn(1.2)
 
@@ -371,6 +388,7 @@ def auth_status() -> dict[str, Any]:
     primo_name: str | None = None
     primo_group: str | None = None
     primo_err = ""
+    browser_busy = False
     try:
         res = authed_primo_call("myaccount/counters?lang=ko_KR")
         status_ok = isinstance(res, dict) and (
@@ -385,6 +403,7 @@ def auth_status() -> dict[str, Any]:
         primo_group = payload.get("userGroup")
     except Exception as e:
         primo_err = str(e)
+        browser_busy = isinstance(e, BrowserUnavailableError)
 
     etl_ok = False
     etl_name: str | None = saved_etl.get("user_name") if etl_src == "file" else None
@@ -418,6 +437,8 @@ def auth_status() -> dict[str, Any]:
         "etl_user_name": etl_name,
     }
     if not overall_ok:
+        if browser_busy:
+            out["browser_unavailable"] = True
         clean_err = security.sanitize_error_text(primo_err) if primo_err else ""
         out["message"] = clean_err or "서울대 통합 로그인 또는 eTL 액세스 토큰 설정이 필요해."
     sanitized_out = security.deep_sanitize_output(out, redact_error_paths=True)
@@ -644,19 +665,30 @@ def _verify_and_persist_browser_etl_session(
     *,
     invalidate_primo_jwt: bool = True,
     preserve_primo_if_same_user: bool = False,
+    why: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Save browser cookies to a private temp file, verify live on `myetl.snu.ac.kr`, then commit atomically."""
+    """Save browser cookies to a private temp file, verify live on `myetl.snu.ac.kr`, then commit atomically.
+
+    On None, `why` (if given) gets "browser" when the browser never handed its cookies over or the
+    verified cookies could not be saved, and "rejected" when eTL refused them.
+    """
+
+    def fail(reason: str) -> None:
+        if why is not None:
+            why.append(reason)
     data_dir = paths.get_data_dir()
     fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".etl_state.", suffix=".json")
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
         if not paths.save_browser_state(browser, tmp_path):
+            fail("browser")
             return None
         profile = verify_etl_cookie_opener(
             build_cookie_opener_from_state(tmp_path, require_https=True)
         )
         if profile is None:
+            fail("rejected")
             return None
         effective_invalidate = invalidate_primo_jwt
         if preserve_primo_if_same_user:
@@ -669,6 +701,7 @@ def _verify_and_persist_browser_etl_session(
             )
             effective_invalidate = not _is_verified_same_snu_account(primo_payload, profile)
         if not paths.commit_etl_browser_state(tmp_path, invalidate_primo_jwt=effective_invalidate):
+            fail("browser")
             return None
         return {"userName": profile.get("name"), "userId": profile.get("id")}
     finally:
@@ -694,7 +727,10 @@ def refresh_etl_session() -> dict[str, Any]:
                 )
             browser.open_url(f"{MYETL_HOST}/", wait_sec=3.0)
             nsso_ticks = 0
+            # only the latest look counts: a page that later lands on a login screen is a lost login
+            browser_failed = False
             for _ in range(12):
+                browser_failed = False
                 cur_url = browser.get_url()
                 parsed_cur = urllib.parse.urlparse(cur_url)
                 cur_host = (parsed_cur.hostname or "").lower()
@@ -720,15 +756,21 @@ def refresh_etl_session() -> dict[str, Any]:
                     and cur_host == "myetl.snu.ac.kr"
                     and not (parsed_cur.path or "").startswith("/login")
                 ):
+                    why: list[str] = []
                     verified = _verify_and_persist_browser_etl_session(
                         browser,
                         invalidate_primo_jwt=True,
                         preserve_primo_if_same_user=True,
+                        why=why,
                     )
                     if verified is not None:
                         return verified
+                    browser_failed = why == ["browser"]
                 wait_fn(1.2)
 
+            if browser_failed:
+                # eTL accepted the login, but the browser never handed over or saved its cookies
+                raise BrowserUnavailableError(browser_unavailable_message())
             raise AuthRequiredError(
                 "서울대 eTL 세션을 자동 갱신하지 못했어. "
                 "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인하거나 `snu auth etl-token`을 써 줘."

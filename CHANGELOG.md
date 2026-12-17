@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A busy or missing browser no longer asks for a new login**: personal features restore the saved SNU login by loading its cookies into a headless browser. When that browser timed out, stopped answering, lost its connection, closed its tab or was not installed, the tools said "log in again" (exit code 3) after up to a minute, so students redid the phone approval for nothing. Those cases now report `[브라우저 문제]` (exit code 1, JSON `"browser_unavailable": true`, MCP text `[브라우저 문제]`, `snu doctor` status `retry`) with "the login is fine, try again shortly", or the original message such as "install Chrome"; a stuck server browser fails after one try instead of two. The same applies when the library just issued a fresh token or eTL accepted the login but the cookies could not be saved. Refused cookies, SSO login pages and eTL rejecting the cookies still mean a lost login. Security-policy errors stay fail-closed.
+
 ### Changed
 - **Docs: web AI apps are not supported**: README and SKILL.md no longer offer the skill to web AI apps (Gemini app/web, ChatGPT, claude.ai). Their skill sandboxes cannot reach SNU sites, so the skill works only when installed on the student's own computer and used from an AI running there; SKILL.md tells an AI that finds itself in such an app to say so plainly instead of proposing a server.
 

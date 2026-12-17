@@ -445,9 +445,13 @@ def save_browser_state(browser: Any, fp: Path) -> bool:
     A browser that may write late (the server browser) is given LATE_STATE_WAIT_SEC more after its
     save call gave up, so a busy server doesn't look like a lost login. Older leftovers are swept.
     """
+    from . import security  # security imports paths
+
     remove_stale_state_temps(fp.parent)
     try:
         saved = bool(browser.save_state(fp))
+    except security.SecurityPolicyError:  # a PermissionError, so an OSError: keep it fail-closed
+        raise
     except (OSError, subprocess.SubprocessError):
         saved = False
     if saved and is_valid_browser_state_file(fp):
