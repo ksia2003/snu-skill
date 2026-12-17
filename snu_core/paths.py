@@ -489,6 +489,37 @@ def commit_etl_browser_state(tmp_state: Path, *, invalidate_primo_jwt: bool = Tr
     return True
 
 
+def commit_primo_state_pair(cookies: list[dict[str, Any]], jwt_token: str) -> bool:
+    """Like `commit_primo_session_pair`, from cookies already in hand (the browserless renewal)."""
+    data_dir = get_data_dir()
+    state_fp = browser_state_file()
+    auth_fp = auth_file()
+    prev_state_bytes = state_fp.read_bytes() if (state_fp.exists() and not _is_link_or_junction(state_fp)) else None
+    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".primo_pair.", suffix=".json")
+    os.close(fd)
+    tmp_state = Path(tmp_name)
+    try:
+        write_private_json(tmp_state, {"cookies": cookies, "origins": []})
+        if not is_valid_browser_state_file(tmp_state):
+            return False
+        os.replace(tmp_state, state_fp)
+        try:
+            write_private_json(auth_fp, {"jwt": jwt_token, "saved_at": int(time.time())})
+        except Exception:
+            try:
+                if prev_state_bytes is not None:
+                    write_private_json(state_fp, json.loads(prev_state_bytes.decode("utf-8")))
+                else:
+                    state_fp.unlink(missing_ok=True)
+            except Exception:
+                state_fp.unlink(missing_ok=True)
+                auth_fp.unlink(missing_ok=True)
+            raise
+        return True
+    finally:
+        tmp_state.unlink(missing_ok=True)
+
+
 def commit_primo_session_pair(
     browser: Any,
     jwt_token: str,

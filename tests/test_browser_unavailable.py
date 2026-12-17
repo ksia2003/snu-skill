@@ -37,6 +37,10 @@ class _StateDir(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        # these tests drive the browser path; the browserless library renewal has its own tests
+        no_http_renewal = mock.patch.object(auth, "_primo_jwt_over_http", return_value=None)
+        no_http_renewal.start()
+        self.addCleanup(no_http_renewal.stop)
         self.state_fp = Path(self._tmp.name) / "browser_state.json"
         self.state_fp.write_text(json.dumps(STATE), encoding="utf-8")
 

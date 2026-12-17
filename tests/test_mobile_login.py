@@ -51,6 +51,8 @@ class _Tmp(unittest.TestCase):
         st = contextlib.ExitStack()
         st.enter_context(mock.patch.object(paths, "get_data_dir", return_value=self.dir))
         st.enter_context(mock.patch.object(paths, "browser_operation_lock", contextlib.nullcontext))
+        # these tests drive the browser path; the browserless library renewal has its own tests
+        st.enter_context(mock.patch.object(auth, "_primo_jwt_over_http", return_value=None))
         self.addCleanup(st.close)
 
     def _start(self, browser, login_id=""):

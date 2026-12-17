@@ -14,10 +14,13 @@ Hardened through Round 4:
 from __future__ import annotations
 
 import base64
+import html
+import http.client
 import http.cookiejar
 import json
 import os
 import re
+import secrets
 import tempfile
 import time
 import urllib.error
@@ -43,6 +46,10 @@ TRUSTED_AUTH_HOSTS = (
 )
 
 _SAFE_OPENER = security.build_safe_opener(require_https=True)
+# Every Primo REST call (and the token check) stays on Primo, redirects included.
+_PRIMO_OPENER = security.build_safe_opener(
+    require_https=True, allowed_hosts={urllib.parse.urlparse(PRIMO_HOST).hostname or ""}
+)
 
 
 class AuthRequiredError(RuntimeError):
@@ -154,8 +161,11 @@ def http_json(
     method: str = "GET",
     body: dict[str, Any] | None = None,
     timeout: int = 15,
+    uncached: bool = False,
 ) -> Any:
     security.validate_external_url(url)
+    if urllib.parse.urlparse(url).hostname != urllib.parse.urlparse(PRIMO_HOST).hostname:
+        raise security.SecurityPolicyError("도서관 조회는 도서관 사이트로만 보내.")
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
         "Accept": "application/json, text/plain, */*",
@@ -163,12 +173,17 @@ def http_json(
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if uncached and method.upper() == "GET":
+        # Primo's CloudFront caches error answers by URL alone: one expired token's 401 (anyone's) is
+        # then served to every account read of that URL for a while. A one-time value per read
+        # keeps the student's account reads out of that cache (Primo ignores the extra parameter).
+        url = f"{url}{'&' if '?' in url else '?'}snu_nonce={secrets.token_hex(6)}"
     data_bytes = None
     if body is not None:
         data_bytes = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json;charset=UTF-8"
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-    with _SAFE_OPENER.open(req, timeout=timeout) as resp:
+    with _PRIMO_OPENER.open(req, timeout=timeout) as resp:
         text = resp.read(5_000_000).decode("utf-8", "replace").strip()
         if text.startswith('"') and text.endswith('"') and text.count(".") == 2:
             return text.strip('"')
@@ -181,7 +196,7 @@ def verify_candidate_user_jwt(token: str | None) -> dict[str, Any] | None:
         return None
     assert token is not None
     try:
-        res = http_json(f"{PRIMO_REST}/v1/myaccount/counters?lang=ko_KR", token=token)
+        res = http_json(f"{PRIMO_REST}/v1/myaccount/counters?lang=ko_KR", token=token, uncached=True)
     except Exception:
         return None
     if not isinstance(res, dict):
@@ -282,7 +297,273 @@ def _is_verified_same_snu_account(
     return p_name == e_name or e_name.startswith(f"{p_name} (") or e_name.startswith(f"{p_name}(")
 
 
-def refresh_user_jwt(*, state_file: Path | None = None) -> str:
+_PRIMO_HOSTNAME = "snu-primo.hosted.exlibrisgroup.com"
+_PDS_HOSTNAME = "apac-pds.hosted.exlibrisgroup.com"
+_LIB_HOSTNAMES = ("lib.snu.ac.kr", "library.snu.ac.kr")
+_SSO_HOSTNAME = "nsso.snu.ac.kr"
+_LIBRARY_LOGIN_HOSTS = frozenset({_PRIMO_HOSTNAME, _PDS_HOSTNAME, *_LIB_HOSTNAMES, _SSO_HOSTNAME})
+_RELAY_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+_LIBRARY_RELOGIN = (
+    "서울대 통합 로그인 세션이 없거나 만료됐어. "
+    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+)
+# Primo's own silent login, done over plain HTTP. Three sessions can answer it, tried in this order
+# by the sites themselves:
+#   1. the Ex Libris PDS session (PDS_HANDLE): PDS returns straight to Primo with a one-time loginId;
+#   2. the library homepage's own login (lib.snu.ac.kr): its login page carries the PDS hand-off URL;
+#   3. the SNU SSO: the homepage's "통합 로그인" link relays through nsso and back.
+# loginJwtCache then trades the loginId for the 24-hour token. Only when all three have ended does
+# the SSO show its login page, and that really needs the phone-approval login.
+
+
+def _primo_silent_login_url() -> str:
+    # Primo sits behind CloudFront, which caches the pdsLogin redirect. Its URL is otherwise the
+    # same every time (the PDS handle doesn't change), so a repeat gets the first, already used
+    # loginId back and the token cache answers `null`. A one-time value in the target URL is
+    # carried into the pdsLogin URL and makes every renewal a cache miss.
+    target = f"{PRIMO_ACCOUNT_URL}&snu_nonce={secrets.token_hex(8)}"
+    return (
+        f"{PRIMO_HOST}/primo_library/libweb/primoExploreLogin?institution=82SNU&lang=ko_KR"
+        f"&target-url={urllib.parse.quote(target, safe='')}"
+        "&authenticationProfile=Profile%201&auth=PDS&isSilent=false"
+    )
+
+
+_SCRIPT_REDIRECT_RE = re.compile(r"""location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""")
+_GOURL_RE = re.compile(r'var\s+gourl\s*=\s*"([^"]+)"')
+_SP_LOGIN_RE = re.compile(r'href="([^"]*/passni/sso/spLogin\.php\?[^"]*returl=[^"]*)"')
+_SSO_ERR_RE = re.compile(r"var\s+err_code\s*=\s*'([^']*)'")
+_SSO_DONE_RE = re.compile(r"document\.location\.href\s*=\s*'([^']+)'")
+_LOGIN_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,200}")
+
+
+def _unescape_url(value: str) -> str:
+    """Decode only `;`-terminated character references (`&amp;` -> `&`). `html.unescape` also
+    decodes legacy names without the `;`, so a raw `&section=` in a URL would become `§ion=`;
+    browsers leave those alone in URLs and attributes."""
+    return re.sub(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);", lambda m: html.unescape(m.group(0)), value)
+
+
+def _attr(tag: str, name: str) -> str | None:
+    m = re.search(rf"""(?<![\w-]){name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", tag, re.I)
+    if not m:
+        return None
+    return next(g for g in m.groups() if g is not None)
+
+
+# The self-submitting forms of the login chain, as (page host, path prefix) -> (target host, path
+# prefix, method). Any other form is left to the browser path, so nothing else is ever submitted.
+_RELAY_FORMS = (
+    ((_PDS_HOSTNAME, "/pds"), ("library.snu.ac.kr", "/user/login", "get")),
+    (("lib.snu.ac.kr", "/passni/sso/spLogin.php"), (_SSO_HOSTNAME, "/sso/usr/login/link", "post")),
+    ((_SSO_HOSTNAME, "/sso/usr/login/link"), ("lib.snu.ac.kr", "/passni/sso/spLoginData.php", "post")),
+)
+
+
+def _relay_form(text: str, page_url: str = "") -> tuple[str, str, dict[str, str]] | None:
+    """The page's self-submitting form, only for the known hand-offs of the library login chain."""
+    if not re.search(r"onload\s*=|\.submit\(\)", text or "", re.I):
+        return None
+    m = re.search(r"<form\b([^>]*)>(.*?)</form>", text or "", re.S | re.I)
+    if not m:
+        return None
+    raw_act = _attr(m.group(1), "action")
+    raw_method = _attr(m.group(1), "method")
+    if page_url:
+        pu = urllib.parse.urlparse(page_url)
+        target = urllib.parse.urlparse(urllib.parse.urljoin(page_url, _unescape_url(raw_act or "")))
+        method_now = (raw_method or "get").strip().lower()
+        allowed = any(
+            (pu.hostname or "").lower() == src_host and (pu.path or "") == src_path
+            and target.scheme == "https" and (target.hostname or "").lower() == dst_host
+            and (target.path or "") == dst_path and method_now == dst_method
+            for (src_host, src_path), (dst_host, dst_path, dst_method) in _RELAY_FORMS
+        )
+        if not allowed:
+            return None
+    act = raw_act
+    method = raw_method
+    fields: dict[str, str] = {}
+    for inp in re.findall(r"<input\b[^>]*>", m.group(2), re.I):
+        n = _attr(inp, "name")
+        v = _attr(inp, "value")
+        if n:
+            fields[_unescape_url(n)] = _unescape_url(v) if v is not None else ""
+    return _unescape_url(act or ""), (method or "get").strip().lower(), fields
+
+
+def _relay_referer(source: str, target: str) -> str:
+    """What a browser sends by default: the path without its query on the same site, the bare
+    origin across sites (login values in a query never travel to the next site)."""
+    same = security.safe_same_origin_referer(source, target)
+    if same:
+        return same
+    p = urllib.parse.urlsplit(source or "")
+    if p.scheme.lower() == "https" and p.hostname:
+        return f"https://{p.hostname.lower()}/"
+    return ""
+
+
+def _sso_login_page(path: str, text: str) -> bool:
+    return "/login/view" in path or 'type="password"' in text or 'id="push_login_id"' in text
+
+
+def _primo_jwt_over_http(state_file: Path) -> tuple[str, list[dict[str, Any]]] | None:
+    """Renew the library token without a browser; None means "use the browser path".
+
+    Returns the verified token and the saved cookies as the sites left them. Raises AuthRequiredError
+    when the walk reaches the SSO login page (every session has ended). Only the library, PDS,
+    library homepage and SSO hosts are contacted; anything unexpected is left to the browser path.
+    """
+    st = paths.read_private_json(state_file)
+    raw_cookies = st.get("cookies") if isinstance(st, dict) else None
+    if not isinstance(raw_cookies, list):
+        return None
+    cookies = [c for c in raw_cookies if isinstance(c, dict)]
+    got = _primo_jwt_attempt(cookies)
+    if got is None:
+        # The homepage remembers having handed this session over to PDS and then skips the hand-off,
+        # which ends in a guest token once the PDS session itself has ended. Without the homepage's
+        # cookies it signs in again through the SSO and hands over properly.
+        fresh = [c for c in cookies if str(c.get("domain") or "").lower().lstrip(".") not in _LIB_HOSTNAMES]
+        if len(fresh) != len(cookies):
+            got = _primo_jwt_attempt(fresh)
+    return got
+
+
+def _primo_jwt_attempt(cookies: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]] | None:
+    jar = _cookie_jar_from_cookies(cookies)
+    opener = security.build_safe_opener(
+        urllib.request.HTTPCookieProcessor(jar), require_https=True, allowed_hosts=set(_LIBRARY_LOGIN_HOSTS)
+    )
+
+    def go(url: str, data: dict[str, str] | None = None, referer: str = "") -> tuple[str, str]:
+        p = urllib.parse.urlparse(url)
+        if p.scheme != "https" or (p.hostname or "").lower() not in _LIBRARY_LOGIN_HOSTS:
+            raise security.SecurityPolicyError("unexpected host in the library login relay")
+        headers = {"User-Agent": _RELAY_UA}
+        ref = _relay_referer(referer, url)
+        if ref:
+            headers["Referer"] = ref
+        body = urllib.parse.urlencode(data).encode("utf-8") if data is not None else None
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        req = urllib.request.Request(url, data=body, method="POST" if body is not None else "GET", headers=headers)
+        with opener.open(req, timeout=20) as resp:
+            return resp.geturl() or url, resp.read(1_000_000).decode("utf-8", "replace")
+
+    # If the fresh token's check is refused anyway, one more pass with the same jar (a login through
+    # the SSO has left a PDS session in it by then) gets another token in well under a second.
+    for _pass in range(2):
+        try:
+            final = _walk_library_login(go)
+            if final is None:
+                return None
+            login_id = (urllib.parse.parse_qs(urllib.parse.urlparse(final).query).get("loginId") or [""])[0]
+            if not _LOGIN_ID_RE.fullmatch(login_id):
+                return None
+            _, raw = go(f"{PRIMO_REST}/v1/loginJwtCache/{urllib.parse.quote(login_id, safe='')}?vid=82SNU")
+        except security.SecurityPolicyError:
+            return None  # a hop off the login hosts was refused before it was sent; the browser path decides
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+            return None
+        token = raw.strip().strip('"')
+        if token.count(".") != 2:
+            return None
+        if verify_candidate_user_jwt(token) is not None:
+            return token, _merge_jar_cookies(cookies, jar)
+        if str(decode_jwt_payload(token).get("userGroup") or "").upper() == "GUEST":
+            return None  # a lost hand-off; the caller retries through the SSO
+    return None
+
+
+def _walk_library_login(go: Any) -> str | None:
+    """Follow the silent login to Primo's `/primo-explore/...?loginId=` URL, or None when lost."""
+    cur, text = go(_primo_silent_login_url())
+    for _ in range(16):
+        p = urllib.parse.urlparse(cur)
+        host = (p.hostname or "").lower()
+        path = p.path or ""
+        if host == _PRIMO_HOSTNAME and path.startswith("/primo-explore/") and "loginId=" in (p.query or ""):
+            return cur
+        if host == _SSO_HOSTNAME and _sso_login_page(path, text):
+            raise AuthRequiredError(_LIBRARY_RELOGIN)
+        nxt = ""
+        if host in _LIB_HOSTNAMES:
+            if "spLoginData" in path:
+                # the SSO's answer: an error code, or the homepage login to continue with
+                err = _SSO_ERR_RE.search(text)
+                done = _SSO_DONE_RE.search(text)
+                if not (err and done) or err.group(1):
+                    return None  # an SSO error code may be a passing server fault: the browser path decides
+                nxt = done.group(1)
+            elif (g := _GOURL_RE.search(text)):
+                nxt = g.group(1)  # signed in at the homepage: its page hands over to PDS
+            elif path.startswith("/login") and "logintype=sso" not in (p.query or ""):
+                link = _SP_LOGIN_RE.search(text)  # not signed in there: its "통합 로그인" link
+                if not link:
+                    return None
+                nxt = link.group(1)
+        if nxt:
+            cur, text = go(urllib.parse.urljoin(cur, _unescape_url(nxt)), None, cur)
+            continue
+        form = _relay_form(text, cur)
+        if form is not None:
+            action, method, fields = form
+            target = urllib.parse.urljoin(cur, action)
+            if method == "post":
+                cur, text = go(target, fields, cur)
+            else:
+                sep = "&" if "?" in target else "?"
+                cur, text = go(f"{target}{sep}{urllib.parse.urlencode(fields)}", None, cur)
+            continue
+        # PDS pages, also served under Primo's own host at /pds (the homepage's remote-login hand-off)
+        pds_page = host == _PDS_HOSTNAME or (host == _PRIMO_HOSTNAME and path.startswith("/pds"))
+        if pds_page and (m := _SCRIPT_REDIRECT_RE.search(text)):
+            cur, text = go(urllib.parse.urljoin(cur, _unescape_url(m.group(1))), None, cur)
+            continue
+        return None
+    return None
+
+
+def _merge_jar_cookies(saved: list[dict[str, Any]], jar: http.cookiejar.CookieJar) -> list[dict[str, Any]]:
+    """The cookies as they stand after the relay: the jar started as the saved cookies, so cookies the
+    servers deleted are gone, and new values, expiry and flags are the servers' own. Fields the jar
+    doesn't carry (anything else the browser saved) are kept from the saved entry."""
+    saved_by_key = {
+        (str(c.get("domain") or "").lower(), str(c.get("name") or ""), str(c.get("path") or "/")): c for c in saved
+    }
+    out = []
+    for jc in jar:
+        if jc.is_expired():
+            continue
+        entry = dict(saved_by_key.get(((jc.domain or "").lower(), jc.name, jc.path or "/"), {}))
+        rest = {str(k).lower(): v for k, v in (getattr(jc, "_rest", None) or {}).items()}
+        entry.update({
+            "name": jc.name, "value": jc.value or "", "domain": jc.domain, "path": jc.path or "/",
+            "secure": bool(jc.secure), "httpOnly": "httponly" in rest,
+            "expires": jc.expires if jc.expires else -1,
+        })
+        # the jar holds the saved SameSite for cookies it loaded, the server's for ones it set
+        entry.pop("sameSite", None)
+        if rest.get("samesite"):
+            entry["sameSite"] = str(rest["samesite"]).capitalize()
+        out.append(entry)
+    return out
+
+
+def _previous_library_user() -> str:
+    prev = paths.read_private_json(paths.auth_file()) or {}
+    user = str(decode_jwt_payload(str(prev.get("jwt") or "")).get("user") or "").strip()
+    return "" if user.lower() == "guest" else user
+
+
+def _same_library_user(token: str) -> bool:
+    prev_user = _previous_library_user()
+    return bool(prev_user) and prev_user == str(decode_jwt_payload(token).get("user") or "").strip()
+
+
+def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -> str:
     source_state = state_file if state_file is not None else paths.browser_state_file()
     if not source_state.exists():
         raise AuthRequiredError(
@@ -290,6 +571,21 @@ def refresh_user_jwt(*, state_file: Path | None = None) -> str:
             "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
         )
     with paths.browser_operation_lock():
+        # A state handed in (auth save right after a login) goes the browser way as before; a routine
+        # renewal takes the relay's token only for the student whose token it renews, since the
+        # relay session could still be someone else's on a shared computer.
+        # a state handed in is a fresh login (any student); a routine renewal keeps to the student
+        expect_user = _previous_library_user() if state_file is None else ""
+        fast = _primo_jwt_over_http(source_state) if state_file is None and not browser else None
+        if fast is not None and not _same_library_user(fast[0]):
+            fast = None
+        if fast is not None:
+            token, cookies = fast
+            try:
+                paths.commit_primo_state_pair(cookies, token)
+            except OSError:
+                pass  # unsaved, the next call just renews again (well under a second)
+            return token
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         wait_fn = getattr(browser, "wait", time.sleep)
         try:
@@ -341,6 +637,13 @@ def refresh_user_jwt(*, state_file: Path | None = None) -> str:
                 nsso_ticks = 0
                 token = _extract_jwt_from_adapter(browser)
                 if token and verify_candidate_user_jwt(token) is not None:
+                    if expect_user and str(decode_jwt_payload(token).get("user") or "").strip() != expect_user:
+                        # a routine renewal produced someone else's token (another student's
+                        # session left in the same browser or cookies): never save it
+                        raise AuthRequiredError(
+                            "저장된 도서관 로그인이 다른 계정의 것과 섞였어. "
+                            "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+                        )
                     if not paths.commit_primo_session_pair(browser, token):
                         # the library just issued a fresh token, so the login is fine; only the save failed
                         raise BrowserUnavailableError(browser_unavailable_message())
@@ -354,12 +657,12 @@ def refresh_user_jwt(*, state_file: Path | None = None) -> str:
             browser.close()
 
 
-def get_user_jwt(force_refresh: bool = False) -> str:
+def get_user_jwt(force_refresh: bool = False, *, browser: bool = False) -> str:
     if not force_refresh:
         cached = paths.read_private_json(paths.auth_file())
         if cached and is_jwt_valid(cached.get("jwt"), require_user=True):
             return cached["jwt"]
-    return refresh_user_jwt()
+    return refresh_user_jwt(browser=browser)
 
 
 def authed_primo_call(
@@ -369,14 +672,32 @@ def authed_primo_call(
     body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     token = get_user_jwt(force_refresh=False)
+    student = str(decode_jwt_payload(token).get("user") or "")
     url = f"{PRIMO_REST}/v1/{path_and_query.lstrip('/')}"
     try:
-        return http_json(url, token=token, method=method, body=body)
+        return http_json(url, token=token, method=method, body=body, uncached=True)
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            token = get_user_jwt(force_refresh=True)
-            return http_json(url, token=token, method=method, body=body)
-        raise
+        if e.code not in (401, 403):
+            raise
+    # A refused token: renew it (the browserless way first) and try again, then once more with a
+    # browser-issued token. Every retry is for the student the request started for: if the saved
+    # login has become someone else's meanwhile, nothing is sent (a renew-all carries no user id).
+    for browser in (False, True):
+        token = get_user_jwt(force_refresh=True, browser=browser)
+        if str(decode_jwt_payload(token).get("user") or "") != student:
+            raise AuthRequiredError(
+                "요청하는 사이에 저장된 도서관 로그인이 다른 계정으로 바뀌어서 보내지 않았어. "
+                "본인 계정으로 `snu auth login --mobile` 후 `snu auth save`를 하고 다시 해 줘."
+            )
+        try:
+            return http_json(url, token=token, method=method, body=body, uncached=True)
+        except urllib.error.HTTPError as e:
+            if e.code not in (401, 403):
+                raise
+    raise RuntimeError(
+        "도서관 서버가 새로 받은 로그인으로도 이 요청을 거절했어(권한이 없는 요청이거나 학교 쪽의 일시적인 문제). "
+        "잠시 뒤 다시 해 보고, 계속되면 `snu auth login --mobile` 후 `snu auth save`로 다시 로그인해 줘."
+    )
 
 
 def auth_status() -> dict[str, Any]:
@@ -492,6 +813,12 @@ def build_cookie_opener_from_cookies(
     require_https: bool = False,
 ) -> urllib.request.OpenerDirector:
     """Build a DNS-pinned opener holding storage-state style cookie dicts (`domain`, `name`, `value`, ...)."""
+    return security.build_safe_opener(
+        urllib.request.HTTPCookieProcessor(_cookie_jar_from_cookies(cookies)), require_https=require_https
+    )
+
+
+def _cookie_jar_from_cookies(cookies: list[Any]) -> http.cookiejar.CookieJar:
     jar = http.cookiejar.CookieJar(policy=StrictHostCookiePolicy())
     for c in cookies or []:
         try:
@@ -522,15 +849,16 @@ def build_cookie_opener_from_cookies(
                     discard=expires is None,
                     comment=None,
                     comment_url=None,
-                    rest={},
+                    rest={
+                        **({"HttpOnly": None} if c.get("httpOnly") else {}),
+                        **({"SameSite": str(c.get("sameSite"))} if c.get("sameSite") else {}),
+                    },
                     rfc2109=False,
                 )
             )
         except Exception:
             continue
-    return security.build_safe_opener(
-        urllib.request.HTTPCookieProcessor(jar), require_https=require_https
-    )
+    return jar
 
 
 def parse_canvas_json(raw_text: str) -> Any:

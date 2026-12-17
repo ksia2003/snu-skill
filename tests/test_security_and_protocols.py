@@ -42,6 +42,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self._old_etl_tok = os.environ.pop("SNU_ETL_TOKEN", None)
         os.environ["SNU_DATA_DIR"] = self._tmp.name
         self._servers: list = []
+        # these tests drive the browser path; the browserless library renewal has its own tests
+        no_http_renewal = mock.patch.object(auth, "_primo_jwt_over_http", return_value=None)
+        no_http_renewal.start()
+        self.addCleanup(no_http_renewal.stop)
 
     def tearDown(self) -> None:
         for srv in self._servers:

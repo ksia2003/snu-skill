@@ -21,10 +21,13 @@ study-room form are sent back to the site as-is when booking, never printed.
 
 from __future__ import annotations
 
+import concurrent.futures as cf
 import datetime as dt
+import http.client
 import html as html_lib
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -105,7 +108,69 @@ def _wait_for_site(browser: Any, *, ticks: int = 25) -> str:
     )
 
 
+_ENTRY_LOGIN_RE = re.compile(r"""let\s+isLogin\s*=\s*["'](true|false)["']""")
+
+
+def _establish_cookies_http() -> list[dict[str, Any]] | None:
+    """Open the booking site's session over plain HTTP; None means "use the browser path".
+
+    With the saved SSO cookies the entry page already knows the student, so `./pc/login/loginSSO`
+    opens the session in about two seconds, never touching the page's plain-http:// relay form
+    (which Chrome refuses) that a signed-out entry submits. Only the SSO cookies go out, only to
+    this site.
+    """
+    st = paths.read_private_json(paths.browser_state_file()) or {}
+    raw = st.get("cookies") if isinstance(st, dict) else None
+    sso = [
+        c for c in (raw if isinstance(raw, list) else [])
+        if isinstance(c, dict) and str(c.get("domain") or "").lower().lstrip(".") in ("snu.ac.kr", "nsso.snu.ac.kr")
+    ]
+    if not sso:
+        return None
+    jar = auth._cookie_jar_from_cookies(sso)
+    opener = security.build_safe_opener(
+        urllib.request.HTTPCookieProcessor(jar), require_https=True, allowed_hosts={_SESSION_HOST}
+    )
+    headers = {"User-Agent": "Mozilla/5.0 (snu-skill)"}
+
+    def get(url: str, referer: str = "") -> tuple[str, str]:
+        req = urllib.request.Request(url, headers={**headers, **({"Referer": referer} if referer else {})})
+        with opener.open(req, timeout=25) as resp:
+            return resp.geturl() or url, resp.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
+
+    try:
+        cur, text = get(ENTRY_URL)
+        m = _ENTRY_LOGIN_RE.search(text)
+        if not m:
+            return None  # the entry page changed: let the browser path try
+        if m.group(1) != "true":
+            raise auth.AuthRequiredError(RELOGIN_MESSAGE)
+        cur, _ = get(urllib.parse.urljoin(cur, "./pc/login/loginSSO?floor=12"), cur)
+        cur, _ = get(f"{ORIGIN}{BASE}/pc/booking/floorList", cur)
+    except security.SecurityPolicyError:
+        return None  # a hop off the site was refused before it was sent
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return None
+    p = urllib.parse.urlparse(cur)
+    if (p.hostname or "").lower() != _SESSION_HOST or not (p.path or "").startswith(f"{BASE}/pc/") or "login" in (p.path or "").lower():
+        return None
+    cookies = [
+        {"domain": c.domain, "name": c.name, "value": c.value or "", "path": c.path or "/",
+         "secure": bool(c.secure), "expires": c.expires if c.expires else -1}
+        for c in jar
+        if (c.domain or "").lower().lstrip(".") == _SESSION_HOST
+    ]
+    return cookies if any(c["name"] == "JSESSIONID" for c in cookies) else None
+
+
 def _establish_cookies() -> list[dict[str, Any]]:
+    fast = _establish_cookies_http()
+    if fast:
+        return fast
+    return _establish_cookies_browser()
+
+
+def _establish_cookies_browser() -> list[dict[str, Any]]:
     from .adapters.browser import get_browser_adapter
 
     state_fp = paths.browser_state_file()
@@ -143,6 +208,11 @@ class KrsvClient:
         self._establish = establish or _establish_cookies
         self._opener_factory = opener_factory or _build_opener
         self._opener: Any = None
+        # Reads run in parallel: one thread opens (or reopens) the site session while the others wait
+        # for it, and a failed open is shared with them instead of being tried again by each.
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._failed: tuple[int, float, BaseException] | None = None
 
     def _load_cached(self) -> list[dict[str, Any]] | None:
         cache = paths.read_private_json(paths.library_seat_state_file())
@@ -154,11 +224,14 @@ class KrsvClient:
         cookies = [c for c in (cache.get("cookies") or []) if isinstance(c, dict) and _is_session_cookie(c)]
         return cookies or None
 
-    def _save_cache(self, cookies: list[dict[str, Any]]) -> None:
+    def _save_cache(self, cookies: list[dict[str, Any]], fingerprint: str | None = None) -> None:
+        now = mysnu._sso_fingerprint(paths.browser_state_file())
+        if fingerprint is not None and fingerprint != now:
+            return  # the saved login changed while the site opened: don't tie this session to the new one
         try:
             paths.write_private_json(
                 paths.library_seat_state_file(),
-                {"sso_fingerprint": mysnu._sso_fingerprint(paths.browser_state_file()), "saved_at": int(time.time()), "cookies": cookies},
+                {"sso_fingerprint": now, "saved_at": int(time.time()), "cookies": cookies},
             )
         except Exception:
             pass
@@ -170,13 +243,29 @@ class KrsvClient:
             pass
 
     def _get_opener(self, *, fresh: bool) -> Any:
+        since = time.monotonic()
+        with self._lock:
+            return self._get_opener_locked(fresh=fresh, since=since)
+
+    def _get_opener_locked(self, *, fresh: bool, since: float) -> Any:
         if self._opener is not None and not fresh:
             return self._opener
-        cookies = None if fresh else self._load_cached()
-        if cookies is None:
-            cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_session_cookie(c)]
-            self._save_cache(cookies)
-        self._opener = self._opener_factory(cookies)
+        failed = self._failed
+        if failed is not None and failed[0] == self._generation and failed[1] >= since:
+            # it failed while this read was waiting for it: share that instead of trying once per
+            # waiting read (a later, independent read tries again)
+            raise failed[2]
+        try:
+            cookies = None if fresh else self._load_cached()
+            if cookies is None:
+                fingerprint = mysnu._sso_fingerprint(paths.browser_state_file())
+                cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_session_cookie(c)]
+                self._save_cache(cookies, fingerprint)
+            self._opener = self._opener_factory(cookies)
+        except BaseException as e:
+            self._failed = (self._generation, time.monotonic(), e)
+            raise
+        self._generation += 1
         return self._opener
 
     def _send(self, opener: Any, path: str, data: dict[str, Any] | None, os_kind: str, want: str) -> Any:
@@ -223,14 +312,26 @@ class KrsvClient:
         return text
 
     def _call(self, path: str, data: dict[str, Any] | None, os_kind: str, want: str) -> Any:
+        since = time.monotonic()
+        with self._lock:
+            opener = self._get_opener_locked(fresh=False, since=since)
+            generation = self._generation
         try:
-            return self._send(self._get_opener(fresh=False), path, data, os_kind, want)
+            return self._send(opener, path, data, os_kind, want)
         except SessionExpired:
-            self._drop_cache()
+            with self._lock:
+                if self._generation == generation:  # nobody reopened it meanwhile: this thread does, once
+                    failed = self._failed
+                    if not (failed is not None and failed[0] == generation and failed[1] >= since):
+                        self._drop_cache()
+                    self._get_opener_locked(fresh=True, since=since)  # raises the shared failure for the others
+                opener = self._opener
         try:
-            return self._send(self._get_opener(fresh=True), path, data, os_kind, want)
+            return self._send(opener, path, data, os_kind, want)
         except SessionExpired:
-            self._drop_cache()
+            with self._lock:
+                if self._opener is opener:  # a newer session's cache is left alone
+                    self._drop_cache()
             raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
 
     def json(self, endpoint: str, data: dict[str, Any] | None = None, *, os_kind: str = "WEB") -> dict[str, Any]:
@@ -458,21 +559,37 @@ def _sector_kind(sec: dict[str, Any]) -> tuple[str, str]:
     return "seat", "좌석 예약"
 
 
+_MAX_PARALLEL = 12
+
+
+def _parallel(fn: Callable[[Any], Any], items: list[Any]) -> list[Any]:
+    """`[fn(x) for x in items]` with the independent site reads in flight together, results in order."""
+    if len(items) <= 1:
+        return [fn(x) for x in items]
+    with cf.ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL, len(items))) as ex:
+        return list(ex.map(fn, items))
+
+
 def _sectors(c: Any, libs: tuple[int, ...] = (1, 2)) -> list[dict[str, Any]]:
     cache = getattr(c, "_sector_cache", None)
     if isinstance(cache, dict) and libs in cache:
         return cache[libs]
+    floors = [(lib, floor) for lib in libs for floor in LIBRARIES[lib]["floors"]]
+
+    def read(lib_floor: tuple[int, int]) -> dict[str, Any]:
+        return c.json("getSectorList", {"libno": lib_floor[0], "floorno": lib_floor[1]})
+
+    # read together instead of half a second each, one after another
+    replies = _parallel(read, floors)
     out = []
-    for lib in libs:
-        for floor in LIBRARIES[lib]["floors"]:
-            resp = c.json("getSectorList", {"libno": lib, "floorno": floor})
-            if not _ok(resp):
-                continue
-            for sec in resp.get("SectorList") or []:
-                if isinstance(sec, dict):
-                    sec = dict(sec)
-                    sec["_libno"] = lib
-                    out.append(sec)
+    for (lib, _floor), resp in zip(floors, replies):
+        if not _ok(resp):
+            continue
+        for sec in resp.get("SectorList") or []:
+            if isinstance(sec, dict):
+                sec = dict(sec)
+                sec["_libno"] = lib
+                out.append(sec)
     try:
         if not isinstance(cache, dict):
             cache = {}
@@ -564,30 +681,42 @@ def parse_total_status(html_text: str) -> tuple[str, list[dict[str, Any]]]:
     return library, rows
 
 
+def _total_status(c: Any, first_page: str) -> dict[str, list[dict[str, Any]]]:
+    """Both libraries' live counts from the one-library-at-a-time status page.
+
+    The view is not switched back: this session is the tool's own (not the student's browser), and
+    every other page it reads names the library itself, so the next status read just starts from
+    the other library.
+    """
+    status: dict[str, list[dict[str, Any]]] = {}
+    page = first_page
+    # Up to two switches: another read on the same site session can switch the view in between,
+    # and then the same library comes back twice.
+    for i in range(3):
+        lib_name, rows = parse_total_status(page)
+        short = "본관" if "본관" in lib_name else ("관정관" if "관정관" in lib_name else lib_name)
+        if short and short not in status:
+            status[short] = rows
+        if len(status) == 2 or i == 2:
+            break
+        c.page("pc/login/changeLib")  # switch and read the other library
+        page = c.page("pc/totalstatus/list")
+    return status
+
+
 def library_seat_status(*, client: Any = None) -> dict[str, Any]:
     """Live seat counts of every reading room / room in 관정관 and 본관, with sector numbers and how each is booked."""
     c = _client(client)
-    sectors = [_sector_public(s) for s in _sectors(c)]
+    # The sector lists are read alongside the status pages, which stay in order (the site shows one
+    # library at a time and changeLib switches it).
+    with cf.ThreadPoolExecutor(max_workers=1) as ex:
+        sectors_job = ex.submit(_sectors, c)
+        status = _total_status(c, c.page("pc/totalstatus/list"))
+        sectors = [_sector_public(s) for s in sectors_job.result()]
     by_name: dict[tuple[str, str], dict[str, Any]] = {}
     for s in sectors:
         by_name[(s["library"], s["floor"], _norm(s["name"]))] = s
-    status: dict[str, list[dict[str, Any]]] = {}
-    first_lib = ""
-    for i in range(2):
-        lib_name, rows = parse_total_status(c.page("pc/totalstatus/list"))
-        short = "본관" if "본관" in lib_name else ("관정관" if "관정관" in lib_name else lib_name)
-        if i == 0:
-            first_lib = short
-        if short and short not in status:
-            status[short] = rows
-        if len(status) == 2:
-            break
-        c.page("pc/login/changeLib")  # the site shows one library at a time; switch and read the other
-    if len(status) == 2 or first_lib:
-        # put the site's library view back where it was
-        lib_now, _ = parse_total_status(c.page("pc/totalstatus/list"))
-        if first_lib and first_lib not in lib_now:
-            c.page("pc/login/changeLib")
+    missing = [lib for lib in ("관정관", "본관") if lib not in status]
     for lib, rows in status.items():
         for r in rows:
             sec = by_name.get((lib, r["floor"], _norm(r["name"])))
@@ -595,11 +724,15 @@ def library_seat_status(*, client: Any = None) -> dict[str, Any]:
                 sec = next((s for s in sectors if s["sector"] == r["sector"]), None)
             if sec is not None:
                 sec.update(free=r["free"], used=r["used"], total=r["total"])
+    out_notes = []
+    if missing:
+        out_notes.append(f"{'·'.join(missing)} 좌석 수를 이번에 못 읽었어 (같은 때 다른 조회가 사이트 화면을 바꿨을 수 있어). 다시 부르면 돼.")
     return {
         "ok": True,
         "as_of": _now().strftime("%Y-%m-%d %H:%M"),
         "sectors": sectors,
-        "notes": [
+        **({"missing_libraries": missing} if missing else {}),
+        "notes": out_notes + [
             "kind: seat=좌석 예약, room=그룹스터디룸 등 방 단위 시간 예약, onsite=현장 배정만, not_online=온라인 예약 불가, closed=이용 제한.",
             "free/used/total은 지금 이 순간의 좌석 수야 (방 단위 구역은 방 개수).",
             "열람실 예약은 당일만, 최대 6시간(연장 가능). 예약 후 30분 안에 키오스크에서 배정 확인을 안 하면 자동 반납되고, 예약 부도·미반납 5회면 10일간 배정이 막혀.",
@@ -861,13 +994,17 @@ def library_rooms_free(*, date: str = "", sector: Any = "", people: int = 0, cli
         raise security.InputValidationError("people은 정수로 줘.") from None
     groups = []
     now = _now()
-    for sec in secs:
-        day = _room_date(sec, date)
-        gmin, gmax = _group_size(c, sec)
-        if people and (people < gmin or (gmax and people > gmax)):
-            continue
+    days = [_room_date(sec, date) for sec in secs]  # date errors first, before any read
+
+    # Group sizes first (in parallel), then the free times of only the rooms that fit the group (in
+    # parallel), so a room that is left out anyway can't fail the whole lookup.
+    sizes = _parallel(lambda i: _group_size(c, secs[i]), list(range(len(secs))))
+    keep = [i for i, (gmin, gmax) in enumerate(sizes) if not (people and (people < gmin or (gmax and people > gmax)))]
+    rows_by = dict(zip(keep, _parallel(lambda i: _room_rows(c, secs[i], days[i]), keep)))
+    for i in keep:
+        sec, day, (gmin, gmax), room_rows = secs[i], days[i], sizes[i], rows_by[i]
         rooms = []
-        for r in _room_rows(c, sec, day):
+        for r in room_rows:
             slots = _slots(_s(r.get("ABLETIME")), day)
             if day == now.date():
                 cur = now.hour * 60 + now.minute

@@ -218,15 +218,52 @@ class SectorsAndStatusTest(_Clock):
         with self.assertRaises(security.InputValidationError):
             ls._find_sector(c, "99999")
 
-    def test_status_reads_both_libraries_and_restores_view(self):
+    def test_status_reads_both_libraries_with_one_switch(self):
+        # The site shows one library at a time. The session is the tool's own and every other page
+        # names its library, so the view is not switched back (that cost two more round trips).
+        for start_lib in (1, 2):
+            c = FakeKrsv()
+            c.lib = start_lib
+            out = ls.library_seat_status(client=c)
+            by = {s["sector"]: s for s in out["sectors"]}
+            self.assertEqual((by[17202]["free"], by[17202]["total"]), (470, 478))
+            self.assertEqual((by[12103]["free"], by[12103]["total"]), (3, 6))
+            self.assertEqual(by[12104]["kind"], "not_online")
+            self.assertEqual(by[12103]["book_days_ahead"], 3)
+            self.assertEqual([p for p, _ in c.pages].count("pc/login/changeLib"), 1)
+            self.assertEqual([p for p, _ in c.pages].count("pc/totalstatus/list"), 2)
+
+    def test_a_view_switched_by_another_read_is_switched_again(self):
         c = FakeKrsv()
+        real_page = c.page
+        switched = []
+
+        def page(sub_path, data=None):
+            out = real_page(sub_path, data)
+            if sub_path == "pc/login/changeLib" and not switched:
+                switched.append(1)
+                real_page(sub_path, data)  # someone else's changeLib lands at the same moment
+            return out
+
+        c.page = page
         out = ls.library_seat_status(client=c)
         by = {s["sector"]: s for s in out["sectors"]}
+        self.assertNotIn("missing_libraries", out)
         self.assertEqual((by[17202]["free"], by[17202]["total"]), (470, 478))
-        self.assertEqual((by[12103]["free"], by[12103]["total"]), (3, 6))
-        self.assertEqual(by[12104]["kind"], "not_online")
-        self.assertEqual(by[12103]["book_days_ahead"], 3)
-        self.assertEqual(c.lib, 1, "site view switched back to the first library")
+
+    def test_a_library_that_never_shows_is_reported(self):
+        c = FakeKrsv()
+        real_page = c.page
+
+        def page(sub_path, data=None):
+            if sub_path == "pc/login/changeLib":
+                return ""  # the view never moves
+            return real_page(sub_path, data)
+
+        c.page = page
+        out = ls.library_seat_status(client=c)
+        self.assertEqual(out["missing_libraries"], ["본관"])
+        self.assertIn("못 읽었어", out["notes"][0])
 
     def test_total_status_parser(self):
         lib, rows = ls.parse_total_status(TOTAL_KJ)
@@ -496,7 +533,8 @@ class SessionTest(unittest.TestCase):
         import urllib.error
 
         with mock.patch.object(ls.KrsvClient, "_load_cached", return_value=None), \
-                mock.patch.object(ls.KrsvClient, "_save_cache"), mock.patch.object(ls.KrsvClient, "_drop_cache"):
+                mock.patch.object(ls.KrsvClient, "_save_cache"), mock.patch.object(ls.KrsvClient, "_drop_cache"), \
+                mock.patch.object(ls.mysnu, "_sso_fingerprint", return_value="fp"):
             count: list[int] = []
             ok = self._client([
                 urllib.error.HTTPError("u", 999, "x", {}, None),
