@@ -16,6 +16,7 @@ Security boundaries:
 from __future__ import annotations
 
 import re
+import urllib.parse
 import uuid
 from typing import Any
 
@@ -300,26 +301,45 @@ def consent_public(form: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in form.items() if not k.startswith("_")}
 
 
-def save_consent(c: Any, consent_pgm: str, form: dict[str, Any], agreed: set[str], pgm: str) -> None:
+# Which text columns PopPersInfoAgree turns into HTML (newline -> <br>, space -> &nbsp;) before it shows the
+# rows, per section; it does this only when the FIRST row's column is non-empty, and the converted rows are
+# what it sends back in the save.
+_HTML_COLS = {
+    "uniq": ("colectItemList", "concBussList", "lawordAndBasiCtnt"),
+    "utilz": ("colectItemList", "concBussList", "lawordAndBasiCtnt"),
+    "offer1": ("offerItemList",), "offer2": ("offerItemList",), "offer3": ("offerItemList",),
+    "offer4": ("offerItemList",), "offer5": ("offerItemList",),
+}
+
+
+def consent_save_request(consent_pgm: str, form: dict[str, Any], agreed: set[str]) -> tuple[str, dict[str, Any]]:
+    """(url, body) exactly as PopPersInfoAgree's 전송 button builds them (screen code, not a live send)."""
     body: dict[str, Any] = {}
     snu: dict[str, Any] = {"persInfoConsntOrginlNo": form.get("_orig_no"), "pgmCd": consent_pgm}
     for key, _type, ds, chk, _q in _CONSENT_TYPES:
         rows = form["_rows"].get(key)
         if rows is None:
-            body[f"MSV_BSNS111_{ds}"] = []
+            body[f"MSV_BSNS111_{ds}"] = []  # unshown section: empty grid, and no radio -> key left out
             continue
+        cols = [f for f in _HTML_COLS[key] if rows and _s(rows[0].get(f)).strip()]
         conv = []
         for r in rows:
             r2 = dict(r)
-            for f in ("colectItemList", "concBussList", "lawordAndBasiCtnt", "offerItemList"):
-                if f in r2:
-                    r2[f] = _html_cell(r2[f])
+            for f in cols:
+                r2[f] = _html_cell(r2.get(f))
             conv.append(r2)
         body[f"MSV_BSNS111_{ds}"] = conv
         snu[chk] = "Y" if f"consent_{key}" in agreed else "N"
     body["SNU"] = snu
     url = COM + ("bsns/piam/insertPersInfoAgreeCtntListMsg.action" if consent_pgm == "S050202" else "bsns/piam/insertPersInfoAgreeCtntList.action")
-    c.call(url, body, pgm)
+    return url, body
+
+
+def save_consent(c: Any, consent_pgm: str, form: dict[str, Any], agreed: set[str], pgm: str = "") -> None:
+    """Send the consent save. The popup runs on the screen that opened it, so the request carries that
+    screen's program code (`consent_pgm`; the scholarship hub opens it as S050202). `pgm` is kept for callers."""
+    url, body = consent_save_request(consent_pgm, form, agreed)
+    c.call(url, body, consent_pgm or pgm)
 
 
 # ---------------------------------------------------------------------------
@@ -362,21 +382,55 @@ def load_attachments(files: Any, *, allow_arbitrary_local: bool) -> list[dict[st
 def attached_files(c: Any, attc_no: str, pgm: str) -> list[str]:
     if not attc_no:
         return []
-    rows = first_list(c.call(COM + "sstm/attc/findFileMngt.action", {"SNU": {"attcFileNo": attc_no, "masterId": attc_no}}, pgm))
+    # PopFileMngt's search row is an addRow() row (rowStatus "insert") with attcFileNo/masterId set on it.
+    search = {"rowStatus": "insert", "attcFileNo": attc_no, "masterId": attc_no}
+    rows = first_list(c.call(COM + "sstm/attc/findFileMngt.action", {"SNU": search}, pgm))
     names = [_s(r.get("orginlFileNm") or r.get("fileNm") or r.get("logicFileNm") or r.get("fileCtnt")) for r in rows]
     names = [n for n in names if n]
     if not names:
-        r = first_row(c.call(COM + "sstm/attc/findFileCtnt.action", {"SNU": {"attcFileNo": attc_no}}, pgm), "GRD_SSTM040")
+        r = first_row(c.call(COM + "sstm/attc/findFileCtnt.action", {"SNU": {"attcFileNo": attc_no}}, pgm,
+                          query={"attcFileNo": attc_no}), "GRD_SSTM040")
         if _s(r.get("fileCtnt")):
             names = [_s(r.get("fileCtnt"))]
     return names
 
 
+FILE_TOKEN_URL = "/com/file/common/issueFileToken.action"
+
+
+def file_token(c: Any, pgm: str) -> str:
+    """PopFileMngt (since 2026-11-16) asks for a one-use upload token right before each upload:
+    {"SNU": {"pgmCd": <screen program>}} -> FILE_TOKEN [{fileToken, errMsg}]. errMsg stops the upload;
+    any other failure uploads with an empty token, as the screen does."""
+    try:
+        data = c.call(FILE_TOKEN_URL, {"SNU": {"pgmCd": pgm}}, pgm)
+    except sso.SESSION_ERRORS:
+        raise
+    except Exception:
+        return ""
+    rows = _rows(data, "FILE_TOKEN")
+    if not rows:
+        return ""
+    if _s(rows[0].get("errMsg")):
+        raise RuntimeError(f"마이스누가 첨부 업로드를 받지 않았어: {_strip_html(rows[0].get('errMsg'), 200)} 신청은 보내지 않았어.")
+    return _s(rows[0].get("fileToken"))
+
+
+def upload_path(token: str) -> str:
+    # encodeURIComponent keeps A-Z a-z 0-9 - _ . ! ~ * ' ( )
+    return UPLOAD_URL + "&fileToken=" + urllib.parse.quote(token, safe="-_.!~*'()")
+
+
 def upload_attachments(c: Any, loaded: list[dict[str, Any]], pgm: str, *, attc_no: str = "") -> tuple[str, list[str]]:
-    """Upload files into one attachment group (new group unless `attc_no`); returns (attc_no, names on server)."""
+    """Upload files into one attachment group (new group unless `attc_no`); returns (attc_no, names on server).
+
+    Same steps as the common file popup (PopFileMngt): group id = existing or a new lower-case UUID used as
+    attcFileNo and masterId, a fresh token per file, multipart form attcFileNo/masterId/attcFile/pgtFlag=2nd/
+    outSidDvs="" posted to the upload URL with &fileToken=..., then the list is read back."""
     group = attc_no or str(uuid.uuid4())
     for f in loaded:
-        c.upload(UPLOAD_URL, {"attcFileNo": group, "masterId": group, "pgtFlag": "2nd", "outSidDvs": ""}, [f])
+        token = file_token(c, pgm)
+        c.upload(upload_path(token), {"attcFileNo": group, "masterId": group, "pgtFlag": "2nd", "outSidDvs": ""}, [f])
     names = attached_files(c, group, pgm)
     if len(names) < len(loaded):
         raise RuntimeError(

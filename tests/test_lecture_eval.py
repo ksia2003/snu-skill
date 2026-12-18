@@ -37,7 +37,7 @@ class FakeShine:
         self.surveys = [{"surveySeq": "55", "surveyKorTtl": "수업 만족도 설문", "frDt": "20990301", "toDt": "20990330",
                          "surveyDtYn": "Y", "surveyCnt": 0, "surveyTypeFgNm": "강좌"}]
 
-    def call(self, path: str, body: dict, pgm: str) -> dict:
+    def call(self, path: str, body: dict, pgm: str, **kw) -> dict:
         self.calls.append((path, body))
         name = path.rsplit("/", 1)[1]
         if name == "findUniCommonDefaultSchaffSche.action":

@@ -153,7 +153,9 @@ class FakeAthletics:
         raise AssertionError(path)
 
     def post(self, path, data, *, want="json", referer=""):
-        self.calls.append(("post", path, dict(data)))
+        self.calls.append(("post", path, data if isinstance(data, list) else dict(data)))
+        if isinstance(data, list):
+            return self.post_result
         if data.get("md") == "reqmobileauthtoken":
             return self.login_results.pop(0) if self.login_results else {"result": True, "crtfc_no": "42"}
         if data.get("md") == "loginmobilauth":
@@ -332,12 +334,16 @@ class Booking(_DataDir):
         self.assertEqual(out["status"], "sent")
         post = [c for c in fake.calls if c[0] == "post"][-1]
         self.assertEqual(post[1], "/facility/reservation")
-        data = post[2]
-        self.assertEqual(data["time_value[]"], ["11,12", "13,14"])
-        self.assertEqual(data["member_name[]"], ["가짜0", "가짜1", "가짜2"])
-        self.assertEqual(data["member_hakbun[]"], ["2099-00000", "2099-00001", "2099-00002"])
-        self.assertEqual((data["agree"], data["mode"], data["ajax"]), ("y", "save", "y"))
-        self.assertNotIn("q", data)
+        pairs = post[2]
+        # jQuery serialize: document order, repeats kept, unchecked boxes left out; no ajax=y on a POST
+        self.assertEqual(pairs, [
+            ("mode", "save"), ("facility_idx", "901"), ("date", "2099-03-04"),
+            ("time_value[]", "11,12"), ("time_value[]", "13,14"),
+            ("member_name[]", "가짜0"), ("member_hakbun[]", "2099-00000"),
+            ("member_name[]", "가짜1"), ("member_hakbun[]", "2099-00001"),
+            ("member_name[]", "가짜2"), ("member_hakbun[]", "2099-00002"),
+            ("agree", "y"),
+        ])
 
     def test_site_refusal_is_reported(self):
         fake = FakeAthletics(logged_in=True, post_result={"errcode": 1, "message": "이번 주 예약 횟수를 넘었습니다."})

@@ -56,3 +56,5 @@
    - 환경변수 `SNU_DISCORD_BOT_TOKEN` 설정 후 `--discord-channel <채널ID>` 지정
 3. **서버 CLI 어댑터 전송**:
    - 실행 환경에 `discord-api` 도구가 설치되어 있을 때 `--discord-channel <채널ID>` 지정
+
+실행 도구마다 실제 전송으로 확인했는지(`request_verified`)와 학교 화면 대조 상태는 [acts.md](acts.md)에 있다.

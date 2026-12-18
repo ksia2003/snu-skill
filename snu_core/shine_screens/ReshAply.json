@@ -1,0 +1,79 @@
+{
+ "screen": "/shine/uni/sreg/modi/ReshAply.html",
+ "containers": {
+  "dFrmSreg404": [
+   [
+    "thtmShyr",
+    ""
+   ],
+   [
+    "accpStFgNm",
+    ""
+   ],
+   [
+    "schyy",
+    ""
+   ],
+   [
+    "shtmFgNm",
+    ""
+   ],
+   [
+    "schregModAplyDt",
+    ""
+   ],
+   [
+    "schregModFg",
+    ""
+   ],
+   [
+    "schregModResnFg",
+    ""
+   ],
+   [
+    "regFg",
+    ""
+   ],
+   [
+    "enstDt",
+    ""
+   ],
+   [
+    "dcmiDt",
+    ""
+   ],
+   [
+    "hmcmDt",
+    ""
+   ],
+   [
+    "attachNoNm",
+    ""
+   ],
+   [
+    "cnclAplyDt",
+    ""
+   ],
+   [
+    "schregModCnclAplyResnFg",
+    ""
+   ],
+   [
+    "cnclResn",
+    ""
+   ]
+  ],
+  "dFrmHurt200": [
+   [
+    "handTelno",
+    ""
+   ]
+  ]
+ },
+ "disabled": {
+  "dFrmSreg404": [
+   "schregModFg",
+   "regFg"
+  ]
+ }
+}

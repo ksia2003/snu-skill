@@ -163,7 +163,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 등록금 얼마·장학 감면·가상계좌·납부했는지·분납 되는지 (예: "이번 학기 등록금 얼마야?", "등록금 냈어?") | `"$SNU" mysnu tuition [--year 2026 --term 1\|2\|여름\|겨울]` |
 | 등록금 분납 신청·취소 (기본 미리 보기) | `"$SNU" mysnu installment apply --reason "<사유>" --guardian-consent [--execute]` / `"$SNU" mysnu installment cancel [--execute]` |
 | 뗄 수 있는 증명서·발급 내역·PDF 받기 (예: "재학증명서 뽑아줘") | `"$SNU" mysnu cert list` / `"$SNU" mysnu cert history` / `"$SNU" mysnu cert download <id>` |
-| 전자증명서 발급 신청 (무료, 기본 미리 보기) | `"$SNU" mysnu cert issue <코드[:국문부수[:영문부수]]> [--purpose <영문 사용처>] [--opt optVal4=<연도>] [--execute]` |
+| 전자증명서 발급 신청 (무료, 기본 미리 보기) | `"$SNU" mysnu cert issue <코드[:국문부수[:영문부수]]> [--opt optVal4=<연도>] [--execute]` |
 | 이번 학기 등록금 고지서 PDF 저장 (출력 기간에만) | `"$SNU" mysnu bill-pdf [--reason <저장 사유>] [--layout 1\|2]` |
 | 인터넷 출력 증명서 (학생 윈도우 PC 파이어폭스로 넘김) | `"$SNU" mysnu cert print <코드[:부수]> [--open]` → 결과의 `pdf_alternative`(전자증명서로 되면)와 `student_steps`·`print_url`을 학생에게 전달 |
 | 종이 증명서 우편 신청 (배송비 무통장입금, 기본 미리 보기) | `"$SNU" mysnu cert postal-info` → `"$SNU" mysnu cert postal <코드[:부수]> --name <받는사람> --zip <우편번호> --address <주소> [--detail <상세>] --phone <전화> --mobile <휴대폰> --email <메일> [--seal <봉인매수>] [--overseas-rate <요금code> --country <나라>] [--applicant-phone <신청자 전화>] [--execute]` |
@@ -318,3 +318,4 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 - 수강편람 강좌·강의계획서·실시간 여석·도서관 교재 연동, 시간표 확인, 수강신청 실행 안내: [references/sugang.md](references/sugang.md)
 - 로컬 MCP(`snu mcp`, Claude Desktop·Cursor) 연결: [references/connectors.md](references/connectors.md)
 - 차기 서울대 서비스 모듈 확장 규약: [references/extending.md](references/extending.md)
+- 실행 도구가 보내는 요청의 근거(학교 화면 대조)와 실제 전송 확인 상태: [references/acts.md](references/acts.md)

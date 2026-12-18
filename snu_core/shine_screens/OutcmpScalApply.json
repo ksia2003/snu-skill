@@ -1,0 +1,79 @@
+{
+ "screen": "/shine/uni/scho/stdw/OutcmpScalApply.html",
+ "containers": {
+  "dFrmSreg101": [
+   [
+    "searchStdno",
+    ""
+   ],
+   [
+    "searchKorNm",
+    ""
+   ],
+   [
+    "searchSussNm",
+    ""
+   ],
+   [
+    "searchSchyy",
+    ""
+   ],
+   [
+    "searchShtmFg",
+    ""
+   ],
+   [
+    "searchDetaShtmFg",
+    ""
+   ],
+   [
+    "searchDetaBussCd",
+    ""
+   ],
+   [
+    "adminCheck",
+    ""
+   ],
+   [
+    "adminTime",
+    ""
+   ],
+   [
+    "today",
+    ""
+   ],
+   [
+    "msgChk",
+    ""
+   ]
+  ],
+  "dFrmScho150": [
+   [
+    "outcmpScalTypeFg",
+    ""
+   ],
+   [
+    "remk",
+    ""
+   ]
+  ],
+  "dFrmScho450": [
+   [
+    "attachNm",
+    ""
+   ],
+   [
+    "attachNo",
+    ""
+   ]
+  ]
+ },
+ "disabled": {
+  "dFrmScho150": [
+   "outcmpScalTypeFg"
+  ],
+  "dFrmScho450": [
+   "attachNm"
+  ]
+ }
+}

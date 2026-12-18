@@ -142,7 +142,7 @@ class BillPdfTest(_Tmp):
         def __init__(self, std_fg="U060100001"):
             self.std_fg = std_fg
 
-        def call(self, path, body, pgm):
+        def call(self, path, body, pgm, **kw):
             if path.endswith("findTuitNotiDocPrn02.action"):
                 return {"SNU": [{"regStdFg": self.std_fg}]}
             if path.endswith("findRecherPnfeNotiDocPrn02.action"):

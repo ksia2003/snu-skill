@@ -343,7 +343,7 @@ class CounselTests(unittest.TestCase):
         code = ex.COUNSEL_KINDS["learning"][0]
         return {
             f"/ptfol/cusl/cldr/{code}/snu/index.do": COUNSEL_WEEK_HTML,
-            f"/ptfol/cusl/cldr/{code}/snu/dialog/nowIndex.do": COUNSEL_DIALOG_HTML,
+            ("POST", f"/ptfol/cusl/cldr/{code}/snu/dialog/nowIndex.do"): COUNSEL_DIALOG_HTML,
             ("POST", f"/ptfol/cusl/cldr/{code}/snu/dialog/nowProc.do"): {"result": "1"},
             ex.MY_LISTS["counselling"]["path"]: COUNSEL_MINE_HTML,
             ("POST", f"/ptfol/cusl/cldr/{code}/snu/dialog/nowProc.do#cancel"): {"result": "1"},

@@ -92,16 +92,25 @@ def _is_login_gate(text: str) -> bool:
     return "/student/login/login?redirect_url=" in head and len(text) < 2000
 
 
-def _encode_multipart(fields: list[tuple[str, str]], files: list[tuple[str, dict[str, Any]]]) -> tuple[bytes, str]:
+def _crlf(v: str) -> str:
+    return re.sub(r"\r\n|\r|\n", "\r\n", v)
+
+
+def _encode_multipart(fields: list[tuple[str, Any]], files: list[tuple[str, dict[str, Any]]] | None = None) -> tuple[bytes, str]:
+    """multipart/form-data the way a browser encodes `new FormData(form)`: entries in order (a dict value is a
+    file part, in place), line breaks in names and values as CRLF, and `"` CR LF in names/filenames as
+    %22 %0D %0A."""
     boundary = "----snuskill" + uuid.uuid4().hex
 
     def _q(s: str) -> str:
-        return s.replace("\\", "\\\\").replace('"', "%22").replace("\r", " ").replace("\n", " ")
+        return _crlf(s).replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
 
     parts: list[bytes] = []
-    for k, v in fields:
-        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{_q(k)}"\r\n\r\n{"" if v is None else v}\r\n'.encode("utf-8"))
-    for field, f in files:
+    for field, f in list(fields) + list(files or []):
+        if not isinstance(f, dict):
+            v = "" if f is None else _crlf(str(f))
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{_q(field)}"\r\n\r\n{v}\r\n'.encode("utf-8"))
+            continue
         parts.append(
             f'--{boundary}\r\nContent-Disposition: form-data; name="{_q(field)}"; filename="{_q(f["name"])}"\r\n'
             f'Content-Type: {f.get("content_type") or "application/octet-stream"}\r\n\r\n'.encode("utf-8")
@@ -1450,9 +1459,12 @@ class _FormParser(HTMLParser):
         self._option: dict[str, Any] | None = None
         self._textarea: dict[str, Any] | None = None
         self._file_required = False
+        self._pos = 0  # tree order of every named control (what FormData walks)
 
     # -- helpers
     def _add(self, ctl: dict[str, Any]) -> None:
+        ctl["pos"] = self._pos
+        self._pos += 1
         ctl["question"] = self.question
         ctl["row_label"] = self.row_label
         if self.in_form:
@@ -1513,9 +1525,11 @@ class _FormParser(HTMLParser):
                     self._file_required = True
                 return
             ctl = {"tag": "input", "type": typ, "name": name, "id": a.get("id", ""), "title": a.get("title", ""), "value": a.get("value", ""),
+                   "has_value": "value" in a,
                    "placeholder": a.get("placeholder", ""), "checked": "checked" in a, "disabled": "disabled" in a, "readonly": "readonly" in a, **fl}
             if typ == "file":
                 ctl["required"] = self._file_required
+                ctl["multiple"] = "multiple" in a
                 self._file_required = False
             if typ in ("radio", "checkbox"):
                 if self._li:
@@ -1573,6 +1587,30 @@ class _FormParser(HTMLParser):
             self._textarea["value"] += data
 
 
+def _box_value(ctl: dict[str, Any]) -> str:
+    """A checkbox/radio's submitted value: its value attribute, or "on" when it has none."""
+    return ctl.get("value", "") if ctl.get("has_value", True) else "on"
+
+
+def _page_toggles(text: str, controls: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The page's own inline rules that switch a field with another box:
+    `$("[name='X']").attr("disabled", !$("#ID").is(":checked"))` (X is left out of the request unless box ID
+    is ticked) and `$("#ID").on('click', ... $("#X").attr('class', "{'required':true}") ...)` (X becomes
+    required while box ID is ticked)."""
+    by_id = {c["id"]: c for c in controls if c.get("id")}
+    out: dict[str, dict[str, Any]] = {}
+    for m in re.finditer(r"""\$\(\s*["']\[name=['"]?([\w\[\]]+)['"]?\]["']\s*\)\.attr\(\s*["']disabled["']\s*,\s*!\s*\$\(\s*["']#([\w-]+)["']\s*\)\.is\(\s*["']:checked["']\s*\)\s*\)""", text):
+        anchor = by_id.get(m.group(2))
+        if anchor and anchor.get("type") in ("radio", "checkbox"):
+            out.setdefault(m.group(1), {})["enabled_by"] = {"name": anchor["name"], "value": _box_value(anchor)}
+    for m in re.finditer(r"""\$\(\s*["']#([\w-]+)["']\s*\)\.on\(\s*['"]click['"]\s*,\s*function\s*\(\s*\)\s*\{(.{0,600}?)\}\s*\)""", text, re.S):
+        anchor = by_id.get(m.group(1))
+        t = re.search(r"""\$\(\s*["']#([\w-]+)["']\s*\)\.attr\(\s*['"]class['"]\s*,\s*['"]\{\\?'required\\?'\s*:\s*true\}""", m.group(2))
+        if anchor and t and t.group(1) in by_id and anchor.get("type") in ("radio", "checkbox"):
+            out.setdefault(by_id[t.group(1)]["name"], {})["required_by"] = {"name": anchor["name"], "value": _box_value(anchor)}
+    return out
+
+
 def parse_form(page_html: str, form_id: str = "programRegistFrm") -> dict[str, Any]:
     """The site's application form as a list of fields (in page order) plus consent boxes and page defaults."""
     text = _nocomment(page_html)
@@ -1599,7 +1637,8 @@ def parse_form(page_html: str, form_id: str = "programRegistFrm") -> dict[str, A
                 if m:
                     detail = _plain(m.group(1))[:2000]
             full = " ".join(x for x in (q if q and q not in stmt else "", stmt) if x).strip()
-            consents.append({"id": cid, "field": ctl["name"], "inside_form": inside, "statement": full, "details": detail, "required": True})
+            consents.append({"id": cid, "field": ctl["name"], "inside_form": inside, "statement": full, "details": detail, "required": True,
+                             "pos": ctl["pos"], "value": _box_value(ctl), "checked": ctl.get("checked", False), "disabled": ctl.get("disabled", False)})
             continue
         if not inside:
             continue
@@ -1612,13 +1651,15 @@ def parse_form(page_html: str, form_id: str = "programRegistFrm") -> dict[str, A
                 if ctl.get("title") and ctl.get("title") != f.get("question") and f.get("_title_mixed") is None:
                     f["_title_mixed"] = True
                     f["question"] = ctl.get("row_label") or ctl.get("question") or f["question"]
-                f["options"].append({"value": ctl.get("value", ""), "label": ctl.get("label") or ctl.get("title") or ctl.get("value", ""), "checked": ctl.get("checked", False)})
+                f["options"].append({"value": _box_value(ctl), "label": ctl.get("label") or ctl.get("title") or ctl.get("value", ""), "checked": ctl.get("checked", False),
+                                     "pos": ctl["pos"], "id": ctl.get("id", ""), "disabled": ctl.get("disabled", False)})
                 f["required"] = f.get("required", False) or bool(ctl.get("required"))
             continue
         f = {k: v for k, v in ctl.items() if k not in ("tag", "label")}
         f.pop("_title_mixed", None)
         if ctl["type"] in ("radio", "checkbox"):
-            f["options"] = [{"value": ctl.get("value", ""), "label": ctl.get("label") or ctl.get("title") or ctl.get("value", ""), "checked": ctl.get("checked", False)}]
+            f["options"] = [{"value": _box_value(ctl), "label": ctl.get("label") or ctl.get("title") or ctl.get("value", ""), "checked": ctl.get("checked", False),
+                             "pos": ctl["pos"], "id": ctl.get("id", ""), "disabled": ctl.get("disabled", False)}]
             f["question"] = ctl.get("title") or ctl.get("question", "")
             f.pop("value", None)
         elif ctl["type"] in ("textarea", "file"):
@@ -1637,6 +1678,7 @@ def parse_form(page_html: str, form_id: str = "programRegistFrm") -> dict[str, A
         "fields": fields,
         "consents": consents,
         "defaults": defaults,
+        "toggles": _page_toggles(text, p.controls),
         "form_type": insert.group(2) if insert and insert.group(1) == "insert" else "",
         "mode": insert.group(1) if insert else "",
     }
@@ -1721,16 +1763,53 @@ def describe_form(form: dict[str, Any], *, skip: frozenset[str] = frozenset()) -
     return out
 
 
+class _FileSlot:
+    """Marks where a page's <input type="file"> sits among the form's entries (FormData keeps that order)."""
+
+    def __repr__(self) -> str:
+        return "<file input>"
+
+
+FILE_SLOT = _FileSlot()
+# FormData sends an untouched <input type="file"> as one empty part (filename="", application/octet-stream).
+EMPTY_FILE = {"name": "", "data": b"", "content_type": "application/octet-stream"}
+
+# program.insert(type): which hidden `_arr` fields it fills from the ticked boxes before `new FormData(form)`.
+# survey_group "0" / other picks the set for B1 and C4; None = sets the field to ''.
+_ARR_RULES: dict[str, Any] = {
+    "A1": {"*": ["ans_4"]},
+    "B1": {"0": ["ans_1", "ans_6", "ans_12"], "*": ["ans_18"]},
+    "C1": {"*": ["ans_2"]},
+    "C2": {"*": []},
+    "C3": {"*": []},
+    "C4": {"0": ["ans_1", "ans_3", "ans_5"], "*": None},
+    "VR": {"*": []},
+}
+_UPDATE_ARR = ["ans_1", "ans_2", "ans_3", "ans_4", "ans_5", "ans_6", "ans_12", "ans_18"]  # program.update()
+
+
+def _one_line(v: str) -> str:
+    """A text <input>'s value: the browser strips line breaks from it."""
+    return re.sub(r"[\r\n]", "", v)
+
+
 def fill_form(
     form: dict[str, Any],
     answers: dict[str, Any],
     *,
     fixed: dict[str, str] | None = None,
     use_current: bool = False,
-) -> tuple[list[tuple[str, str]], list[str], list[str], dict[str, Any]]:
-    """-> (fields to send in page order, missing, problems, chosen answers for display)."""
+    consents_on: Any = (),
+) -> tuple[list[tuple[str, Any]], list[str], list[str], dict[str, Any]]:
+    """-> (entries to send in the page's tree order, missing, problems, chosen answers for display).
+
+    The entries are what `new FormData(#programRegistFrm)` holds once the answers are entered and the
+    site's program.insert/update has filled its hidden `_arr` fields: disabled controls left out, ticked
+    boxes at their own place, every file input as FILE_SLOT (see _place_files), and the consent boxes
+    named in `consents_on` (ids) when they sit inside the form."""
     fixed = dict(fixed or {})
     fields = form["fields"]
+    toggles = form.get("toggles") or {}
     chosen: dict[str, Any] = {}
     problems: list[str] = []
     resolved: dict[str, Any] = {}
@@ -1761,77 +1840,103 @@ def fill_form(
             continue
         else:
             resolved[f["name"]] = "" if val is None else str(val)
-    out: list[tuple[str, str]] = []
+
+    def ticked(name: str) -> list[dict[str, Any]]:
+        """Options of a radio/checkbox group that end up checked, in tree order."""
+        f = next((x for x in fields if x["name"] == name and x["type"] in ("radio", "checkbox")), None)
+        if f is None:
+            return []
+        if name in resolved:
+            want = resolved[name] if isinstance(resolved[name], list) else [resolved[name]]
+            return [o for o in f["options"] if o["value"] in want]
+        cur = [o for o in f["options"] if o.get("checked")]  # boxes the page itself ticks
+        return cur[-1:] if f["type"] == "radio" else cur
+
+    def is_on(ref: dict[str, Any]) -> bool:
+        return any(o["value"] == ref["value"] for o in ticked(ref["name"]))
+
+    # hidden `_arr` fields the site's script fills right before building the FormData
+    arr: dict[str, str] = {}
+    hidden_names = {f["name"] for f in fields if f["type"] == "hidden"}
+    survey_group = next((_s(f.get("value")) for f in fields if f["name"] == "survey_group"), "")
+    if form.get("mode") == "update":
+        for base in _UPDATE_ARR:
+            arr[base + "_arr"] = "".join(o["value"] for o in ticked(base))
+    elif form.get("form_type") in _ARR_RULES:
+        rule = _ARR_RULES[form["form_type"]]
+        bases = rule.get(survey_group, rule["*"]) if survey_group == "0" else rule["*"]
+        if bases is None:  # C4 with another survey group: the script blanks them
+            for base in ("ans_1", "ans_3", "ans_5"):
+                arr[base + "_arr"] = ""
+        else:
+            for base in bases:
+                arr[base + "_arr"] = "".join(o["value"] for o in ticked(base))
+    else:  # a form type the script does not know: fill each `_arr` from its own boxes
+        for name in hidden_names:
+            if name.endswith("_arr") and any(f["name"] == name[:-4] and f["type"] in ("radio", "checkbox") for f in fields):
+                arr[name] = "".join(o["value"] for o in ticked(name[:-4]))
+
+    entries: list[tuple[int, str, Any]] = []
     missing: list[str] = []
-    checkbox_values: dict[str, list[str]] = {}
     for f in fields:
-        if f["type"] == "checkbox":
-            if f["name"] in resolved:
-                checkbox_values[f["name"]] = resolved[f["name"]]
-            elif use_current:
-                checkbox_values[f["name"]] = [o["value"] for o in f["options"] if o.get("checked")]
-    for f in fields:
-        name, typ = f["name"], f["type"]
-        if typ == "file":
-            continue
-        if typ == "select" and f.get("disabled"):
-            continue
+        name, typ, pos = f["name"], f["type"], f["pos"]
         label = f.get("question") or name
+        tg = toggles.get(name, {})
+        if tg.get("enabled_by"):
+            if not is_on(tg["enabled_by"]):
+                continue  # the page disables it, so the browser leaves it out
+        elif f.get("disabled"):
+            continue
+        required = bool(f.get("required"))
+        if tg.get("required_by"):
+            required = is_on(tg["required_by"])
+        if typ == "file":
+            entries.append((pos, name, FILE_SLOT))
+            continue
         if name in fixed:
-            out.append((name, fixed[name]))
+            entries.append((pos, name, fixed[name]))
             continue
         if typ == "hidden":
-            if name.endswith("_arr") and name[:-4] in checkbox_values:
-                out.append((name, "".join(checkbox_values[name[:-4]])))
-            else:
-                out.append((name, _s(f.get("value"))))
+            entries.append((pos, name, arr[name] if name in arr else f.get("value", "")))
             continue
         att = f.get("attached_to")
-        if att:
-            parent = resolved.get(att["name"])
-            if parent is None and use_current:
-                pf = _find_field(fields, att["name"])
-                parent = next((o["value"] for o in (pf or {}).get("options", []) if o.get("checked")), None)
-            selected = att["value"] in (parent if isinstance(parent, list) else [parent])
-            if not selected and f.get("required"):
+        if att and not tg:
+            selected = is_on(att)
+            if not selected and required:
                 continue  # the site disables this box unless its option is picked
-        if typ == "radio":
-            v = resolved.get(name)
-            if v is None:
-                cur = next((o["value"] for o in f["options"] if o.get("checked")), None)
-                v = cur if (use_current or cur) else None
-            if v is None:
-                if f.get("required"):
-                    missing.append(f"{name}: {label}")
-                continue
-            out.append((name, v))
-            chosen[name] = v
-        elif typ == "checkbox":
-            vals = checkbox_values.get(name, [])
-            if not vals and f.get("required"):
+        if typ in ("radio", "checkbox"):
+            opts = ticked(name)
+            if typ == "radio":
+                opts = opts[-1:]
+            if not opts and required:
                 missing.append(f"{name}: {label}")
-            for v in vals:
-                out.append((name, v))
-            if vals:
-                chosen[name] = vals
+            for o in opts:
+                if not o.get("disabled"):
+                    entries.append((o["pos"], name, o["value"]))
+            if opts:
+                chosen[name] = opts[0]["value"] if typ == "radio" else [o["value"] for o in opts]
         elif typ == "select":
             v = resolved.get(name)
             if v is None:
                 sel = next((o["value"] for o in f["options"] if o.get("selected")), None)
                 v = sel if sel is not None else form["defaults"].get(name)
             if v is None or v == "":
-                if f.get("required"):
+                if required:
                     missing.append(f"{name}: {label}")
-                v = ""
-            out.append((name, v))
+                    v = ""
+                else:  # an untouched select sends its first option
+                    v = f["options"][0]["value"] if f.get("options") else ""
+            entries.append((pos, name, v))
             if v:
                 chosen[name] = v
         else:
             v = resolved.get(name)
             if v is None:
                 v = _s(f.get("value")) if (use_current or f.get("readonly") or f.get("value")) else ""
-            v = v.replace("\r\n", "\n")
-            if not v.strip() and f.get("required"):
+            v = v.replace("\r\n", "\n").replace("\r", "\n")
+            if typ != "textarea":
+                v = _one_line(v)
+            if not v.strip() and required:
                 missing.append(f"{name}: {label}")
             mb = f.get("max_bytes")
             if mb and _utf8_len(v) > mb:
@@ -1843,16 +1948,44 @@ def fill_form(
                 problems.append(f"'{label}'는 전화번호 형식(숫자와 -)으로 줘.")
             if v and fmt == "date" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
                 problems.append(f"'{label}'는 YYYY-MM-DD로 줘.")
-            out.append((name, v))
+            entries.append((pos, name, v))
             if v:
                 chosen[name] = "(본인 정보, 표시 안 함)" if name in PERSONAL_FIELDS else v
-    return out, missing, problems, chosen
+    on = set(consents_on or ())
+    for cs in form.get("consents", []):
+        if cs.get("inside_form") and cs["id"] in on and not cs.get("disabled") and "pos" in cs:
+            entries.append((cs["pos"], cs["field"], cs.get("value", "on")))
+    entries.sort(key=lambda e: e[0])
+    return [(n, v) for _, n, v in entries], missing, problems, chosen
 
 
-def _mask_fields(pairs: list[tuple[str, str]]) -> list[list[str]]:
+def _place_files(pairs: list[tuple[str, Any]], files: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+    """Put the attachments where the page's file input sits (one part per file); a file input left empty
+    becomes the empty part FormData sends. Files with no file input in the form (inputs the page adds on
+    click, at the end of the form) go last."""
+    out: list[tuple[str, Any]] = []
+    pending = list(files or [])
+    for k, v in pairs:
+        if v is FILE_SLOT:
+            if pending:
+                out += [(k, f) for f in pending]
+                pending = []
+            else:
+                out.append((k, dict(EMPTY_FILE)))
+        else:
+            out.append((k, v))
+    out += [("file[]", f) for f in pending]
+    return out
+
+
+def _mask_fields(pairs: list[tuple[str, Any]]) -> list[list[str]]:
     shown = []
     for k, v in pairs:
-        if k in PERSONAL_FIELDS:
+        if v is FILE_SLOT:
+            shown.append([k, "(파일 칸: 첨부한 파일, 없으면 빈 파일 칸 그대로)"])
+        elif isinstance(v, dict):
+            shown.append([k, f"(파일: {v.get('name')})" if v.get("name") else "(빈 파일 칸: 파일 없음)"])
+        elif k in PERSONAL_FIELDS:
             shown.append([k, "(본인 정보, 표시 안 함)" if v else ""])
         else:
             shown.append([k, v if len(v) <= 300 else v[:300] + "…"])
@@ -1907,7 +2040,7 @@ def _site_result(resp: dict[str, Any]) -> dict[str, Any]:
 # Acts: apply / book, edit, cancel
 # ---------------------------------------------------------------------------
 
-UNVERIFIED_NOTE = "이 요청 모양은 사이트 스크립트(program.js / mentoring.js)에서 읽은 것이고 실제로 보내서 확인한 적은 없어 (verified=false)."
+UNVERIFIED_NOTE = "학교 화면 코드(program.js / mentoring.js와 신청서 화면)와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어 (verified=false)."
 SLOT_GROUPS = ("G02", "G11")  # the slot is part of the application itself
 MAX_ATTACH = 5
 
@@ -2076,7 +2209,8 @@ def career_program_apply(
         fixed.update(consl_ymd=slot["date"], consl_time=slot["time_code"])
     if g == "G11" and slot:
         fixed.update(consl_ymd=slot["date"], consl_time=slot["time_code"], vr_room=slot.get("room") or "VR10")
-    pairs, missing, fill_problems, chosen = fill_form(form, answers, fixed=fixed)
+    confirmed = _confirmations(confirm)
+    pairs, missing, fill_problems, chosen = fill_form(form, answers, fixed=fixed, consents_on=confirmed)
     problems += fill_problems
     file_fields = [f for f in form["fields"] if f["type"] == "file"]
     files = _load_attachments(attachments, allow_arbitrary_local=allow_arbitrary_local)
@@ -2084,11 +2218,8 @@ def career_program_apply(
         problems.append("이 신청서에는 파일을 올리는 칸이 없어.")
     if file_fields and file_fields[0].get("required") and not files:
         missing.append(f"attachments: {file_fields[0].get('question') or '첨부파일'}")
-    confirmed = _confirmations(confirm)
     need = [x for x in form["consents"] if x["id"] not in confirmed]
-    for cs in form["consents"]:
-        if cs["id"] in confirmed and cs["inside_form"]:
-            pairs.append((cs["field"], "on"))
+    pairs = _place_files(pairs, files)
     skip = frozenset({"consl_ymd", "consl_time", "vr_room"})
     api = "/api/program/vrInsert" if g == "G11" else "/api/program/programInsert"
     result: dict[str, Any] = {
@@ -2104,6 +2235,7 @@ def career_program_apply(
         "answers": chosen,
         "request": {"method": "POST", "url": ORIGIN + api, "encoding": "multipart/form-data", "fields": _mask_fields(pairs),
                     "files": [f["name"] for f in files], "verified": False},
+        "request_verified": False,
         "notes": [UNVERIFIED_NOTE, "학번·이름·소속은 사이트가 신청서에 미리 넣어 두는 값을 그대로 보내고, 결과에는 보여 주지 않아."],
     }
     if g == "G06":
@@ -2127,7 +2259,7 @@ def career_program_apply(
         result.update(status="preview", message="신청할 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 신청해.")
         return result
     c.page(path, params)  # fresh CSRF token from the form page right before sending
-    resp = c.post(api, pairs, files=[("file[]", f) for f in files], multipart=True, referer=referer)
+    resp = c.post(api, pairs, multipart=True, referer=referer)
     result["executed"] = True
     result.update(_site_result(resp))
     if result["ok"]:
@@ -2169,6 +2301,7 @@ def career_program_cancel(application_id: Any, *, kind: str = "program", execute
         "application_id": aid,
         "request": {"method": "POST", "url": ORIGIN + api, "encoding": "application/x-www-form-urlencoded",
                     "fields": [["program_apply_index", str(aid)]], "verified": False},
+        "request_verified": False,
         "notes": [UNVERIFIED_NOTE],
     }
     if row is None:
@@ -2229,11 +2362,15 @@ def career_program_edit(
         return {**base, "status": "not_supported", "application": row, "message": "수정 화면에서 신청서 양식을 찾지 못했어. 취소 후 다시 신청해 줘."}
     if form["mode"] != "update":
         return {**base, "status": "not_supported", "application": row, "message": "이 화면은 수정 양식이 아니야 (사이트가 수정을 막아 둔 신청일 수 있어)."}
-    pairs, missing, problems, chosen = fill_form(form, answers, use_current=True)
+    pairs, missing, problems, chosen = fill_form(form, answers, use_current=True,
+                                                 consents_on={cs["id"] for cs in form["consents"] if cs.get("checked")})
     if not any(k == "category_code" and v for k, v in pairs):
         if any(f["name"] == "category_code" for f in form["fields"]):
             missing.append("category_code: 프로그램명(카테고리)")
     files = _load_attachments(attachments, allow_arbitrary_local=allow_arbitrary_local)
+    if files and not any(f["type"] == "file" for f in form["fields"]):
+        problems.append("이 수정 화면에는 파일을 올리는 칸이 없어.")
+    pairs = _place_files(pairs, files)
     referer = link
     result: dict[str, Any] = {
         **base,
@@ -2243,6 +2380,7 @@ def career_program_edit(
         "answers": chosen,
         "request": {"method": "POST", "url": ORIGIN + "/api/program/programUpdate", "encoding": "multipart/form-data",
                     "fields": _mask_fields(pairs), "files": [f["name"] for f in files], "verified": False},
+        "request_verified": False,
         "notes": [UNVERIFIED_NOTE],
     }
     if missing or problems:
@@ -2252,7 +2390,7 @@ def career_program_edit(
         result.update(status="preview", message="수정할 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 바꿔.")
         return result
     c.page(u.path, params or None)
-    resp = c.post("/api/program/programUpdate", pairs, files=[("file[]", f) for f in files], multipart=True, referer=referer)
+    resp = c.post("/api/program/programUpdate", pairs, multipart=True, referer=referer)
     result["executed"] = True
     result.update(_site_result(resp))
     result["status"] = "updated" if result["ok"] else "refused"
@@ -2266,8 +2404,10 @@ def career_program_edit(
 
 
 def _text_to_html(text: str) -> str:
+    """Plain text -> the HTML CKEditor 4's getData() gives for it (what mentoquInsert copies into #editor):
+    one <p> per paragraph, <br /> for a line break, a blank line between blocks and a trailing newline."""
     paras = [p for p in re.split(r"\n\s*\n", text.replace("\r\n", "\n").strip()) if p.strip()]
-    return "".join("<p>" + html_lib.escape(p.strip()).replace("\n", "<br />") + "</p>" for p in paras)
+    return "".join("<p>" + html_lib.escape(p.strip(), quote=False).replace("\n", "<br />\n") + "</p>\n\n" for p in paras)[:-1] if paras else ""
 
 
 def career_mentoring_ask(
@@ -2307,6 +2447,7 @@ def career_mentoring_ask(
         answers["content"] = _text_to_html(content)
     pairs, missing, problems, chosen = fill_form(form, answers)
     files = _load_attachments(attachments, allow_arbitrary_local=allow_arbitrary_local)
+    pairs = _place_files(pairs, files)  # "파일 추가" adds file inputs at the end of the form
     mentor = _mentor_card(page[page.find("<section") :]) if "<section" in page else {}
     result: dict[str, Any] = {
         "ok": True,
@@ -2318,6 +2459,7 @@ def career_mentoring_ask(
         "content_preview": content[:500],
         "request": {"method": "POST", "url": ORIGIN + "/api/mentorings/mentoquInsert", "encoding": "multipart/form-data",
                     "fields": _mask_fields([(k, v if k != "content" else v[:300]) for k, v in pairs]), "files": [f["name"] for f in files], "verified": False},
+        "request_verified": False,
         "notes": [UNVERIFIED_NOTE, "질문에는 사이트가 미리 넣어 두는 내 학번·이름·이메일·소속이 같이 가고 멘토가 봐 (결과에는 보여 주지 않아). 개인정보(주민번호·전화번호 등)는 본문에 쓰지 마."],
     }
     if mentor.get("company"):
@@ -2330,7 +2472,7 @@ def career_mentoring_ask(
         result.update(status="preview", message="질문을 올릴 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 올려.")
         return result
     c.page("/student/mentoring/mentoring/registqu", {"no": no})
-    resp = c.post("/api/mentorings/mentoquInsert", pairs, files=[("file[]", f) for f in files], multipart=True,
+    resp = c.post("/api/mentorings/mentoquInsert", pairs, multipart=True,
                   referer=f"{ORIGIN}/student/mentoring/mentoring/registqu?no={no}")
     result["executed"] = True
     result.update(_site_result(resp))
@@ -2375,7 +2517,8 @@ def career_mentoring_delete(question_no: Any, *, execute: bool = False, client: 
         "question": row,
         "request": {"method": "POST", "url": ORIGIN + "/api/mentorings/mentoringDelete", "encoding": "multipart/form-data",
                     "fields": _mask_fields(fields), "verified": False},
-        "notes": [UNVERIFIED_NOTE],
+        "request_verified": False,
+        "notes": [UNVERIFIED_NOTE, "질문 보기 화면의 deleteMentoringFrm은 이 계정에 질문이 없어 직접 보지 못했어; mentoring.js의 mentoringDel(FormData(#deleteMentoringFrm))과 대조했어."],
     }
     if not execute:
         result.update(status="preview", message="질문을 지울 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 지워.")

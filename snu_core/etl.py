@@ -96,6 +96,14 @@ _SAFE_OPENER = security.build_safe_opener(require_https=True)
 _ASCII_ID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
 
 
+_PERMISSION_401_RE = re.compile(r'"status"\s*:\s*"unauthorized"|not authorized to perform', re.I)
+
+
+def _is_canvas_permission_401(code: int, body: str) -> bool:
+    """Canvas's 401 for "you may not do/see this" (not a lost login)."""
+    return code == 401 and bool(_PERMISSION_401_RE.search(body or ""))
+
+
 class _CanvasForbiddenError(PermissionError):
     """Raised when an authenticated student lacks permission for a disabled course tab/item."""
 
@@ -493,6 +501,8 @@ def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple
                 err_body = e.read(65536).decode("utf-8", "replace")
             except Exception:
                 pass
+            if _is_canvas_permission_401(e.code, err_body):
+                raise _CanvasForbiddenError("해당 과목 메뉴 또는 자료에 대한 접근 권한이 제한되어 있어.") from e
             if _is_canvas_token_auth_failure(e.code, err_body):
                 hint = "`SNU_ETL_TOKEN` 환경변수를" if tok_src == "env" else "`snu auth etl-token`으로 저장된 토큰을"
                 raise auth.AuthRequiredError(
@@ -533,6 +543,9 @@ def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple
                 err_body = e.read(65536).decode("utf-8", "replace")
             except Exception:
                 pass
+            if _is_canvas_permission_401(e.code, err_body):
+                # Canvas answers 401 "unauthorized" for a page the user may not open; the login is fine.
+                raise _CanvasForbiddenError("해당 과목 메뉴 또는 자료에 대한 접근 권한이 제한되어 있어.") from e
             if e.code == 401 or "unauthenticated" in err_body.lower():
                 need_refresh = True
             elif e.code == 403:

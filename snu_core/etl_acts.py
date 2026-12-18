@@ -61,6 +61,18 @@ SUBMISSION_TYPE_LABELS = {
 DISCUSSION_ACTIONS = ("post", "reply", "edit", "delete")
 QUIZ_ACTIONS = ("start", "questions", "answer", "submit")
 
+# None of these acts has been sent live yet: their requests follow eTL's own screens (assignment
+# submit form + upload script, submission comment form, discussion entry model, inbox compose form,
+# quiz API) and the Canvas source of eTL's build, but no real send has confirmed them.
+UNVERIFIED_NOTE = "학교 화면 코드와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어."
+
+# Canvas answers a refused action (not a lost login) with 401 and this body.
+_PERMISSION_401_RE = re.compile(r'"status"\s*:\s*"unauthorized"|not authorized to perform', re.I)
+
+
+def _is_permission_refusal(code: int, body: str) -> bool:
+    return code == 401 and bool(_PERMISSION_401_RE.search(body or ""))
+
 
 class CanvasActError(RuntimeError):
     """eTL answered a write with an error (validation, lock, permission)."""
@@ -143,6 +155,8 @@ class CanvasClient:
                     return auth.parse_canvas_json(resp.read(5_000_000).decode("utf-8", "replace") or "{}")
             except urllib.error.HTTPError as e:
                 body = _read_err(e)
+                if _is_permission_refusal(e.code, body):
+                    raise CanvasActError(e.code, "권한이 없어: " + _canvas_detail(body)) from e
                 if etl._is_canvas_token_auth_failure(e.code, body):
                     raise auth.AuthRequiredError("eTL(Canvas) 액세스 토큰 인증에 실패했어. 토큰을 다시 발급해 갱신해 줘.") from e
                 raise CanvasActError(e.code, _canvas_detail(body)) from e
@@ -171,6 +185,9 @@ class CanvasClient:
                 except urllib.error.HTTPError as e:
                     body = _read_err(e)
                     low = body.lower()
+                    if _is_permission_refusal(e.code, body):
+                        # eTL refused the action itself (locked, not allowed): the login is fine
+                        raise CanvasActError(e.code, "권한이 없어: " + _canvas_detail(body)) from e
                     if e.code == 401 or (e.code == 422 and "authenticity" in low) or "unauthenticated" in low:
                         need_refresh = True
                     else:
@@ -180,6 +197,48 @@ class CanvasClient:
                 continue
             sso.lost("eTL", "새로 들어가도 eTL이 세션을 받아 주지 않았어")
         sso.lost("eTL", "eTL 세션을 확인하지 못했어")
+
+    # -- screen pages (GET only) ------------------------------------------
+    def page(self, path: str) -> tuple[int, str] | None:
+        """GET one of eTL's own screens (HTML) or a LearningX fragment with the SSO session.
+
+        Returns `(status, text)`, or None when it can't be read (no SSO session, token-only use,
+        network). Used only to see what the school's screen would show before an act."""
+        with self._login.active():
+            return self._page(path)
+
+    def _page(self, path: str) -> tuple[int, str] | None:
+        url = path if path.startswith("https://") else f"{MYETL_HOST}/{path.lstrip('/')}"
+        etl._assert_myetl_https_url(url)
+        tok, _src = auth.get_configured_etl_token()
+        try:
+            opened_from = self._login.hold()
+        except sso.SESSION_ERRORS:
+            if tok:
+                return None  # token-only use: eTL's screens need the SSO session
+            raise
+        for attempt in range(2):
+            try:
+                opener, _fp = auth.etl_cookie_opener(opened_from)
+            except sso.SESSION_ERRORS:
+                if tok:
+                    return None
+                raise
+            req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "text/html,*/*"})
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    final = urllib.parse.urlparse(resp.geturl())
+                    if (final.hostname or "").lower() != "myetl.snu.ac.kr" or final.path.startswith("/login"):
+                        if attempt == 0 and not tok:
+                            auth.refresh_etl_session(opened_from=opened_from)
+                            continue
+                        return None
+                    return resp.status, resp.read(3_000_000).decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                return e.code, _read_err(e)
+            except (urllib.error.URLError, OSError, TimeoutError):
+                return None
+        return None
 
     def upload(self, upload_url: str, params: dict[str, Any], file_param: str, filename: str, data: bytes, content_type: str) -> dict[str, Any]:
         """Step 2+3 of Canvas file upload: POST the bytes to `upload_url`, then confirm on eTL."""
@@ -217,8 +276,10 @@ class CanvasClient:
         )
         location = ""
         payload: Any = None
+        status = 0
         try:
             with opener.open(req, timeout=180) as resp:
+                status = int(getattr(resp, "status", 0) or 0)
                 location = resp.headers.get("Location") or ""
                 raw = resp.read(2_000_000).decode("utf-8", "replace")
                 try:
@@ -227,9 +288,24 @@ class CanvasClient:
                     payload = None
         except urllib.error.HTTPError as e:
             if e.code in (301, 302, 303, 307, 308):
+                status = e.code
                 location = e.headers.get("Location") or ""
             else:
                 raise CanvasActError(e.code, "파일 업로드 실패: " + _canvas_detail(_read_err(e))) from e
+        success_url = _s((params or {}).get("success_url"))
+        if success_url:
+            # eTL keeps files in an S3-compatible bucket. Asked with `no_redirect` (as eTL's own upload
+            # script does), the bucket answers 201 and the script then GETs `success_url` with the
+            # session; that call marks the file available and returns it (with its id).
+            if not 200 <= status < 300:
+                raise RuntimeError(f"저장소가 파일을 받지 않았어 (HTTP {status}). 제출은 보내지 않았어.")
+            etl._assert_myetl_https_url(success_url)
+            confirmed = etl._myetl_get_json(success_url)
+            if isinstance(confirmed, dict) and confirmed.get("id"):
+                return confirmed
+            raise RuntimeError("파일은 올렸지만 eTL이 파일 번호를 돌려주지 않았어. 제출은 보내지 않았어.")
+        if not location and status == 201 and isinstance(payload, dict) and payload.get("location"):
+            location = str(payload["location"])  # inst-fs style: 201 with the file's eTL address
         if location:
             location = urllib.parse.urljoin(upload_url, location)
             host = (urllib.parse.urlparse(location).hostname or "").lower()
@@ -358,6 +434,38 @@ def _submission_public(sub: dict[str, Any]) -> dict[str, Any]:
         if scores:
             out["plagiarism_reports"] = scores
     return out
+
+
+def _screen(c: Any, path: str) -> tuple[int, str] | None:
+    """eTL's own screen for `path` (GET), or None when it can't be read (fakes without `page` too)."""
+    fn = getattr(c, "page", None)
+    if fn is None:
+        return None
+    try:
+        return fn(path)
+    except sso.SESSION_ERRORS:
+        raise
+    except Exception:
+        return None
+
+
+_PLEDGE_RE = re.compile(r"""<input\b[^>]*class=["'][^"']*\b(?:turnitin|vericite)_pledge\b""", re.I)
+
+
+def _screen_pledge(c: Any, cid: Any, aid: Any) -> bool | None:
+    """Does eTL's assignment screen show the plagiarism-check (카피킬러 등) pledge box?
+
+    The screen's submit script refuses to submit until that box is ticked, and ticking it sets
+    `submission[eula_agreement_timestamp]` to the time in ms. None: the screen couldn't be read."""
+    got = _screen(c, f"courses/{cid}/assignments/{aid}")
+    if not got or got[0] != 200 or "submit_assignment" not in got[1]:
+        return None
+    return bool(_PLEDGE_RE.search(got[1]))
+
+
+def _grade_as_group(a: dict[str, Any]) -> bool:
+    """Group assignment graded as a group: the screen sends every comment to the whole group."""
+    return bool(a.get("group_category_id")) and not bool(a.get("grade_group_students_individually"))
 
 
 def _plagiarism_check(a: dict[str, Any]) -> bool:
@@ -628,11 +736,26 @@ def etl_submit(
         warnings.append(
             f"이미 {etl.format_kst(sub.get('submitted_at'))}에 낸 제출이 있어. 다시 내면 새 시도({int(sub.get('attempt') or 1) + 1}번째)로 기록돼."
         )
-    if st["plagiarism_check"]:
+    pledge = _screen_pledge(c, cid, a.get("id")) if not problems else None
+    needs_pledge = bool(pledge) or (pledge is None and st["plagiarism_check"])
+    if pledge:
+        # the screen's submit script stops here until the student ticks the pledge
+        if agree_eula:
+            warnings.append("표절 검사(카피킬러 등) 서약·약관 동의 시각을 함께 보내.")
+        else:
+            problems.append(
+                "이 과제는 학교 화면에서 표절 검사(카피킬러 등) 서약 동의 체크를 해야 제출돼. 학생이 동의하면 `agree_eula=true`로 다시 불러."
+            )
+    elif needs_pledge:
         if agree_eula:
             warnings.append("표절 검사(카피킬러 등) 이용 약관 동의 시각을 함께 보내.")
         else:
             warnings.append("이 과제는 표절 검사를 해. 학교 화면에서는 검사 도구 약관 동의 체크가 있어서, 학생이 동의하면 `agree_eula=true`로 불러.")
+    if pledge is None and not problems and not st["plagiarism_check"]:
+        warnings.append("학교 과제 화면을 읽지 못해 표절 검사 서약 칸이 있는지는 확인하지 못했어.")
+    group_comment = bool(comment) and _grade_as_group(a)
+    if group_comment:
+        warnings.append("조별 과제라 학교 화면처럼 댓글이 조원 전체에게 보여.")
     result: dict[str, Any] = {
         "ok": True,
         "executed": False,
@@ -647,6 +770,8 @@ def etl_submit(
         "attempts_left": st["attempts_left"],
         "problems": problems,
         "warnings": warnings,
+        "request_verified": False,
+        "verify_note": UNVERIFIED_NOTE,
     }
     if problems:
         result.update(ok=False, status="not_allowed", message="이대로는 제출할 수 없어. 아무것도 보내지 않았어.")
@@ -655,13 +780,24 @@ def etl_submit(
         result.update(status="preview", message="제출할 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 제출해.")
         return result
 
+    # The API form of eTL's submit (Canvas `submissions#create`): its parameters are checked per type
+    # (online_upload: file_ids[], online_text_entry: body, online_url: url), plus the comment, the
+    # pledge time and the group-comment flag that eTL's submit form also carries.
     fields: list[tuple[str, str]] = [("submission[submission_type]", stype)]
     if stype == "online_upload":
         for f in loaded:
+            # Step 1 of the upload; `no_redirect` as eTL's upload script asks, so the bucket answers
+            # 201 and the file is finished through `success_url` (see CanvasClient._upload).
             pre = c.send(
                 "POST",
                 f"api/v1/courses/{cid}/assignments/{a['id']}/submissions/self/files",
-                fields=[("name", f["name"]), ("size", str(f["size"])), ("content_type", f["content_type"]), ("on_duplicate", "rename")],
+                fields=[
+                    ("name", f["name"]),
+                    ("size", str(f["size"])),
+                    ("content_type", f["content_type"]),
+                    ("on_duplicate", "rename"),
+                    ("no_redirect", "true"),
+                ],
             )
             if not isinstance(pre, dict) or not pre.get("upload_url"):
                 raise RuntimeError("eTL이 파일 업로드 주소를 주지 않았어. 제출은 보내지 않았어.")
@@ -675,7 +811,10 @@ def etl_submit(
         fields.append(("submission[url]", url))
     if comment:
         fields.append(("comment[text_comment]", comment))
-    if agree_eula and st["plagiarism_check"]:
+        if group_comment:
+            fields.append(("submission[group_comment]", "1"))
+    if agree_eula and needs_pledge:
+        # what the pledge box's click handler writes: `(new Date).getTime()`
         fields.append(("submission[eula_agreement_timestamp]", str(int(time.time() * 1000))))
     resp = c.send("POST", f"api/v1/courses/{cid}/assignments/{a['id']}/submissions", fields=fields)
     out_sub = _submission_public(resp if isinstance(resp, dict) else {})
@@ -705,11 +844,21 @@ def etl_submission_comment(course: str, assignment: str, text: str, *, execute: 
         "course": {"course_id": cid, "name": crs.get("name")},
         "assignment": {"assignment_id": a.get("id"), "title": _s(a.get("name"))},
         "comment": body,
+        "request_verified": False,
+        "verify_note": UNVERIFIED_NOTE,
     }
+    group = _grade_as_group(a)
+    if group:
+        result["note"] = "조별 과제라 학교 화면처럼 댓글이 조원 전체에게 보여."
     if not execute:
         result.update(status="preview", message="댓글을 남길 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 남겨.")
         return result
-    resp = c.send("PUT", f"api/v1/courses/{cid}/assignments/{a['id']}/submissions/self", fields=[("comment[text_comment]", body)])
+    # eTL's comment box (submission page) sends the comment, and `group_comment` 1 for a group graded
+    # as a group (hidden, checked) or 0 (radio default: only me); this is its API form.
+    fields = [("comment[text_comment]", body)]
+    if group:
+        fields.append(("comment[group_comment]", "1"))
+    resp = c.send("PUT", f"api/v1/courses/{cid}/assignments/{a['id']}/submissions/self", fields=fields)
     n = len((resp or {}).get("submission_comments") or []) if isinstance(resp, dict) else None
     result.update(executed=True, status="done", comment_count=n, message="댓글을 남겼어.")
     return result
@@ -805,6 +954,55 @@ def etl_discussions(course: str, *, topic: str = "", limit: int = 30, client: An
     return out
 
 
+_PERMS_RE = re.compile(r'"PERMISSIONS"\s*:\s*\{([^{}]*)\}')
+_CUR_USER_RE = re.compile(r'"CURRENT_USER"\s*:\s*\{\s*"id"\s*:\s*"?(\d+)')
+
+
+def _screen_discussion(c: Any, cid: Any, tid: Any) -> dict[str, Any] | None:
+    """The permissions eTL's discussion screen gets in `ENV.DISCUSSION` (None: screen not read)."""
+    got = _screen(c, f"courses/{cid}/discussion_topics/{tid}")
+    if not got or got[0] != 200:
+        return None
+    i = got[1].find('"DISCUSSION"')
+    if i < 0:
+        return None
+    m = _PERMS_RE.search(got[1], i)
+    if not m:
+        return None
+    perms = dict(re.findall(r'"([A-Z_]+)"\s*:\s*(true|false)', m.group(1)))
+    u = _CUR_USER_RE.search(got[1], i)
+    return {
+        "can_reply": perms.get("CAN_REPLY") == "true",
+        "can_manage_own": perms.get("CAN_MANAGE_OWN") == "true",
+        "moderate": perms.get("MODERATE") == "true",
+        "user_id": u.group(1) if u else "",
+    }
+
+
+def _find_entry(c: Any, cid: Any, tid: Any, eid: str) -> dict[str, Any] | bool | None:
+    """The entry `eid` from the topic's view (False: not in it, None: the view couldn't be read)."""
+    try:
+        # as the screen reads it (ENV.DISCUSSION.ROOT_URL): entries newer than the cached view too
+        view = c.get(f"api/v1/courses/{cid}/discussion_topics/{tid}/view?include_new_entries=1")
+    except sso.SESSION_ERRORS:
+        raise
+    except Exception:
+        return None
+    if not isinstance(view, dict):
+        return None
+    stack = [e for e in (view.get("view") or []) if isinstance(e, dict)]
+    while stack:
+        e = stack.pop()
+        if str(e.get("id")) == eid:
+            return e
+        stack.extend(r for r in (e.get("replies") or []) if isinstance(r, dict))
+    # the view can lag behind new entries ("new_entries"): only a view that lists entries rules one out
+    for e in view.get("new_entries") or []:
+        if isinstance(e, dict) and str(e.get("id")) == eid:
+            return e
+    return False if view.get("view") else None
+
+
 def etl_discussion_post(
     course: str,
     topic: str,
@@ -835,6 +1033,22 @@ def etl_discussion_post(
     problems: list[str] = []
     if act in ("post", "reply") and not tp["can_reply"]:
         problems.append("이 토론은 지금 글을 쓸 수 없어" + (f": {tp['lock_reason']}" if tp["lock_reason"] else " (잠겼거나 권한이 없어)."))
+    if act in ("reply", "edit", "delete") and not problems:
+        # what eTL's discussion screen allows on an entry: reply when it isn't deleted (and the topic
+        # takes replies); edit/delete only on one's own entry when the course lets students manage
+        # their own posts (CAN_MANAGE_OWN), or as a moderator.
+        scr = _screen_discussion(c, cid, t["id"])
+        entry = _find_entry(c, cid, t["id"], eid)
+        if entry is False:
+            problems.append(f"이 토론에서 글 번호 {eid}를 찾지 못했어. \ue000etl_discussions\ue001로 번호를 확인해 줘.")
+        elif isinstance(entry, dict) and entry.get("deleted"):
+            problems.append("지워진 글이라 답글·수정·삭제를 할 수 없어.")
+        elif act in ("edit", "delete") and scr is not None and not scr["moderate"]:
+            own = isinstance(entry, dict) and scr["user_id"] and str(entry.get("user_id")) == scr["user_id"]
+            if isinstance(entry, dict) and not own:
+                problems.append("내가 쓴 글만 고치거나 지울 수 있어.")
+            elif not scr["can_manage_own"]:
+                problems.append("이 과목은 학생이 올린 글을 고치거나 지우지 못하게 해 뒀어 (학교 화면에도 수정·삭제가 없어).")
     result: dict[str, Any] = {
         "ok": True,
         "executed": False,
@@ -844,6 +1058,8 @@ def etl_discussion_post(
         "entry_id": int(eid) if eid else None,
         "message": body,
         "problems": problems,
+        "request_verified": False,
+        "verify_note": UNVERIFIED_NOTE,
     }
     if problems:
         result.update(ok=False, status="not_allowed", note="아무것도 보내지 않았어.")
@@ -852,6 +1068,8 @@ def etl_discussion_post(
         what = {"post": "글을 올릴", "reply": "답글을 달", "edit": "글을 고칠", "delete": "글을 지울"}[act]
         result.update(status="preview", note=f"{what} 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 보내.")
         return result
+    # eTL's discussion screen (Backbone Entry model) uses these same URLs from ENV.DISCUSSION
+    # (ROOT_REPLY_URL, REPLY_URL, UPDATE_URL = DELETE_URL); the server reads only `message`.
     base = f"api/v1/courses/{cid}/discussion_topics/{t['id']}/entries"
     if act == "post":
         resp = c.send("POST", base, fields=[("message", _text_to_html(body))])
@@ -887,6 +1105,8 @@ def _quiz_public(q: dict[str, Any]) -> dict[str, Any]:
         "one_question_at_a_time": bool(q.get("one_question_at_a_time")),
         "cant_go_back": bool(q.get("cant_go_back")),
         "needs_access_code": bool(q.get("has_access_code")),
+        "needs_lockdown_browser": bool(q.get("require_lockdown_browser")),
+        "ip_limited": bool(_s(q.get("ip_filter"))),
         "locked": bool(q.get("locked_for_user")),
         "lock_reason": etl.strip_html(q.get("lock_explanation") or "", max_chars=200),
         "url": _s(q.get("html_url")),
@@ -899,10 +1119,15 @@ def _quiz_list(c: Any, cid: Any) -> tuple[list[dict[str, Any]], str]:
     except urllib.error.HTTPError as e:
         if e.code not in (401, 403, 404):
             raise
+    except etl._CanvasForbiddenError:
+        pass
     # Quizzes tab hidden: quizzes may still be reachable from assignments.
     items = c.list(f"api/v1/courses/{cid}/assignments?per_page=50", max_items=200)
     qs = []
+    tool_items = 0
     for a in items:
+        if isinstance(a, dict) and ("external_tool" in (a.get("submission_types") or []) or a.get("is_quiz_lti_assignment")):
+            tool_items += 1  # New Quizzes / other LTI tools: taken in the tool's own window, not here
         if isinstance(a, dict) and a.get("quiz_id"):
             try:
                 q = c.get(f"api/v1/courses/{cid}/quizzes/{a['quiz_id']}")
@@ -912,7 +1137,12 @@ def _quiz_list(c: Any, cid: Any) -> tuple[list[dict[str, Any]], str]:
                 raise
             except Exception:
                 continue
-    return qs, "" if qs else "이 과목은 eTL 기본 퀴즈를 쓰지 않아 (퀴즈 메뉴가 꺼져 있고 과제 목록에도 퀴즈가 없어)."
+    if qs:
+        return qs, ""
+    note = "이 과목은 eTL 기본 퀴즈를 쓰지 않아 (퀴즈 메뉴가 꺼져 있고 과제 목록에도 퀴즈가 없어)."
+    if tool_items:
+        note += f" 외부 도구로 내는 과제 {tool_items}개(새 퀴즈 등)는 이 도구로 응시할 수 없어서 학교 화면에서 해야 해."
+    return qs, note
 
 
 def _my_quiz_submissions(c: Any, cid: Any, qid: Any) -> list[dict[str, Any]]:
@@ -994,6 +1224,21 @@ def _validate_answers(answers: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _screen_proctoring(c: Any, cid: Any, qid: Any) -> bool | None:
+    """Does eTL's quiz screen put a proctoring / pre-exam consent / exam-browser step before the
+    'take quiz' button? eTL's own script (LearningX `custom.cheating-prevention`) GETs this fragment
+    for students: empty or an error leaves the button as is; any content means it gates the button
+    behind AI proctoring, the exam browser or consent boxes. None: the fragment couldn't be read."""
+    q = urllib.parse.urlencode({"user_agent": _UA, "locale": "ko"})
+    got = _screen(c, f"learningx/courses/{cid}/quizzes/{qid}/cheating-prevention/prep?{q}")
+    if got is None:
+        return None
+    status, text = got
+    if status != 200:
+        return False
+    return bool(text.strip())
+
+
 def etl_quiz_act(
     course: str,
     quiz: str,
@@ -1026,7 +1271,18 @@ def etl_quiz_act(
         "quiz": qp,
         "in_progress": _qsub_public(live) if live else None,
     }
+    result.update(request_verified=False, verify_note=UNVERIFIED_NOTE)
     code = _s(access_code)
+    if qp["one_question_at_a_time"]:
+        # Canvas refuses a student's question list for such quizzes ("Cannot receive one question at a
+        # time questions in the API"): starting here would only start the clock.
+        result.update(
+            ok=False,
+            status="not_allowed",
+            problems=["이 퀴즈는 '한 번에 한 문제씩' 설정이라 eTL이 이 도구에 문항을 주지 않아. 학교 화면에서 응시해야 해."],
+            message="아무것도 보내지 않았어.",
+        )
+        return result
     if act == "start":
         problems = []
         if qp["locked"]:
@@ -1036,9 +1292,23 @@ def etl_quiz_act(
             problems.append(f"응시 가능 횟수({qp['allowed_attempts']}번)를 다 썼어.")
         if qp["needs_access_code"] and not code:
             problems.append("이 퀴즈는 접근 코드(access_code)가 필요해.")
+        if qp["needs_lockdown_browser"]:
+            problems.append("이 퀴즈는 시험 전용 브라우저로만 볼 수 있어. 학교 화면(전용 브라우저)에서 응시해야 해.")
+        if not live and not problems:
+            proctor = _screen_proctoring(c, cid, q["id"])
+            if proctor is None:
+                problems.append(
+                    "학교 퀴즈 화면의 시험 감독·응시 전 동의 절차가 있는지 확인하지 못해서 시작하지 않았어. 학교 화면에서 확인해 줘."
+                )
+            elif proctor:
+                problems.append(
+                    "이 퀴즈는 학교 화면에서 시험 감독(AI 감독·전용 브라우저)이나 응시 전 필수 동의를 거쳐야 시작돼. 그 절차를 건너뛸 수 없어서 학교 화면에서 응시해야 해."
+                )
         if problems:
             result.update(ok=False, status="not_allowed", problems=problems, message="아무것도 보내지 않았어.")
             return result
+        if qp["ip_limited"]:
+            result["warnings"] = ["이 퀴즈는 교수자가 정한 네트워크(IP)에서만 응시돼. 다른 곳에서는 eTL이 거절해."]
         if live:
             result.update(status="already_started", message="이미 진행 중인 응시가 있어. `questions`로 문항을 봐.")
             return result
@@ -1175,6 +1445,17 @@ def _resolve_recipients(c: Any, cid: Any, to: list[str]) -> list[tuple[str, str]
     return out
 
 
+def _course_state(c: Any, cid: str) -> str:
+    """A course's workflow_state ("completed" once concluded), "" when it can't be read."""
+    try:
+        d = c.get(f"api/v1/courses/{cid}")
+    except sso.SESSION_ERRORS:
+        raise
+    except Exception:
+        return ""
+    return _s(d.get("workflow_state")) if isinstance(d, dict) else ""
+
+
 def etl_message(
     *,
     body: str,
@@ -1193,15 +1474,29 @@ def etl_message(
         raise security.InputValidationError("메시지가 너무 길어.")
     c = _client(client)
     conv = _s(conversation)
-    result: dict[str, Any] = {"ok": True, "executed": False, "body": text}
+    result: dict[str, Any] = {
+        "ok": True, "executed": False, "body": text, "request_verified": False, "verify_note": UNVERIFIED_NOTE,
+    }
+    concluded = "과목이 종료돼서 eTL이 이 과목의 메시지를 받지 않아 (학교 화면도 '종료된 과목'으로 거절해)."
     if conv:
         if not _ID_RE.fullmatch(conv):
             raise security.InputValidationError("대화 번호(conversation)는 숫자야.")
         cv = c.get(f"api/v1/conversations/{conv}")
-        result.update(mode="reply", conversation=_conv_public(cv if isinstance(cv, dict) else {}))
-        if not execute:
-            result.update(status="preview", message="답장을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 보내.")
+        cvp = _conv_public(cv if isinstance(cv, dict) else {})
+        result.update(mode="reply", conversation=cvp)
+        m = re.fullmatch(r"course_(\d+)", _s((cv or {}).get("context_code")) if isinstance(cv, dict) else "")
+        if m and _course_state(c, m.group(1)) == "completed":
+            result.update(ok=False, status="not_allowed", problems=[concluded], message="아무것도 보내지 않았어.")
             return result
+        if not execute:
+            who = ", ".join(cvp.get("with") or []) or "대화 참여자"
+            result.update(
+                status="preview",
+                message=f"답장을 보낼 준비가 됐어 (이 대화 참여자 전체에게 가: {who}). 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 보내.",
+            )
+            return result
+        # eTL's reply form posts `body` (+ its own view fields) to add_message; with no `recipients[]`
+        # the message goes to everyone already in the conversation (the screen's "reply all").
         c.send("POST", f"api/v1/conversations/{conv}/add_message", fields=[("body", text)])
         result.update(executed=True, status="sent", message="답장을 보냈어.")
         return result
@@ -1212,18 +1507,25 @@ def etl_message(
     rec = _resolve_recipients(c, cid, list(to or []))
     subj = (subject or "").strip()[:255]
     result.update(mode="new", course={"course_id": cid, "name": crs.get("name")}, to=[n for _, n in rec], subject=subj)
+    if _s(crs.get("workflow_state")) == "completed":
+        result.update(ok=False, status="not_allowed", problems=[concluded], message="아무것도 보내지 않았어.")
+        return result
     if not subj:
         result.update(ok=False, status="not_ready", message="제목(subject)을 줘.")
         return result
     if not execute:
         result.update(status="preview", message="메시지를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 보내 (받는 사람마다 따로 보내져).")
         return result
+    # eTL's compose form (conversations MessageFormDialog) with its "send an individual message to each
+    # recipient" box ticked: group_conversation=true + bulk_message=1, user_note=0, the course as
+    # context_code. Its `mode=async` is left out so eTL answers with the new conversations.
     fields = [("recipients[]", r) for r, _ in rec] + [
         ("subject", subj),
         ("body", text),
         ("context_code", f"course_{cid}"),
-        ("group_conversation", "false"),
-        ("force_new", "true"),
+        ("group_conversation", "true"),
+        ("bulk_message", "1"),
+        ("user_note", "0"),
     ]
     resp = c.send("POST", "api/v1/conversations", fields=fields)
     ids = [x.get("id") for x in resp if isinstance(x, dict)] if isinstance(resp, list) else []

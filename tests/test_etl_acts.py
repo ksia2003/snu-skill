@@ -77,7 +77,7 @@ class FakeCanvas:
             if aid in self.assignments:
                 return self.assignments[aid]
             raise _http404(path)
-        if path.endswith("/discussion_topics/301/view"):
+        if path.split("?")[0].endswith("/discussion_topics/301/view"):
             return {"participants": [{"id": 1, "display_name": "학생가"}],
                     "view": [{"id": 11, "user_id": 1, "message": "<p>첫 글</p>", "created_at": "2099-03-01T00:00:00Z",
                               "replies": [{"id": 12, "user_id": 1, "message": "답글", "created_at": "2099-03-01T01:00:00Z"}]}]}
@@ -131,6 +131,12 @@ class FakeCanvas:
         if path == "api/v1/conversations":
             return [{"id": 88}]
         return {}
+
+    def page(self, path: str):
+        # eTL's screens: the quiz proctoring fragment is empty (no proctoring); others unread
+        if "cheating-prevention/prep" in path:
+            return 200, ""
+        return None
 
     def upload(self, url, params, file_param, filename, data, ctype):
         self.uploads.append({"url": url, "name": filename, "size": len(data), "ctype": ctype})
@@ -337,7 +343,8 @@ class InboxTest(_Base):
         ea.etl_message(body="질문이 있습니다", course="테스트", to=["tas"], subject="질문", execute=True, client=self.fake)
         fd = self.fake.sent[-1][2]
         self.assertIn(("recipients[]", f"course_{CID}_tas"), fd)
-        self.assertIn(("group_conversation", "false"), fd)
+        self.assertIn(("group_conversation", "true"), fd)
+        self.assertIn(("bulk_message", "1"), fd)
         ea.etl_message(body="감사합니다", conversation=77, execute=True, client=self.fake)
         self.assertEqual(self.fake.sent[-1][1], "api/v1/conversations/77/add_message")
 

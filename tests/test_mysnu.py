@@ -111,7 +111,7 @@ class FakeClient:
         self.fail = set(fail)
         self.calls: list[tuple[str, dict, str]] = []
 
-    def call(self, path, body, pgm):
+    def call(self, path, body, pgm, **kw):
         self.calls.append((path, body, pgm))
         if path in self.fail:
             raise RuntimeError("마이스누가 요청을 거절했어: 테스트")
@@ -441,6 +441,27 @@ class ToolsAndCliTest(unittest.TestCase):
         self.assertNotIn(FAKE_RESIDENT_NO, out)
         data = json.loads(out[out.index('{\n  "ok"') :])
         self.assertEqual(data["status"]["status"], "휴학")
+
+
+
+class ErrorPageTest(unittest.TestCase):
+    """SHINE's "page not found" page comes in EUC-KR; it must not be read as a lost login."""
+
+    def test_euc_kr_error_page_is_recognised(self):
+        from snu_core import mysnu
+        raw = ("<html><body><p>" + mysnu.ERROR_PAGE_MARK + "</p></body></html>").encode("euc-kr")
+        self.assertTrue(mysnu.is_error_page(raw, raw.decode("utf-8", "replace")))
+
+    def test_error_image_alone_is_enough(self):
+        from snu_core import mysnu
+        raw = b'<html><img src="/com/img/error.jpg"></html>'
+        self.assertTrue(mysnu.is_error_page(raw, raw.decode()))
+
+    def test_login_page_and_json_are_not_the_error_page(self):
+        from snu_core import mysnu
+        self.assertFalse(mysnu.is_error_page(b'{"L": []}', '{"L": []}'))
+        login = ("<html>" + mysnu.SESSION_EXPIRED_MARK + "</html>")
+        self.assertFalse(mysnu.is_error_page(login.encode(), login))
 
 
 if __name__ == "__main__":

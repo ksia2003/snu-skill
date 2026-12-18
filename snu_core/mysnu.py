@@ -43,6 +43,19 @@ ERROR_PAGE_MESSAGE = (
     "처리되지 않았을 가능성이 크지만, 신청이었다면 내역을 다시 확인해 줘."
 )
 
+
+def is_error_page(raw: bytes, text: str) -> bool:
+    """SHINE's "page not found" page. It is served in EUC-KR, so the UTF-8 decode alone never shows the mark;
+    check the bytes as cp949 and the page's own error image too. A login page (MSG_R002) is not this page."""
+    if SESSION_EXPIRED_MARK in text:
+        return False
+    if ERROR_PAGE_MARK in text or b"/com/img/error.jpg" in raw:
+        return True
+    try:
+        return ERROR_PAGE_MARK in raw.decode("cp949", "replace")
+    except LookupError:  # pragma: no cover - cp949 ships with CPython
+        return False
+
 # SHINE program codes (menu ids) the calls are made under.
 PGM_MY_INFO = "S010101"
 PGM_GRADES = "S030302"
@@ -136,8 +149,11 @@ class ShineClient:
         return self._opener
 
     # -- calls -------------------------------------------------------------
-    def _post(self, opener: Any, path: str, body: dict[str, Any], pgm: str) -> dict[str, Any]:
-        url = f"{SHINE_ORIGIN}{path}?" + urllib.parse.urlencode({"cscLocale": "ko_KR", "strPgmCd": pgm})
+    def _post(
+        self, opener: Any, path: str, body: dict[str, Any], pgm: str, query: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        # A screen helper may put its parameter in the URL (findFileCtnt?attcFileNo=...); Controller adds the rest.
+        url = f"{SHINE_ORIGIN}{path}?" + urllib.parse.urlencode({**(query or {}), "cscLocale": "ko_KR", "strPgmCd": pgm})
         req = urllib.request.Request(
             url,
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -163,7 +179,7 @@ class ShineClient:
         if len(raw) > MAX_RESPONSE_BYTES:
             raise RuntimeError("마이스누 응답이 너무 커서 읽지 않았어.")
         text = raw.decode("utf-8", "replace")
-        if final_host == "shine.snu.ac.kr" and ERROR_PAGE_MARK in text and SESSION_EXPIRED_MARK not in text:
+        if final_host == "shine.snu.ac.kr" and is_error_page(raw, text):
             raise RuntimeError(ERROR_PAGE_MESSAGE)
         if SESSION_EXPIRED_MARK in text or final_host != "shine.snu.ac.kr":
             raise SessionExpired()
@@ -178,13 +194,13 @@ class ShineClient:
             raise RuntimeError(f"마이스누가 요청을 거절했어: {msg}")
         return data
 
-    def call(self, path: str, body: dict[str, Any], pgm: str) -> dict[str, Any]:
+    def call(self, path: str, body: dict[str, Any], pgm: str, *, query: dict[str, str] | None = None) -> dict[str, Any]:
         try:
-            return self._post(self._get_opener(fresh=False), path, body, pgm)
+            return self._post(self._get_opener(fresh=False), path, body, pgm, query)
         except SessionExpired:
             self._drop_cache()
         try:
-            return self._post(self._get_opener(fresh=True), path, body, pgm)
+            return self._post(self._get_opener(fresh=True), path, body, pgm, query)
         except SessionExpired:
             self._drop_cache()
             sso.lost(sso.SHINE.name, "새로 들어가도 학사정보 세션이 바로 끊겼어")
@@ -235,7 +251,7 @@ class ShineClient:
         except urllib.error.URLError as e:
             raise RuntimeError(f"마이스누 첨부파일 서버에 연결하지 못했어: {e.reason}") from e
         text = raw[:MAX_RESPONSE_BYTES].decode("utf-8", "replace")
-        if final_host == "shine.snu.ac.kr" and ERROR_PAGE_MARK in text and SESSION_EXPIRED_MARK not in text:
+        if final_host == "shine.snu.ac.kr" and is_error_page(raw[:MAX_RESPONSE_BYTES], text):
             raise RuntimeError(ERROR_PAGE_MESSAGE)
         if SESSION_EXPIRED_MARK in text or final_host != "shine.snu.ac.kr":
             raise SessionExpired()

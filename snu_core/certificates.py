@@ -65,6 +65,191 @@ _NOT_DRIVEN = {
 }
 _OPT_KEY = re.compile(r"^optVal(1[0-6]|[1-9]|68)$")
 _OPT_VAL = re.compile(r"^[A-Za-z0-9,]{0,80}$")
+UNVERIFIED_NOTE = "학교 화면 코드와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어."
+
+
+# ---------------------------------------------------------------------------
+# Printed marks the certificate pages compute in the browser (석차, 포상, 학년수료, 휴학 표시)
+# ---------------------------------------------------------------------------
+# Both certificate pages work these out in JavaScript before they fill the basket, from the student's
+# record and three read calls, and send them with the basket and with the application. The rules below
+# are the pages' own (TsaStdStaffFgChoice.html for electronic, StdStaffFgChoicePst.js for postal),
+# including JavaScript's loose comparison: two strings compare as text, anything else as numbers.
+
+_UNDEF = object()  # a JavaScript `undefined` (the key is left out of the JSON body)
+
+
+def _js_str(v: Any) -> str:
+    if v is _UNDEF:
+        return "undefined"
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        if v != v:
+            return "NaN"
+        return str(int(v)) if v.is_integer() and abs(v) < 1e21 else repr(v)
+    return str(v)
+
+
+def _js_num(v: Any) -> float:
+    if v is None:
+        return 0.0
+    if v is _UNDEF:
+        return float("nan")
+    if isinstance(v, bool):
+        return 1.0 if v else 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    t = str(v).strip()
+    if not t:
+        return 0.0
+    try:
+        return float(t)
+    except ValueError:
+        return float("nan")
+
+
+def _js_cmp(a: Any, op: str, b: Any) -> bool:
+    """JavaScript `a < b` etc.: text order when both are strings, numeric otherwise (NaN is never true)."""
+    if isinstance(a, str) and isinstance(b, str):
+        x, y = a.encode("utf-16-be"), b.encode("utf-16-be")
+    else:
+        x, y = _js_num(a), _js_num(b)
+        if x != x or y != y:
+            return False
+    return {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y}[op]
+
+
+def _hidden(v: Any) -> Any:
+    """A value after the page's setValue on a hidden input: text, except null/undefined stay as they are."""
+    return v if v is None or v is _UNDEF else _js_str(v)
+
+
+_GRADUATED = ("U030300037", "U030300038", "U030300039")
+_COMPLETED = ("U030300041", "U030300042")
+_ON_LEAVE = ("U030300004", "U030300005", "U030300008", "U030300009", "U030300014", "U030300045", "U030300046", "U030300047")
+# (from, to, [(below, name), ...], top name) by graduation date; the 1990-1994 names differ per page.
+_PRIZE_TABLES = {
+    "electronic": (
+        ("1972.12.29", "1989.02.01", (("3.4", "없 음"), ("3.6", "우 등"), ("3.9", "준 최 우 등")), "최 우 등"),
+        ("1989.02.01", "1990.02.01", (("3.4", "없 음"), ("3.6", "준 우 등"), ("3.9", "우 등")), "최 우 등"),
+        ("1990.02.01", "1994.04.07", (("3.4", "없 음"), ("3.6", "우 등"), ("3.9", "준 최 우 등")), "최 우 등"),
+        ("1994.04.07", None, (("3.6", "없 음"), ("3.9", "우 등")), "최 우 등"),
+    ),
+    "postal": (
+        ("1972.12.29", "1989.02.01", (("3.4", "없 음"), ("3.6", "우 등"), ("3.9", "준 최 우 등")), "최 우 등"),
+        ("1989.02.01", "1990.02.01", (("3.4", "없 음"), ("3.6", "준 우 등"), ("3.9", "우 등")), "최 우 등"),
+        ("1990.02.01", "1994.04.07", (("3.4", "없 음"), ("3.6", "준 우 등"), ("3.9", "준 최 우 등")), "최 우 등"),
+        ("1994.04.07", None, (("3.6", "없 음"), ("3.9", "우 등")), "최 우 등"),
+    ),
+}
+
+
+def _prize(variant: str, grdt_dt: Any, avg: Any, current: Any) -> Any:
+    for lo, hi, steps, top in _PRIZE_TABLES[variant]:
+        if _js_cmp(grdt_dt, ">=", lo) and (hi is None or _js_cmp(grdt_dt, "<", hi)):
+            prev = None
+            for below, name in steps:
+                if (prev is None or _js_cmp(avg, ">=", prev)) and _js_cmp(avg, "<", below):
+                    return name
+                prev = below
+            return top if _js_cmp(avg, ">=", prev) else current
+    return current
+
+
+def _year_done(variant: str, v: dict[str, Any]) -> Any:
+    """학년수료 표시 (shyrCeteNm), the page's branches in its own order."""
+    schyy, tt, mod, cors, mj = v["schyy"], v["ttPnt"], v["schregModFg"], v["corsFg"], v["mjCd"]
+    grad = mod in _GRADUATED
+
+    def by(points: tuple[int, ...]) -> str | None:
+        names = ("(수료내용없음)", "(1학년 수료)", "(2학년 수료)", "(3학년 수료)")
+        for limit, name in zip(points, names):
+            if _js_cmp(tt, "<", limit):
+                return name
+        return None
+
+    if variant == "electronic":
+        if _js_cmp(schyy, "<=", 19952):
+            return "(졸업)" if grad else (by((36, 72, 108, 140)) or "(4학년 수료)")
+        if cors == "C013300001":
+            if grad:
+                return "(졸업)"
+            hit = by((33, 65, 98, 130))
+            if hit:
+                return hit
+            if _js_cmp(tt, "<", 160) or (_js_cmp(tt, ">=", 160) and mj != "4012"):
+                return "(4학년 수료)"
+            return "(5학년 수료)"
+        if grad:
+            return "(졸업)"
+        if mod in _COMPLETED:
+            return "(수료)"
+        return by((33, 65, 98, 130)) or "(4학년 수료)"
+    # postal page
+    if _js_cmp(schyy, "<=", 19952):
+        return by((36, 72, 108, 140)) or ("(졸업)" if grad else "(4학년 수료)")
+    if cors == "C013300001":
+        hit = by((33, 65, 98, 130))
+        if hit:
+            return hit
+        if _js_cmp(tt, "<", 160) or (_js_cmp(tt, ">=", 160) and mj != "4012"):
+            return "(졸업)" if grad else "(4학년 수료)"
+        return "(졸업)" if grad else "(5학년 수료)"
+    hit = by((33, 65, 98, 130))
+    if hit:
+        return hit
+    return "(졸업)" if grad else ("(수료)" if mod in _COMPLETED else "(4학년 수료)")
+
+
+def _first_of(data: Any) -> dict[str, Any] | None:
+    rows = next((x for x in (data or {}).values() if isinstance(x, list)), None) if isinstance(data, dict) else None
+    return rows[0] if rows and isinstance(rows[0], dict) else None
+
+
+def _printed_marks(c: Any, info: dict[str, Any], ds: dict[str, Any], variant: str) -> dict[str, Any]:
+    """The values the page puts in rankNm, prizeNm, shyrCeteNm, dayngtFgNm, shyrCeastNm, shyrCeastReshNm,
+    shyrCeastDay (and, on the electronic page, strOutsidSchaffFg/RecvNo, which stay out when absent)."""
+    out: dict[str, Any] = {k: "" for k in ("rankNm", "prizeNm", "shyrCeteNm", "shyrCeastNm", "shyrCeastReshNm", "shyrCeastDay", "dayngtFgNm")}
+    v: dict[str, Any] = {"avgMrks": "", "ttPnt": "", "stuTot": "", "schyy": ""}
+    if _s(info.get("userFg")) == STUDENT:
+        body = dict(ds, persNo=ds.get("gubun"))
+        cer = _first_of(c.call("/cer/ctis/ctis/findCerteInfo.action", {"SNU": dict(body, prcorsGubun=ds.get("prcorsGubun"))}, PGM_ISSUE))
+        if cer:
+            for k in ("avgMrks", "ttPnt", "stuTot", "schyy"):
+                v[k] = _hidden(cer.get(k, _UNDEF))
+        r3 = _first_of(c.call("/cer/ctis/ctis/findCerteStuInfo3.action", {"SNU": body}, PGM_ISSUE))
+        if r3:
+            out["shyrCeastReshNm"] = _hidden(r3.get("schyyShtmFg", _UNDEF))
+        r4 = _first_of(c.call("/cer/ctis/ctis/findCerteStuInfo4.action", {"SNU": body}, PGM_ISSUE))
+        if r4:
+            out["shyrCeastDay"] = _hidden(r4.get("schregModDt", _UNDEF))
+        if variant == "electronic":
+            ro = _first_of(c.call("/cer/ctis/ctis/findOutsidSchaffFList.action", {"SNU": body}, PGM_ISSUE))
+            if ro:
+                out["strOutsidSchaffFg"] = ro.get("outsidSchaffFg", _UNDEF)
+                out["strOutsidSchaffRecvNo"] = ro.get("outsidSchaffRecvNo", _UNDEF)
+    if info.get("oldGubun") != "N":
+        return out
+    v.update(
+        grdtDt=_hidden(info.get("grdtDt", _UNDEF)), grdtRank=_hidden(info.get("grdtRank", _UNDEF)),
+        dayngtFg=_hidden(info.get("dayngtFg", _UNDEF)), mjCd=_hidden(info.get("mjCd", _UNDEF)),
+        corsFg=_hidden(ds.get("corsFg", _UNDEF)), schregModFg=info.get("schregModFg"), shyr=info.get("shyr", _UNDEF),
+    )
+    out["prizeNm"] = _prize(variant, v["grdtDt"], v["avgMrks"], out["prizeNm"])
+    out["shyrCeteNm"] = _year_done(variant, v)
+    out["rankNm"] = _js_str(v["grdtRank"]) + "/" + _js_str(v["stuTot"])
+    out["dayngtFgNm"] = "(야간과정)" if v["dayngtFg"] == "C013200002" else ""
+    if v["schregModFg"] in _ON_LEAVE:
+        out["shyrCeastNm"] = "(" + _js_str(v["shyr"]) + "학년 휴학)"
+    return out
+
+
+def _json_ready(d: dict[str, Any]) -> dict[str, Any]:
+    """Drop JavaScript-undefined values, as JSON.stringify does."""
+    return {k: x for k, x in d.items() if x is not _UNDEF}
 
 
 def _identities(c: Any) -> list[dict[str, Any]]:
@@ -251,7 +436,7 @@ def cert_list(*, identity: int = 0, client: Any = None) -> dict[str, Any]:
         "english_purposes": [{"code": k, "name": v} for k, v in PURPOSES.items()],
         "notes": [
             "전자증명서는 발급 후 30일 동안 유효한 PDF야. 발급 신청은 \ue000mysnu_cert_issue\ue001(기본 미리 보기)로 하고, 받은 PDF는 \ue000mysnu_cert_download\ue001로 저장해.",
-            "영문 증명서는 사용처(`purpose`)를 골라야 해.",
+            "영문 증명서는 학적에 영문 이름이 있어야 신청돼 (학교 화면도 영문 부수를 막음).",
         ],
     }
     if blockers:
@@ -452,6 +637,67 @@ def _new_matching(new_rows: list[dict[str, Any]], names: list[str]) -> list[dict
     return hits if set(names) <= {_s(r.get("certKorNm")) for r in hits} else []
 
 
+def _electronic_bodies(
+    ds: dict[str, Any], all_rows: list[dict[str, Any]], reqs: list[dict[str, Any]], opts: dict[str, str], marks: dict[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Basket grid, basket `SNU` and application `SNU` exactly as TsaStdStaffFgChoice.html builds them
+    for a student (or open-course outsider).
+
+    - Grid (`dGridCert001.getChangedAllDataList()`): when the list loads, the page sets korCnt/engCnt "0",
+      watmRemovYn "N" and the two removal reasons "" on EVERY row, which marks every row changed; so every
+      listed certificate goes, the chosen ones with their counts as text (the count drop-downs' values).
+    - Options: the page clears optVal1-5, 9, 12-16 and sets optVal13 "U120700004," (학년수료 표시) when the
+      list loads; optVal6-8, 10, 11 are staff-only and stay "". issuUseFg/issuUseFgNm are cleared too.
+    - Printed marks come from `_printed_marks`.
+    """
+    want = {r["code"]: r for r in reqs}
+    grid = []
+    for row in all_rows:
+        g = dict(row)
+        r = want.get(_s(row.get("certCd")))
+        g.update(
+            korCnt=str(r["korean"]) if r else "0", engCnt=str(r["english"]) if r else "0",
+            watmRemovYn="N", watmRemovResnFg="", watmRemovEtcResnCtnt="",
+        )
+        if g.get("rowStatus") != "insert":
+            g["rowStatus"] = "update"
+        grid.append(g)
+    opt_block = {f"optVal{i}": "" for i in list(range(1, 12)) + [13, 14, 15, 16]}
+    opt_block["optVal13"] = "U120700004,"
+    for k in opt_block:
+        if k in opts:
+            opt_block[k] = _s(opts.get(k))
+    flags = {k: "N" for k in _PRINT_FLAGS}
+    m = {k: marks.get(k, "") for k in ("rankNm", "prizeNm", "shyrCeteNm", "shyrCeastNm", "shyrCeastReshNm", "shyrCeastDay", "dayngtFgNm")}
+    snu_tmp = {
+        "strStuno": ds.get("strStuno"), "rpstPersNo": ds.get("rpstPersNo"), "schregFg": ds.get("schregFg"),
+        "corsFg": ds.get("corsFg"), "progCorsFgNm": ds.get("progCorsFgNm"), **m,
+        **opt_block,
+        "issuUseFg": "", "issuUseFgNm": "", "dayngtFgYn": "N",
+        "prcorsGubun": ds.get("prcorsGubun"), **flags, "streStuno": ds.get("streStuno"),
+    }
+    snu_save = {
+        "strStuno": ds.get("strStuno"), "rpstPersNo": ds.get("rpstPersNo"), "schregFg": ds.get("schregFg"),
+        "corsFg": ds.get("corsFg"), "progCorsFgNm": ds.get("progCorsFgNm"), "stdFg": ds.get("stdFg"),
+        "userFg": ds.get("userFg"), "univsCd": ds.get("univsCd"), "departmentCd": ds.get("departmentCd"),
+        "certeIssuMthdFg": ELECTRONIC, "aplytTelno": ds.get("aplytTelno"), "aplytHandpNo": ds.get("aplytHandpNo"),
+        "aplytEmail": ds.get("aplytEmail"), "aplytNm": ds.get("aplytNm"), "dayngtFgYn": "N",
+        "prizeNm": m["prizeNm"], "shyrCeteNm": m["shyrCeteNm"], "rankNm": m["rankNm"], "dayngtFgNm": m["dayngtFgNm"],
+        "dayngtFg": ds.get("dayngtFg"), "shyrCeastNm": m["shyrCeastNm"], "shyrCeastReshNm": m["shyrCeastReshNm"],
+        "shyrCeastDay": m["shyrCeastDay"],
+        # set only when the 대외학사 lookup returned a row; otherwise undefined and left out of the JSON
+        "strOutsidSchaffFg": marks.get("strOutsidSchaffFg", _UNDEF), "strOutsidSchaffRecvNo": marks.get("strOutsidSchaffRecvNo", _UNDEF),
+        "prcorsGubun": ds.get("prcorsGubun"), "strFileNm": "", "issuUseFg": "", "issuUseFgNm": "",
+        "optVal15": opt_block["optVal15"], "STUNO": ds.get("strStuno"), "SCHYY_SHTM_FG": _s(opts.get("optVal68")),
+        "strPgmCd": PGM_ISSUE, "streStuno": ds.get("streStuno"),
+    }
+    if any(r["code"] == TAX_CERT for r in reqs):
+        # the notice's own save call (PaidCfmDocPop onClose) doesn't send these
+        for k in ("strOutsidSchaffFg", "strOutsidSchaffRecvNo", "strFileNm", "STUNO", "SCHYY_SHTM_FG", "strPgmCd"):
+            snu_save.pop(k, None)
+    return grid, _json_ready(snu_tmp), _json_ready(snu_save)
+
+
 def cert_issue(
     certs: list[Any],
     *,
@@ -466,6 +712,9 @@ def cert_issue(
 
     A statement the school screen makes the student acknowledge (the 교육비납입증명서 notice) is listed
     under `needs_confirmation`; it is sent only with that id in `confirmations`.
+
+    `purpose` is accepted for older callers but not sent: the student page never asks for an English
+    certificate's use (사용처); only staff and the teacher-certificate flow (not driven here) do.
     """
     given = sf.norm_confirmations(confirmations)
     confirm: list[dict[str, Any]] = []
@@ -474,12 +723,21 @@ def cert_issue(
     for k, v in opts.items():
         if not _OPT_KEY.match(str(k)) or not _OPT_VAL.match(_s(v)):
             raise security.InputValidationError(f"옵션 {k!r}의 이름이나 값이 이상해 (optVal1~16, 영문·숫자·쉼표).")
+    staff_only = sorted(k for k in ("optVal6", "optVal7", "optVal8", "optVal10", "optVal11", "optVal12") if _s(opts.get(k)))
+    if staff_only:
+        raise security.InputValidationError(", ".join(staff_only) + "은(는) 교직원 화면에만 있는 옵션이라 학생 신청에는 보내지 않아.")
     purpose = _s(purpose)
     if purpose and purpose not in PURPOSES:
         raise security.InputValidationError("purpose는 " + ", ".join(f"{k}({v})" for k, v in PURPOSES.items()) + " 중 하나야.")
     c = _client(client)
     info, ds, _ = _pick_identity(c, int(identity or 0))
-    available = {(_s(r.get("certCd"))): r for r in _cert_rows(c, ds)}
+    if _s(info.get("userFg")) not in (STUDENT, OUTSIDER):
+        raise security.InputValidationError(
+            "교직원 신분의 전자증명서는 학교 화면이 다른 항목(재직 상태·보직 등)을 보내서 이 도구로 신청하지 않아. "
+            "마이스누 > 증명서 > 전자증명서 발급에서 신청해."
+        )
+    all_rows = _cert_rows(c, ds)
+    available = {(_s(r.get("certCd"))): r for r in all_rows}
     conds = _conditions(c)
     problems: list[str] = []
     selected = []
@@ -494,6 +752,8 @@ def cert_issue(
             continue
         if req["english"] and _s(row.get("engCertIssuObjYn")).upper() != "Y":
             problems.append(f"{name}: 영문으로는 발급되지 않아.")
+        elif req["english"] and not _s(info.get("engNm")):
+            problems.append(f"{name}: 학적에 영문 이름이 없어서 학교 화면이 영문 부수를 막아. 영문 이름을 먼저 등록해 (마이스누 학적 정보).")
         if (_int(row.get("korIssuAmt")) or 0) * req["korean"] + (_int(row.get("engIssuAmt")) or 0) * req["english"] > 0:
             problems.append(f"{name}: 수수료가 있어서 이 도구로는 신청하지 않아. 마이스누 화면에서 직접 결제하고 신청해.")
         if req["code"] == TAX_CERT:
@@ -504,65 +764,32 @@ def cert_issue(
             confirm.append(dict(TAX_NOTICE))
         problems += _option_problems(c, ds, req["code"], name, opts)
         selected.append((req, row, name))
-    if any(r["english"] for r in reqs) and not purpose:
-        problems.append("영문 증명서는 사용처(`purpose`)가 필요해: " + ", ".join(f"{k}({v})" for k, v in PURPOSES.items()))
     blockers = _blockers(c, ds)
     result: dict[str, Any] = {
         "ok": True,
         "executed": False,
+        # The 재적증명서 1부 issue was confirmed live with the earlier request; the request now follows the
+        # page more closely (whole grid, computed print marks), and that exact shape has not been sent yet.
         "request_verified": False,
+        "verified": False,
+        "verify_note": UNVERIFIED_NOTE,
         "method": "전자증명서 (무료, 발급 후 30일 유효 PDF)",
         "certificates": [
             {"code": req["code"], "name": name, "korean": req["korean"], "english": req["english"], "print_options_available": conds.get(req["code"], [])}
             for req, _row, name in selected
         ],
-        "purpose": PURPOSES.get(purpose, "") or None,
     }
-    result = {k: v for k, v in result.items() if v is not None}
+    if purpose:
+        result["purpose_note"] = "학생용 학교 화면은 영문 증명서 사용처를 묻지 않아서 `purpose`는 보내지 않아."
     if confirm:
         result["needs_confirmation"] = confirm
-    if any(req["code"] == TAX_CERT for req, _r, _n in selected):
-        result["verified"] = False
-        result["verified_note"] = "교육비납입증명서는 학교 화면 코드대로 보내지만 실제 신청으로는 아직 확인하지 못했어."
     if blockers or problems:
         result.update(ok=False, status="not_ready", problems=blockers + problems)
         return result
     lacking = sf.missing_confirmations(confirm, given)
 
-    grid = []
-    for req, row, _name in selected:
-        g = dict(row)
-        g.update(korCnt=req["korean"], engCnt=req["english"], watmRemovYn="N", watmRemovResnFg="", watmRemovEtcResnCtnt="", rowStatus="update")
-        grid.append(g)
-    opt_block = {f"optVal{i}": _s(opts.get(f"optVal{i}")) for i in list(range(1, 12)) + [13, 14, 15, 16]}
-    if purpose:
-        opt_block["optVal6"] = purpose
-    snu_tmp = {
-        "strStuno": ds.get("strStuno"), "rpstPersNo": ds.get("rpstPersNo"), "schregFg": ds.get("schregFg"),
-        "corsFg": ds.get("corsFg"), "progCorsFgNm": ds.get("progCorsFgNm"), "rankNm": "", "prizeNm": "",
-        "shyrCeteNm": "", "shyrCeastNm": "", "shyrCeastReshNm": "", "shyrCeastDay": "", "dayngtFgNm": ds.get("dayngtFgNm") or "",
-        **opt_block,
-        "issuUseFg": purpose, "issuUseFgNm": PURPOSES.get(purpose, ""), "dayngtFgYn": "N",
-        "prcorsGubun": ds.get("prcorsGubun"), "basi40Mrks": "", "basi45Mrks": "", "specifyMrks": "",
-        "originalMarkYn": "", "juMinMarkYn": "", "pctScor": "", "streStuno": ds.get("streStuno"),
-    }
-    snu_tmp.update({k: "N" for k in _PRINT_FLAGS})
-    snu_save = {
-        "strStuno": ds.get("strStuno"), "rpstPersNo": ds.get("rpstPersNo"), "schregFg": ds.get("schregFg"),
-        "corsFg": ds.get("corsFg"), "progCorsFgNm": ds.get("progCorsFgNm"), "stdFg": ds.get("stdFg"),
-        "userFg": ds.get("userFg"), "univsCd": ds.get("univsCd"), "departmentCd": ds.get("departmentCd"),
-        "certeIssuMthdFg": ELECTRONIC, "aplytTelno": ds.get("aplytTelno"), "aplytHandpNo": ds.get("aplytHandpNo"),
-        "aplytEmail": ds.get("aplytEmail"), "aplytNm": ds.get("aplytNm"), "dayngtFgYn": "N",
-        "prizeNm": "", "shyrCeteNm": "", "rankNm": "", "dayngtFgNm": ds.get("dayngtFgNm") or "", "dayngtFg": ds.get("dayngtFg"),
-        "shyrCeastNm": "", "shyrCeastReshNm": "", "shyrCeastDay": "", "strOutsidSchaffFg": "", "strOutsidSchaffRecvNo": "",
-        "prcorsGubun": ds.get("prcorsGubun"), "strFileNm": "", "issuUseFg": purpose, "issuUseFgNm": PURPOSES.get(purpose, ""),
-        "optVal15": opt_block.get("optVal15", ""), "STUNO": ds.get("strStuno"), "SCHYY_SHTM_FG": _s(opts.get("optVal68")),
-        "strPgmCd": PGM_ISSUE, "streStuno": ds.get("streStuno"),
-    }
-    if any(req["code"] == TAX_CERT for req in reqs):
-        # the notice's own save call (PaidCfmDocPop onClose) doesn't send these
-        for k in ("strOutsidSchaffFg", "strOutsidSchaffRecvNo", "strFileNm", "STUNO", "SCHYY_SHTM_FG", "strPgmCd"):
-            snu_save.pop(k, None)
+    marks = _printed_marks(c, info, ds, "electronic")
+    grid, snu_tmp, snu_save = _electronic_bodies(ds, all_rows, reqs, opts, marks)
     if execute and lacking:
         result.update(
             ok=False,
@@ -581,14 +808,15 @@ def cert_issue(
         return result
 
     before = {_issue_id(r) for r in _history_rows(c, "electronic", _today_minus(3), _today_minus(0))}
-    c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {"SNU": ds}, PGM_ISSUE)
+    # The page empties the basket with no parameters at all when it opens (the server knows the user).
+    c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {}, PGM_ISSUE)
     tmp = c.call(_SSFC + "findCerteCdRegTmpList.action", {"dGridCert002": grid, "SNU": snu_tmp}, PGM_ISSUE)
     basket = next((v for v in tmp.values() if isinstance(v, list) and v), [])
     if not basket:
         result.update(ok=False, status="basket_failed", message="학교가 신청 목록에 증명서를 담아 주지 않았어. 아무것도 신청되지 않았어.")
         return result
     if not _basket_matches(basket, reqs):
-        c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {"SNU": ds}, PGM_ISSUE)
+        c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {}, PGM_ISSUE)
         result.update(ok=False, status="basket_mismatch", message="학교 신청 목록에 담긴 증명서가 요청과 달라서 비우고 멈췄어. 아무것도 신청되지 않았어.")
         return result
     c.call(_SSFC + "saveTsaCerteStuInfo.action", {"dGridCert002": basket, "SNU": snu_save}, PGM_ISSUE)
@@ -698,6 +926,85 @@ def _recipient(raw: Any, *, overseas: bool) -> dict[str, str]:
     return r
 
 
+def _postal_basket_bodies(
+    pds: dict[str, Any], all_rows: list[dict[str, Any]], reqs: list[dict[str, Any]], opts: dict[str, str], marks: dict[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Basket grid and basket `SNU` as StdStaffFgChoicePst.js builds them for a student.
+
+    When the list loads the page sets korCnt/engCnt "0" on every row (so every row goes, chosen ones with
+    their counts as text), clears optVal1-5, 9 and 13 and then sets optVal13 "U120700004,".
+    """
+    want = {r["code"]: r for r in reqs}
+    grid = []
+    for row in all_rows:
+        g = dict(row)
+        r = want.get(_s(row.get("certCd")))
+        g.update(korCnt=str(r["korean"]) if r else "0", engCnt=str(r["english"]) if r else "0")
+        if g.get("rowStatus") != "insert":
+            g["rowStatus"] = "update"
+        grid.append(g)
+    opt_block = {f"optVal{i}": "" for i in list(range(1, 12)) + [13]}
+    opt_block["optVal13"] = "U120700004,"
+    for k in opt_block:
+        if k in opts:
+            opt_block[k] = _s(opts.get(k))
+    m = {k: marks.get(k, "") for k in ("rankNm", "prizeNm", "shyrCeteNm", "shyrCeastNm", "shyrCeastReshNm", "shyrCeastDay", "dayngtFgNm")}
+    snu_tmp = {
+        "strStuno": pds.get("strStuno"), "rpstPersNo": pds.get("rpstPersNo"), "schregFg": pds.get("schregFg"),
+        "corsFg": pds.get("corsFg"), "progCorsFgNm": pds.get("progCorsFgNm"), **m, **opt_block,
+        "dayngtFgYn": "N", "prcorsYn": pds.get("prcorsYn"), "prcorsGubun": pds.get("prcorsGubun"),
+        **{k: "N" for k in _PRINT_FLAGS},
+    }
+    return grid, _json_ready(snu_tmp)
+
+
+def _postal_save_body(
+    pds: dict[str, Any], marks: dict[str, Any], rcp: dict[str, str], *, rate: dict[str, Any] | None, country: str,
+    payer: str, note: str, sealing: int, seal_each: int, cer_tot: int, postage: int,
+) -> dict[str, Any]:
+    """The application `SNU` the postal page's 완료 button sends (values as the page holds them).
+
+    - aplyt*Vw: the page reads `$("#aplytNm")` etc., which find the student's record values (hidden inputs
+      that come first in the page), not the editable applicant fields; empty record values go as "".
+    - Domestic: zipSendNm is left out (the page never fills it), pstAmt is the postage field's text.
+      Overseas: zipSendNm "carrier zone", pstAmt the rate as a number, zipNo "" (the page empties the
+      domestic zip field and never sends the overseas one) and no detail address.
+    - sealngShts is the number 0 without sealing, else the count as text; fileNm is left out (no file).
+    """
+    m = {k: marks.get(k, "") for k in ("rankNm", "prizeNm", "shyrCeteNm", "shyrCeastNm", "shyrCeastReshNm", "shyrCeastDay", "dayngtFgNm")}
+    record = lambda k: "" if pds.get(k) is None else _js_str(pds.get(k))  # noqa: E731 - an input's .val()
+    if rate:
+        addr1 = " ".join(x for x in (rcp["address"], rcp["detail"], rcp["zip"]) if x)
+        addr2 = ""
+    else:
+        addr1, addr2 = rcp["address"], rcp["detail"]
+    pst_amt: Any = rate["amount"] if rate else _js_str(postage)
+    seal_total = seal_each * sealing
+    body = {
+        **{k: pds.get(k) for k in ("strStuno", "rpstPersNo", "schregFg", "corsFg", "progCorsFgNm", "stdFg", "userFg",
+                                   "univsCd", "departmentCd", "mjCd")},
+        "certeIssuMthdFg": POSTAL,
+        **{k: pds.get(k) for k in ("aplytTelno", "aplytHandpNo", "aplytEmail", "aplytNm")},
+        "dayngtFgYn": "N", "prizeNm": m["prizeNm"], "shyrCeteNm": m["shyrCeteNm"], "rankNm": m["rankNm"],
+        "dayngtFgNm": m["dayngtFgNm"], "dayngtFg": pds.get("dayngtFg"), "shyrCeastNm": m["shyrCeastNm"],
+        "shyrCeastReshNm": m["shyrCeastReshNm"], "shyrCeastDay": m["shyrCeastDay"],
+        "prcorsYn": pds.get("prcorsYn"), "prcorsGubun": pds.get("prcorsGubun"),
+        "zipGubun": OVERSEAS if rate else DOMESTIC,
+        "accptPsnNm": rcp["name"], "remitPsnNm": payer or record("aplytNm"),
+        "zipSendNm": f"{rate['carrier']} {rate['zone']}" if rate else _UNDEF,
+        "zipNo": "" if rate else rcp["zip"],
+        "accptPsnAddr": f"{addr1} {addr2}",
+        "accptPsnTelno": rcp["phone"], "accptPsnHandpNo": rcp["mobile"], "accptPsnEmail": rcp["email"],
+        "sealngShts": str(sealing) if sealing else 0, "sealngAmt": seal_each,
+        "aplytNmVw": record("aplytNm"), "aplytEmailVw": record("aplytEmail"), "aplytTelnoVw": record("aplytTelno"),
+        "aplytHandpNoVw": record("aplytHandpNo"),
+        "cerAmtTot": cer_tot, "sealTotAmt": seal_total, "pstAmt": pst_amt,
+        "zipSendAmt": cer_tot + seal_total + postage,
+        "zipRemk": note, "fileNm": _UNDEF, "frnAddrCounFg": country if rate else "",
+    }
+    return _json_ready(body)
+
+
 def cert_postal_apply(
     certs: list[Any],
     *,
@@ -715,14 +1022,18 @@ def cert_postal_apply(
 ) -> dict[str, Any]:
     """Apply for mailed certificates (preview unless `execute=True`). The student pays by bank transfer.
 
-    The page pre-fills the applicant's phone, mobile and e-mail from mySNU in required fields the
-    student may edit; `applicant` gives those values when the record is empty or out of date.
+    The page pre-fills the applicant's phone, mobile and e-mail from mySNU in required fields and will not
+    go on while one is empty; `applicant` fills such an empty field. What the page then sends is still the
+    mySNU record (see `_postal_save_body`), so `applicant` only satisfies the page's check.
     """
     reqs = _parse_requests(certs, max_copies=30)
     opts = dict(options or {})
     for k, v in opts.items():
         if k not in _POSTAL_OPT_KEYS or not _OPT_VAL.match(_s(v)):
             raise security.InputValidationError(f"옵션 {k!r}의 이름이나 값이 이상해 (우편 신청은 optVal1~11, optVal13).")
+    staff_only = sorted(k for k in ("optVal6", "optVal7", "optVal8", "optVal10", "optVal11") if _s(opts.get(k)))
+    if staff_only:
+        raise security.InputValidationError(", ".join(staff_only) + "은(는) 학생 우편 신청 화면에서 정하지 않는 옵션이라 보내지 않아.")
     abroad = bool(_s(overseas_rate) or _s(country))
     rcp = _recipient(recipient, overseas=abroad)
     sealing = int(sealing or 0)
@@ -733,7 +1044,7 @@ def cert_postal_apply(
     if len(payer) > 100 or len(note) > 500:
         raise security.InputValidationError("입금자명은 100자, 비고는 500자 이하야.")
     c = _client(client)
-    _info, ds, _ = _pick_identity(c, int(identity or 0))
+    info, ds, _ = _pick_identity(c, int(identity or 0))
     pds = _postal_dataset(ds)
     problems: list[str] = []
     if _s(pds.get("userFg")) != STUDENT:
@@ -753,9 +1064,8 @@ def cert_postal_apply(
     if missing or not _s(pds.get("aplytNm")):
         problems.append("신청자 연락처 칸이 비어 있어 (학교 화면 필수): `applicant`에 " + ", ".join(missing or ["이름"])
                         + "을(를) 줘. 마이스누에 저장된 값이 없어서 학생에게 물어봐야 해.")
-    if any(r["code"] == "61" for r in reqs) and not _s(opts.get("optVal13")):
-        opts["optVal13"] = "U120700004,"  # the page always sends this for 학년수료증명서 by post
-    available = {_s(r.get("certCd")): r for r in _cert_rows(c, pds)}
+    all_rows = _cert_rows(c, pds)
+    available = {_s(r.get("certCd")): r for r in all_rows}
     selected = []
     for req in reqs:
         row = available.get(req["code"])
@@ -765,6 +1075,8 @@ def cert_postal_apply(
         name = _s(row.get("certKorNm"))
         if req["english"] and _s(row.get("engCertIssuObjYn")).upper() != "Y":
             problems.append(f"{name}: 영문으로는 발급되지 않아.")
+        elif req["english"] and not _s(info.get("engNm")):
+            problems.append(f"{name}: 학적에 영문 이름이 없어서 학교 화면이 영문 부수를 막아. 영문 이름을 먼저 등록해 (마이스누 학적 정보).")
         if req["english"] and req["code"] == "01":
             blank = _int(_any_row(c.call(_SSFC + "findSbjtEngBlankCnt.action", {"SNU": pds}, PGM_ISSUE)).get("cnt"))
             if blank is None or blank > 0:
@@ -772,6 +1084,11 @@ def cert_postal_apply(
         if req["code"] == TAX_CERT:
             problems.append(f"{name}: 우편 신청 화면에는 이 증명서의 연도 선택이 없어서 보내지 않아. 전자증명서로 신청해.")
         problems += _option_problems(c, pds, req["code"], name, opts)
+        # The postal page checks these itself, whatever year choices exist (StdStaffFgChoicePst.js).
+        if req["code"] == "22" and not _s(opts.get("optVal4")) and not any("optVal4" in x for x in problems):
+            problems.append(f"{name}: 학교 화면의 비고(연도)를 골라야 해. options에 `optVal4` 값을 줘.")
+        if req["code"] in ("24", "28", "31") and not _s(opts.get("optVal9")):
+            problems.append(f"{name}: 학교 화면의 비고(재직기간)를 골라야 해. options에 `optVal9` 값을 줘.")
         selected.append((req, row, name))
     rate = None
     if abroad:
@@ -801,7 +1118,18 @@ def cert_postal_apply(
         "payment": dict(POSTAL_ACCOUNT, method="무통장입금", amount=total, payer=payer or "(신청자 이름)"),
         "recipient": {"name": rcp["name"], "address": f"{rcp['zip']} {rcp['address']} {rcp['detail']}".strip()},
         "notes": POSTAL_NOTES,
+        "verified": False,
+        "verify_note": UNVERIFIED_NOTE,
     }
+    if abroad:
+        result["notes"] = POSTAL_NOTES + [
+            "해외 주소는 학교 화면처럼 주소 한 칸으로 보내. 학교 화면은 해외 우편번호 칸을 따로 보내지 않아서, 우편번호와 상세 주소를 주소 끝에 붙여 보내."
+        ]
+    if any(_s(given.get(k)) for k in ("phone", "mobile", "email")):
+        result["applicant_note"] = (
+            "학교 화면은 신청자 연락처 칸이 비어 있으면 진행을 막지만, 신청서에는 마이스누에 저장된 연락처를 그대로 보내. "
+            "`applicant` 값은 그 칸을 채우는 데만 쓰여."
+        )
     blockers = _blockers(c, pds)
     if blockers or problems:
         result.update(ok=False, status="not_ready", problems=blockers + problems)
@@ -814,22 +1142,10 @@ def cert_postal_apply(
         )
         return result
 
-    grid = []
-    for req, row, _name in selected:
-        g = dict(row)
-        g.update(korCnt=req["korean"], engCnt=req["english"], rowStatus="update")
-        grid.append(g)
-    opt_block = {f"optVal{i}": _s(opts.get(f"optVal{i}")) for i in list(range(1, 12)) + [13]}
-    keys1 = ("rankNm", "prizeNm", "shyrCeteNm", "shyrCeastNm", "shyrCeastReshNm", "shyrCeastDay", "dayngtFgNm",
-             "dayngtFgYn", "prcorsYn", "prcorsGubun", "basi40Mrks", "basi45Mrks", "specifyMrks", "originalMarkYn",
-             "juMinMarkYn", "pctScor")
-    snu_tmp = {"strStuno": pds.get("strStuno"), "rpstPersNo": pds.get("rpstPersNo"), "schregFg": pds.get("schregFg"),
-               "corsFg": pds.get("corsFg"), "progCorsFgNm": pds.get("progCorsFgNm"),
-               **{k: _s(pds.get(k)) for k in keys1}, **opt_block}
-    snu_tmp["dayngtFgYn"] = "N"
-    snu_tmp.update({k: "N" for k in _PRINT_FLAGS})
+    marks = _printed_marks(c, info, pds, "postal")
+    grid, snu_tmp = _postal_basket_bodies(pds, all_rows, reqs, opts, marks)
     before = {_issue_id(r) for r in _history_rows(c, "postal", _today_minus(3), _today_minus(0))}
-    c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {"SNU": pds}, PGM_ISSUE)
+    c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {}, PGM_ISSUE)
     tmp = c.call(_SSFC + "findCerteCdRegTmpList.action", {"dGridCert002": grid, "SNU": snu_tmp}, PGM_ISSUE)
     basket = next((v for v in tmp.values() if isinstance(v, list) and v), [])
     if not basket:
@@ -851,27 +1167,14 @@ def cert_postal_apply(
         if total != preview_total:
             stop = ("fees_changed", f"학교 신청함 기준 금액({total:,}원)이 미리 보기({preview_total:,}원)와 달라서 비우고 멈췄어. 새 금액을 학생에게 알리고 다시 불러 줘.")
     if stop:
-        c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {"SNU": pds}, PGM_ISSUE)
+        c.call(_SSFC + "findCerteCdRegTmpAllDel.action", {}, PGM_ISSUE)
         result.update(ok=False, status=stop[0], message=stop[1])
         return result
     seal_each = seal_each or 0
-    snu_save = {
-        **{k: pds.get(k) for k in ("strStuno", "rpstPersNo", "schregFg", "corsFg", "progCorsFgNm", "stdFg", "userFg",
-                                   "univsCd", "departmentCd", "mjCd", "aplytTelno", "aplytHandpNo", "aplytEmail", "aplytNm",
-                                   "dayngtFgNm", "dayngtFg", "prcorsYn", "prcorsGubun")},
-        "certeIssuMthdFg": POSTAL, "dayngtFgYn": "N", "prizeNm": "", "shyrCeteNm": "", "rankNm": "",
-        "shyrCeastNm": "", "shyrCeastReshNm": "", "shyrCeastDay": "",
-        "zipGubun": OVERSEAS if rate else DOMESTIC,
-        "accptPsnNm": rcp["name"], "remitPsnNm": payer or _s(pds.get("aplytNm")),
-        "zipSendNm": f"{rate['carrier']} {rate['zone']}" if rate else DOMESTIC_DELIVERY,
-        "zipNo": rcp["zip"], "accptPsnAddr": f"{rcp['address']} {rcp['detail']}",
-        "accptPsnTelno": rcp["phone"], "accptPsnHandpNo": rcp["mobile"], "accptPsnEmail": rcp["email"],
-        "sealngShts": sealing, "sealngAmt": seal_each,
-        "aplytNmVw": pds.get("aplytNm"), "aplytEmailVw": form["aplytEmail"], "aplytTelnoVw": form["aplytTelno"],
-        "aplytHandpNoVw": form["aplytHandpNo"],
-        "cerAmtTot": cer_tot, "sealTotAmt": seal_each * sealing, "pstAmt": postage, "zipSendAmt": total,
-        "zipRemk": note or "ㆍ", "fileNm": "", "frnAddrCounFg": _s(country) if rate else "",
-    }
+    snu_save = _postal_save_body(
+        pds, marks, rcp, rate=rate, country=_s(country), payer=payer, note=note, sealing=sealing,
+        seal_each=seal_each, cer_tot=cer_tot, postage=postage,
+    )
     c.call(_SSFC + "saveCerteStuPstInfo.action", {"dGridCert004": basket, "SNU": snu_save}, PGM_ISSUE)
     new = _new_matching(
         [r for r in _history_rows(c, "postal", _today_minus(3), _today_minus(0)) if _issue_id(r) not in before],

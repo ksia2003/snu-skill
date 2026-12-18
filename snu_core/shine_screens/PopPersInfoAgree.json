@@ -1,0 +1,76 @@
+{
+ "screen": "/shine/com/popup/PopPersInfoAgree.html",
+ "containers": {
+  "uniqConsnt": [
+   [
+    "persInfoUniqConsntYn",
+    ""
+   ],
+   [
+    "persInfoUniqConsntYn",
+    ""
+   ]
+  ],
+  "utilzConsnt": [
+   [
+    "persInfoUtilizConsntYn",
+    ""
+   ],
+   [
+    "persInfoUtilizConsntYn",
+    ""
+   ]
+  ],
+  "offerConsnt1": [
+   [
+    "persInfoOfferConsntYn1",
+    ""
+   ],
+   [
+    "persInfoOfferConsntYn1",
+    ""
+   ]
+  ],
+  "offerConsnt2": [
+   [
+    "persInfoOfferConsntYn2",
+    ""
+   ],
+   [
+    "persInfoOfferConsntYn2",
+    ""
+   ]
+  ],
+  "offerConsnt3": [
+   [
+    "persInfoOfferConsntYn3",
+    ""
+   ],
+   [
+    "persInfoOfferConsntYn3",
+    ""
+   ]
+  ],
+  "offerConsnt4": [
+   [
+    "persInfoOfferConsntYn4",
+    ""
+   ],
+   [
+    "persInfoOfferConsntYn4",
+    ""
+   ]
+  ],
+  "offerConsnt5": [
+   [
+    "persInfoOfferConsntYn5",
+    ""
+   ],
+   [
+    "persInfoOfferConsntYn5",
+    ""
+   ]
+  ]
+ },
+ "disabled": {}
+}

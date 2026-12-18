@@ -63,14 +63,15 @@ class FakeDorm:
         self.certify_ok = True
         self.room_row: dict | None = {"dormAplyStFg": "F010300004", "dormPassChk": "N", "roomYn": "Y", "singleRoomYn": "N",
                                       "dormJoinStdFg": "F010100001", "roomFixTrmnYn": "N", "rmmateStunoYn": "N",
-                                      "femaleDvrsDongYn": "N", "sleepTmMnightBfYn": "N", "dormJoinPsnNo": FAKE_STUNO}
+                                      "femaleDvrsDongYn": "N", "sleepTmMnightBfYn": "N", "dormJoinPsnNo": FAKE_STUNO,
+                                      "roomInfo": "919동 101호"}
         self.mate_ok = True
         self.saves: list[tuple[str, dict]] = []
 
     def names(self) -> list[str]:
         return [p.rsplit("/", 1)[1].replace(".action", "") for p, _ in self.calls]
 
-    def call(self, path: str, body: dict, pgm: str) -> dict:  # noqa: C901 - a router
+    def call(self, path: str, body: dict, pgm: str, **kw) -> dict:  # noqa: C901 - a router
         self.calls.append((path, json.loads(json.dumps(body))))
         n = path.rsplit("/", 1)[1].replace(".action", "")
         snu = body.get("SNU") if isinstance(body.get("SNU"), dict) else {}
@@ -93,9 +94,11 @@ class FakeDorm:
                     "detaAddr": "1동", "aplyYn": "Y", "stdFg": "U030500001", "dormPnshScorYn": "Y", "dormJoinStdFg": self.std,
                     "dormJoinStdFgNm": dorm.STD_NAMES.get(self.std, ""), "foreignerYn": self.foreigner, "genFg": "C010600001", "aplySeq": 1,
                     "colgCd": "C1", "sustCd": "S1", "avgMrks": "3.5", "progCorsFg": "P1", "cptnCorsFg": "K1", "docYn": "N",
-                    "bankFg": "A061400001", "bacctNo": FAKE_ACCOUNT, "depotrNm": FAKE_HOLDER}
-            guard = {"parentFmNm": FAKE_PARENT, "parentFmRelFg": "A016900003", "parentZipNo": "54321", "parentCurAddr": "가상도 가상군",
-                     "parentDetaAddr": "2호", "parentTelno": "02-000-0000"}
+                    "bankFg": "A061400001", "bacctNo": FAKE_ACCOUNT, "depotrNm": FAKE_HOLDER, "bldtpFg": "A019900002",
+                    "mediInsuAmt": 120000, "stdYn": "N", "recherYn": "N"}
+            # DS_GUARD's real keys: "parent" + the grid's own lower-case field names
+            guard = {"parentfmNm": FAKE_PARENT, "parentfmRelFg": "A016900003", "parentzipNo": "54321", "parentcurrAddr": "가상도 가상군",
+                     "parentdetaAddr": "2호", "parenttelno": "02-000-0000", "parentjobNm": ""}
             return {"GRD_HURT200": [stud], "DS_GUARD": [guard], "GRD_DORM200": [self.saved_app] if self.saved_app else None,
                     "GRD_DORM205": self.guardians_saved or None}
         if n == "findGwsaLivinAplyCheck6":
@@ -516,7 +519,9 @@ class RoomOptionTests(_Private):
         self.assertEqual(res["status"], "sent", res)
         row = f.saves[0][1]["MSV_DORM200"][0]
         self.assertEqual((row["rmmateStunoYn"], row["rmmateStuno"], row["sleepTmMnightBfYn"], row["schyy"]), ("Y", FAKE_MATE, "N", "2099"))
-        self.assertEqual(row["roomFixTrmnYnLabel"], "룸메이트 신청으로 방고정 해지 됩니다.")
+        # the 신청/미신청 labels are page text only; the screen's click and roomInfoNm setValue mark the row "update"
+        self.assertFalse([k for k in row if k.endswith("Label")])
+        self.assertEqual((row["rowStatus"], row["roomInfoNm"]), ("update", "919동 101호"))
 
     def test_room_option_blocks(self) -> None:
         f = FakeDorm()
@@ -572,7 +577,9 @@ class ApplyTests(_Private):
         self.assertFalse(f.saves)
         res = dorm.dorm_apply(client=f, execute=True, confirmations=["pledge_general_building"], **self._args())
         self.assertEqual(res["status"], "sent", res)
-        self.assertNotIn("certifyPsMoveoutAply", f.names())  # account on file, unchanged
+        # a new application's account box starts empty; the registered account is used through the 인증 check
+        names = f.names()
+        self.assertLess(names.index("certifyPsMoveoutAply"), names.index("saveGwsaLivinAplyUser"))
         body = f.saves[0][1]
         row = body["MSG_DORM200"][0]
         self.assertEqual((row["rowStatus"], row["dormAplyDongFg"], row["dorm1DesireAplyRoomRmmFg"], row["chkRd02"]), ("insert", "F010400001", "F011200002", "Y"))
@@ -584,20 +591,23 @@ class ApplyTests(_Private):
 
     def test_new_account_certified_and_priority(self) -> None:
         f = FakeDorm()
-        args = self._args(refund_bank="나상은행", refund_account=NEW_ACCOUNT, priority="welfare", parent_insurance_total=50000)
+        args = self._args(refund_bank="나상은행", refund_account=NEW_ACCOUNT, priority="basic_livelihood")
         res = dorm.dorm_apply(client=f, **args)
         ids = [x["id"] for x in res["needs_confirmation"]]
-        self.assertEqual(ids, ["welfare_personal_info", "pledge_general_building"])
+        self.assertEqual(ids, ["pledge_general_building"])
         res = dorm.dorm_apply(client=f, execute=True, confirmations=ids, **args)
         self.assertEqual(res["status"], "sent", res)
         names = f.names()
         self.assertLess(names.index("certifyPsMoveoutAply"), names.index("saveGwsaLivinAplyUser"))
         body = f.saves[0][1]
         row = body["MSG_DORM200"][0]
-        self.assertEqual((row["scalWelfrStdYn"], row["personInforYn"], row["parentInsuAmtTtAmt"], row["depotrNm"]), ("Y", "Y", 50000, FAKE_HOLDER))
+        self.assertEqual((row["sangboYn"], row["personInforYn"], row["parentInsuAmtTtAmt"], row["depotrNm"]), ("Y", "N", 0, FAKE_HOLDER))
         self.assertEqual(body["SNU"]["reDocYn"], "Y")
         with self.assertRaises(security.InputValidationError):
-            dorm.dorm_apply(client=FakeDorm(), **self._args(priority="welfare", income_bracket="1구간"))
+            dorm.dorm_apply(client=FakeDorm(), **self._args(priority="basic_livelihood", income_bracket="1구간"))
+        # 맞춤형 복지: the screens keep that row hidden (display:none, its .show() commented out)
+        with self.assertRaises(security.InputValidationError):
+            dorm.dorm_apply(client=FakeDorm(), **self._args(priority="welfare"))
 
     def test_server_checks_and_cancel(self) -> None:
         f = FakeDorm()
@@ -627,8 +637,10 @@ class ApplyTests(_Private):
             dorm.dorm_apply(client=f, **self._args(building="general_double", priority="multicultural"))
         res = dorm.dorm_apply(client=FakeDorm(), program="lnl")
         self.assertEqual(res["status"], "blocked")  # made-up student number is not this year's freshman
+        f = FakeDorm()
+        f.std = "F010100008"  # LnL freshman: GwsaLivinAplyLnL.js shows the building radios only for F010100006/8
         with mock.patch.object(dorm, "_now", return_value="20990301"):
-            res = dorm.dorm_apply(client=FakeDorm(), program="lnl", **self._args(building="906"))
+            res = dorm.dorm_apply(client=f, program="lnl", **self._args(building="906"))
         self.assertEqual(res["status"], "preview", res)
         self.assertEqual(res["summary"]["building"], "LnL 906동")
 

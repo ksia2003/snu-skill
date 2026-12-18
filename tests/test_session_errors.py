@@ -47,7 +47,7 @@ class PartialAnswersTest(_Data):
 
     def _shine(self, exc):
         class Shine:
-            def call(self, path, body, pgm):
+            def call(self, path, body, pgm, **kw):
                 # who the student is answers; every later read fails with `exc`
                 if "findWebUserInfo" in path:
                     return {"USER_INFO": [{"loginUserNo": "1", "loginUserId": "student"}]}

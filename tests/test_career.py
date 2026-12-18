@@ -156,8 +156,8 @@ EXAM_FORM = f"""
 <ul><li><label><input type="checkbox" name="ans_4" value="1" title="결정되었거나 고려하고 있는 진로는 무엇입니까?" class="{{'required':true}}"> 연구직</label></li>
 <li><label><input type="checkbox" name="ans_4" value="2" title="결정되었거나 고려하고 있는 진로는 무엇입니까?"> 공무원</label></li></ul>
 <h2>이전에 심리검사 경험이 있습니까?</h2>
-<ul><li><label><input type="radio" name="ans_5" value="0" title="경험" class="{{'required':true}}"> 있다</label>
-<input type="text" name="ans_5_etc" class="{{'required':true}}" title="시기 및 내용" disabled></li>
+<ul><li><label><input type="radio" name="ans_5" id="ans_5_1" value="0" title="경험" class="{{'required':true}}"> 있다</label>
+<input type="text" name="ans_5_etc" class="{{'required':true}}" title="시기 및 내용"></li>
 <li><label><input type="radio" name="ans_5" value="1" title="경험"> 없다</label></li></ul>
 <h2>해석상담 신청</h2>
 <ul><li><label><input type="radio" name="ans_7" value="0" title="해석상담 신청"> 신청함</label></li>
@@ -167,6 +167,7 @@ EXAM_FORM = f"""
 <h2>개인정보 이용동의</h2>
 <label><input type="checkbox" name="per_info_agre" id="agree"> 동의합니다.</label>
 <script>program.insert('A1', '/student/program/exam');</script>
+<script>var self = {{ "first" : function(){{ $("[name='ans_5_etc']").attr("disabled", !$("#ans_5_1").is(":checked")); }} }};</script>
 </section>
 """
 
@@ -600,7 +601,7 @@ class ProgramApply(unittest.TestCase):
         load.assert_called_once_with(["uploads/cv.pdf"], allow_arbitrary_local=False)
         self.assertEqual(r["status"], "applied")
         sent = c.posts[0]
-        self.assertEqual(sent["files"][0][0], "file[]")
+        self.assertEqual([k for k, v in sent["fields"] if isinstance(v, dict)], ["file[]"])  # in the file input's place
         self.assertEqual(dict(sent["fields"])["agree_c3"], "on")
 
 
@@ -655,7 +656,7 @@ class CancelEditMentoring(unittest.TestCase):
         r = C.career_mentoring_ask(141, title="진로 질문", content="안녕하세요 <b>\n\n둘째", interests="경영", execute=True, client=c)
         self.assertEqual(r["status"], "posted")
         d = dict(c.posts[0]["fields"])
-        self.assertEqual(d["content"], "<p>안녕하세요 &lt;b&gt;</p><p>둘째</p>")
+        self.assertEqual(d["content"], "<p>안녕하세요 &lt;b&gt;</p>\n\n<p>둘째</p>\n")  # CKEditor 4 getData() layout
         self.assertEqual((d["interests"], d["mento_no"]), ("A1", "141"))
         missing = C.career_mentoring_ask(141, title="", client=c)
         self.assertEqual(missing["status"], "not_ready")

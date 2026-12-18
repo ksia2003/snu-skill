@@ -92,9 +92,69 @@ TOTAL_MAIN = """<table><tbody>
 <td class="right"><div>0</div></td><td class="right"><div>0</div></td><td class="right"><div>0</div></td></tr>
 </tbody></table>"""
 
-ROOM_FORM = f"""<form name="bookingFrm"><input type="text" class="phoneNum" value="{FAKE_PHONE}">
-<input type="text" class="eMail" value="{FAKE_EMAIL}"></form>
-<script>var tmpUserNames = "{SELF_NAME}"; var tmpSchoolNos = "{SELF_ID}"; var grSeatMin = "4";</script>"""
+ROOM_FORM = f"""<script>var tmpUserNames = "{SELF_NAME}"; var tmpSchoolNos = "{SELF_ID}";
+function validate(){{ var grSeatMin = "4"; }} function addUserValidate(){{ var max = "6"; }}</script>
+<ul class="studyroom_reservation_data_btn">
+<li class="btn_sample02" onclick="javascript:setTime('03:00', this);"><div>3시간 00분</div></li>
+<li class="btn_sample02" onclick="javascript:setTime('02:30', this);"><div>2시간 30분</div></li>
+<li class="btn_sample02" onclick="javascript:setTime('02:00', this);"><div>2시간 00분</div></li>
+<li class="btn_sample02" onclick="javascript:setTime('01:30', this);"><div>1시간 30분</div></li>
+<li class="btn_sample02" onclick="javascript:setTime('01:00', this);"><div>1시간 00분</div></li>
+<li class="btn_sample02" onclick="javascript:setTime('00:30', this);"><div>0시간 30분</div></li>
+</ul>
+<div><input type="text" class="useDesc" data-role="none" readonly/></div>
+<span><div><input type="text" class="phoneNum" value="{FAKE_PHONE}" data-role="none" /></div></span>
+<span><div><input type="text" class="eMail" value="{FAKE_EMAIL}" data-role="none" /></div></span>
+<form id="addUserFrm" name="addUserFrm"><input type="hidden" id="pRoomNo" name="pRoomNo" value="121" />
+<input type="text" name="pUserName" id="pUserName"/><input type="text" name="pSchoolNo" id="pSchoolNo"/></form>
+<form id="bookingFrm" name="bookingFrm" >
+<input type="hidden" id="roomNo" name="roomNo" value="121" />
+<input type="hidden" id="sectorNo" name="sectorNo" value="12103" />
+<input type="hidden" id="seatNo" name="seatNo" value="501" />
+<input type="hidden" id="bookTime" name="bookTime" value="" />
+<input type="hidden" id="bookDate" name="bookDate" value="20990303" />
+<input type="hidden" id="useDesc" name="useDesc" value="" />
+<input type="hidden" id="phoneNum" name="phoneNum" value="" />
+<input type="hidden" id="eMail" name="eMail" value="" />
+<input type="hidden" id="sMemberJsInfo" name="sMemberJsInfo" value="" />
+</form>
+<input type="hidden" id="unitCnt" name="unitCnt" value="" />"""
+
+# mobile 배정/예약 현황 with booking 12 in use (its buttons as the list's scripts call them)
+MY_LIST = """<div id="assignInfo_12"><div class="area"><div class="areainfo">관정관 &gt; 7A 열람실 2 구역 7001 </div>
+<div class="atreatime">10:00 ~ 12:00</div></div>
+<a href="javascript:extendForm('12', '172', '17202', '1001', '2099-03-02 12:00:00', '2099-03-02 10:00:00');">연장</a>
+<a href="javascript:moveForm('12', '2099-03-02 10:00:00', '2099-03-02 12:00:00', '17202');">이동</a></div>
+<form	id="actFrm" name="actFrm" method="post">
+<input type="hidden" id="b_SeqNo" name="b_SeqNo" value=""/><input type="hidden" id="roomNo" name="roomNo" value=""/>
+<input type="hidden" id="sectorNo" name="sectorNo" value=""/><input type="hidden" id="seatNo" name="seatNo" value=""/>
+<input type="hidden" id="extendM" name="extendM" value=""/><input type="hidden" name="issueFrom" id="issueFrom" value="10"/>
+<input type="hidden" name="issueDetail" id="issueDetail" value="mobile"/>
+<input type="hidden" id="searchDate" name="searchDate" value=""/><input type="hidden" id="area" name="area" value=""/>
+<input type="hidden" id="areatime" name="atreatime" value=""/><input type="hidden" id="USEEXPIRE" name="USEEXPIRE" value=""/>
+<input type="hidden" id="USESTART" name="USESTART" value=""/></form>"""
+
+
+def _extend_page(expire="2099-03-02 12:00:00", able="1200,1230,1300,1330", close="2099-03-02 23:00:00"):
+    btns = "".join(
+        f'<div class="btn_time disable" id="usingTime_{m}" value="{m}"\n onclick="javascript:selUseTime(\'172\', \'17202\', \'1001\', '
+        f'\'{m // 60:02d}:{m % 60:02d}\',\'{expire}\');">\n<a href="#">{m // 60:02d}:{m % 60:02d}</a>\n</div>'
+        for m in (180, 150, 120, 90, 60, 30)
+    )
+    return (f"<script>var expire = '{expire}'; var abletimeList = '{able}';"
+            f" var closeTime = getHourMin('{close}').replace(\":\",\"\");</script>"
+            '<form\tid="actFrm" name="actFrm" method="post"><input type="hidden" id="b_SeqNo" name="b_SeqNo" value="12"/>'
+            '<input type="hidden" id="roomNo" name="roomNo" value="172"/><input type="hidden" id="sectorNo" name="sectorNo" value="17202"/>'
+            '<input type="hidden" id="extendM" name="extendM" value=""/><input type="hidden" name="issueFrom" id="issueFrom" value="10"/>'
+            '<input type="hidden" name="issueDetail" id="issueDetail" value="mobile"/>'
+            f'<input type="hidden" id="useExpire" name="useExpire" value="{expire}"/></form>' + btns)
+
+
+MOVE_PAGE = """<form id="moveFrm" name="moveFrm" method="POST" data-ajax="false">
+<input type="hidden" name="bSeqNo" id="bSeqNo" value="12"/><input type="hidden" name="seatNo" id="seatNo" value=""/>
+<input type="hidden" name="issueFrom" id="issueFrom" value="10"/><input type="hidden" name="issueDetail" id="issueDetail" value="mobile"/></form>
+<div class="seatPiece disable"><a href="#">7002</a></div>
+<div class="seatPiece"><a href="javascript:seatMoveDiv('7', '1004','7A 열람실 2 구역','7004');">7004</a></div>"""
 
 PLEDGE_FORM = ROOM_FORM + '<div>서약서: 공간을 깨끗이 쓰겠습니다.<input type="checkbox" id="chk_pledge"></div>'
 
@@ -114,7 +174,9 @@ def _bookings():
 
 
 class FakeKrsv:
-    def __init__(self, *, form=ROOM_FORM, bookings=None, overrides=None):
+    def __init__(self, *, form=ROOM_FORM, bookings=None, overrides=None, my_list=MY_LIST, extend_page=None):
+        self.my_list = my_list
+        self.extend_page = extend_page or _extend_page()
         self.calls: list[tuple[str, dict, str]] = []
         self.pages: list[tuple[str, dict | None]] = []
         self.lib = 1
@@ -144,6 +206,8 @@ class FakeKrsv:
                 {"SEATNO": 502, "NAME": "G205", "ABLETIME": "", "OPENTIME": "0900", "CLOSETIME": "2300"},
             ]}
         if endpoint == "getSeatInfoFromList":
+            if str(data.get("sectorNo")) == "17202":  # a reading room: one person
+                return {"successYN": "Y", "seatInfo": {"GR_MIN": 1, "GR_MAX": 1}}
             return {"successYN": "Y", "seatInfo": {"GR_MIN": 4, "GR_MAX": 6}}
         if endpoint == "getUserCheck":
             if data["pSchoolNo"].startswith("2099"):
@@ -169,8 +233,12 @@ class FakeKrsv:
             return ""
         if sub_path == "pc/booking/roomForm":
             return self.form
+        if sub_path == "mobile/mybooking/list":
+            return self.my_list
         if sub_path == "mobile/mybooking/extend":
-            return "var closeTime = getHourMin('2099-03-02 23:00:00'); var abletimeList = '1200,1230,1300,1330';"
+            return self.extend_page
+        if sub_path == "mobile/mybooking/move":
+            return MOVE_PAGE
         raise AssertionError(f"unexpected page {sub_path}")
 
     def sent(self, endpoint):
@@ -474,11 +542,12 @@ class MyBookingsAndActsTest(_Clock):
         self.assertEqual(out["status"], "preview", out)
         self.assertEqual(out["new_end"], "2099-03-02 13:00")
         out = ls.library_booking_act("extend", 12, hours=3, client=c)
-        self.assertIn("14:00부터는 다른 예약", " ".join(out["problems"]))
+        self.assertIn("고를 수 있는 시간은 00:30, 01:00, 01:30, 02:00", " ".join(out["problems"]))  # 14:00 slot taken
         out = ls.library_booking_act("extend", 12, hours=1, execute=True, client=c)
         self.assertEqual(out["status"], "done")
         sent = c.sent("setExtend")[0]
-        self.assertEqual((sent["b_SeqNo"], sent["extendM"], sent["useExpire"]), (12, 60, "2099-03-02 12:00:00"))
+        self.assertEqual(sent, {"b_SeqNo": "12", "roomNo": "172", "sectorNo": "17202", "extendM": "60", "issueFrom": "10",
+                                "issueDetail": "mobile", "useExpire": "2099-03-02 12:00:00"})
         no = FakeKrsv(bookings=[{**_bookings()[1], "EXTEND_YN": "N"}])
         out = ls.library_booking_act("extend", 12, execute=True, client=no)
         self.assertIn("뒤에 예약이 있습니다", " ".join(out["problems"]))
@@ -492,7 +561,7 @@ class MyBookingsAndActsTest(_Clock):
         self.assertEqual(out["status"], "not_ready")
         out = ls.library_booking_act("move", 12, seat="7004", execute=True, client=c)
         self.assertEqual(out["status"], "done")
-        self.assertEqual(c.sent("setMove")[0]["seatNo"], 1004)
+        self.assertEqual(c.sent("setMove")[0], {"bSeqNo": "12", "seatNo": "1004", "issueFrom": "10", "issueDetail": "mobile"})
         with self.assertRaises(security.InputValidationError):
             ls.library_booking_act("move", 12, client=c)
 

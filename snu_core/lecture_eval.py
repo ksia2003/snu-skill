@@ -26,6 +26,12 @@ _APPR = "/uni/uni/cour/appr/"
 _SRVY = "/uni/uni/comm/srvy/"
 _DEFAULT_TERM = "/uni/uni/common/base/findUniCommonDefaultSchaffSche.action"
 MAX_TEXT = 1300
+UNVERIFIED_NOTE = "학교 화면 코드와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어."
+
+
+def _js_len(text: str) -> int:
+    """Length as the page's JavaScript counts it (UTF-16 code units), for the 1,300-character limit."""
+    return len(text.encode("utf-16-le")) // 2
 
 _s, _rows, _first, _int = mysnu._s, mysnu._rows, mysnu._first, mysnu._int
 
@@ -317,6 +323,8 @@ def _ta_questions(obj: list[dict[str, Any]], free: list[dict[str, Any]]) -> list
                 "text": text,
                 "answer_type": "text",
                 "max_chars": MAX_TEXT,
+                # The TA page checks only the length of these answers, never that they are filled in.
+                "optional": True,
                 "answer": _s(r.get("ltAssistApprSbjtvCtnt")) or None,
             }
         )
@@ -407,6 +415,60 @@ def _coerce_score(v: Any) -> int | None:
     return None
 
 
+def _eval_fields(kind: str, row: dict[str, Any], free_row: bool) -> str:
+    if kind == "lecture":
+        if free_row or _s(row.get("ltApprReplyTypeFg")) == "U04A900007":
+            return "ltApprSbjtvPrblReplyCtnt"
+        return "ltApprObjtPrblApprScor"
+    return "ltAssistApprSbjtvCtnt" if free_row else "ltAssistApprObjtScor"
+
+
+def _eval_norm(v: Any, text: bool) -> str:
+    if v is None:
+        return ""
+    if text:
+        return _s(v) if not isinstance(v, str) else v.strip()
+    n = _int(v)
+    return "" if n is None else str(n)
+
+
+def _eval_changed(kind: str, obj: list[dict[str, Any]], free: list[dict[str, Any]], values: list[Any]) -> list[bool]:
+    out = []
+    for i, r in enumerate(list(obj) + list(free)):
+        field = _eval_fields(kind, r, i >= len(obj))
+        text = field in ("ltApprSbjtvPrblReplyCtnt", "ltAssistApprSbjtvCtnt")
+        out.append(values[i] not in (None, "") and _eval_norm(values[i], text) != _eval_norm(r.get(field), text))
+    return out
+
+
+def _eval_save_body(kind: str, obj: list[dict[str, Any]], free: list[dict[str, Any]], values: list[Any]) -> dict[str, Any]:
+    """The save body the evaluation page builds (LtApprRunReg / LtAssistAppr btn_save).
+
+    Each grid sends `getChangedAllDataList()`: only the rows the student changed, as read, with the new
+    value as a string (a ticked box's value or the textarea text) and `rowStatus: "update"`. A grid with no
+    changed row is left out, and with no change at all the page sends nothing ("변경된 데이터가 없습니다").
+    """
+    changed = _eval_changed(kind, obj, free, values)
+    rows1: list[dict[str, Any]] = []
+    rows2: list[dict[str, Any]] = []
+    for i, r in enumerate(list(obj) + list(free)):
+        if not changed[i]:
+            continue
+        free_row = i >= len(obj)
+        row = dict(r)
+        row[_eval_fields(kind, r, free_row)] = str(values[i])
+        if row.get("rowStatus") != "insert":
+            row["rowStatus"] = "update"
+        (rows2 if free_row else rows1).append(row)
+    names = ("GRD_COUR507_1", "GRD_COUR507_2") if kind == "lecture" else ("GRD_COUR631_1", "GRD_COUR631_2")
+    body: dict[str, Any] = {}
+    if rows1:
+        body[names[0]] = rows1
+    if rows2:
+        body[names[1]] = rows2
+    return body
+
+
 def mysnu_lecture_eval_submit(
     course: str,
     *,
@@ -464,8 +526,8 @@ def mysnu_lecture_eval_submit(
             txt = _s(val) if not isinstance(val, str) else val.strip()
             if not txt:
                 problems.append(f"{q['key']}: 글이 비어 있어.")
-            elif len(txt) > MAX_TEXT:
-                problems.append(f"{q['key']}: 글은 {MAX_TEXT}자까지야 (지금 {len(txt)}자).")
+            elif _js_len(txt) > MAX_TEXT:
+                problems.append(f"{q['key']}: 글은 {MAX_TEXT}자까지야 (지금 {_js_len(txt)}자).")
             filled[q["key"]] = txt
         else:
             sc = _coerce_score(val)
@@ -479,7 +541,9 @@ def mysnu_lecture_eval_submit(
         v = filled.get(q["key"], q.get("answer"))
         if v in (None, "") and q["answer_type"] == "scale" and default_score is not None:
             v = default_score
-        if v in (None, "") or (q["answer_type"] == "scale" and v == 0 and q.get("required_nonzero")):
+        if v in (None, "") and q.get("optional"):
+            pass
+        elif v in (None, "") or (q["answer_type"] == "scale" and v == 0 and q.get("required_nonzero")):
             missing.append(q["key"])
         final[q["key"]] = v
     if not tp["open_now"]:
@@ -507,46 +571,37 @@ def mysnu_lecture_eval_submit(
     if problems:
         result.update(ok=False, status="not_allowed", message="이대로는 저장할 수 없어. 아무것도 보내지 않았어.")
         return result
+    body = _eval_save_body(k, obj, free, [final[q["key"]] for q in qs])
+    result["verified"] = False
+    result["verify_note"] = UNVERIFIED_NOTE
+    result["changed_questions"] = [
+        q["key"] for q, changed in zip(qs, _eval_changed(k, obj, free, [final[q["key"]] for q in qs])) if changed
+    ]
     if not execute:
         extra = " 그리고 확정해 (확정하면 더는 못 고쳐)" if confirm else ""
+        if not body:
+            msg = "바뀐 답이 없어서 저장할 건 없어." + (" 확정만 할 수 있어." if confirm else "")
+            result.update(status="preview", message=msg + " 아직 아무것도 보내지 않았어.")
+            return result
         result.update(
             status="preview",
             message=f"평가를 저장할 준비가 됐어{extra}. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 보내.",
         )
         return result
 
-    # Build save rows exactly as the page does: the rows as read, with the answers filled in.
-    n_obj = len(obj)
-    keys = [q["key"] for q in qs]
-    rows1, rows2 = [], []
-    for i, r in enumerate(obj):
-        v = final[keys[i]]
-        row = dict(r)
-        if k == "lecture":
-            if _s(r.get("ltApprReplyTypeFg")) == "U04A900007":
-                row["ltApprSbjtvPrblReplyCtnt"] = v
-            else:
-                row["ltApprObjtPrblApprScor"] = str(v)
-        else:
-            row["ltAssistApprObjtScor"] = str(v)
-        row["rowStatus"] = "update"
-        rows1.append(row)
-    for j, r in enumerate(free):
-        v = final[keys[n_obj + j]]
-        row = dict(r)
-        row["ltApprSbjtvPrblReplyCtnt" if k == "lecture" else "ltAssistApprSbjtvCtnt"] = v
-        row["rowStatus"] = "update"
-        rows2.append(row)
+    # The page sends only the rows whose answer changed, and nothing at all when no answer changed.
+    if not body and not confirm:
+        result.update(status="unchanged", message="바뀐 답이 없어서 아무것도 보내지 않았어.")
+        return result
     if k == "lecture":
-        body = {"GRD_COUR507_1": rows1, "GRD_COUR507_2": rows2}
-        c.call(_APPR + "saveLtApprRunRegStd.action", {kk: vv for kk, vv in body.items() if vv}, PGM_LECTURE_EVAL)
+        if body:
+            c.call(_APPR + "saveLtApprRunRegStd.action", body, PGM_LECTURE_EVAL)
         after = [_lecture_target_public(r) for r in _lecture_targets(c, t, [_s(target.get("ltApprTypeFg"))])]
     else:
-        body = {"GRD_COUR631_1": rows1, "GRD_COUR631_2": rows2}
-        c.call(_APPR + "saveLtAssistApprStd.action", {kk: vv for kk, vv in body.items() if vv}, PGM_TA_EVAL)
+        c.call(_APPR + "saveLtAssistApprStd.action", body, PGM_TA_EVAL)
         after = [_ta_target_public(r) for r in _ta_targets(c, t)]
     now = next((x for x in after if x["course_key"] == tp["course_key"]), None)
-    result.update(executed=True, status="saved", target=now or tp)
+    result.update(executed=bool(body), status="saved" if body else "unchanged", target=now or tp)
     if now is not None and not now["answered"]:
         result.update(ok=False, status="unverified", message="저장 요청은 보냈는데 다시 읽어 보니 아직 '미평가'로 나와. 마이스누 화면에서 확인해 줘.")
         return result
@@ -558,7 +613,9 @@ def mysnu_lecture_eval_submit(
         if fresh is None:
             result.update(ok=False, status="saved_not_confirmed", message="저장은 했는데 확정할 과목을 다시 찾지 못해 확정은 안 했어.")
             return result
+        # 개별확정 (btn_confirm): the selected list row exactly as the list returned it.
         c.call(_APPR + "fixLtApprRunRegStd.action", {"GRD_COUR504": [fresh]}, PGM_LECTURE_EVAL)
+        result["executed"] = True
         done = next(
             (_lecture_target_public(r) for r in _lecture_targets(c, t, [REGULAR_EVAL]) if _lecture_target_public(r)["course_key"] == tp["course_key"]),
             None,
@@ -597,16 +654,22 @@ def _survey_list(c: Any, title: str = "") -> list[dict[str, Any]]:
 
 
 def _survey_sheet(c: Any, seq: str) -> list[dict[str, Any]]:
+    """Questions in the order the answer page (SrvyRsch) lays them out: GRD_COMM402 as returned, each
+    question's choices in GRD_COMM403 order. `_reply` keeps the first choice's raw replySectNo, which the
+    page sends as the choice of a free-text question."""
     d = c.call(_SRVY + "findSrvyRsch.action", {"SNU": {"strSurveySeq": seq}}, PGM_SURVEY)
     choices: dict[str, list[dict[str, Any]]] = {}
     for ch in _rows(d, "GRD_COMM403"):
         choices.setdefault(_s(ch.get("prblNo")), []).append(ch)
     qs = []
-    for q in sorted(_rows(d, "GRD_COMM402"), key=lambda r: (_int(r.get("dispOrd")) or 0, _s(r.get("prblNo")))):
+    for q in _rows(d, "GRD_COMM402"):
         pn = _s(q.get("prblNo"))
+        first = choices.get(pn, [])[:1]
         qs.append(
             {
                 "question_no": pn,
+                "order": _s(q.get("dispOrd")),
+                "_reply": first[0].get("replySectNo") if first else None,
                 "text": mysnu._strip_html(q.get("prblCtnt"), 600),
                 "type": _SURVEY_TYPES.get(_s(q.get("prblTypeFg")), "single"),
                 "required": _s(q.get("neceYn")) == "Y",
@@ -639,7 +702,8 @@ def mysnu_surveys(*, survey: str = "", client: Any = None) -> dict[str, Any]:
         return {"ok": True, "surveys": items, "count": len(items), "message": "" if items else "지금 마이스누에 올라온 강좌설문이 없어."}
     r = _pick_survey(rows, survey)
     sp = _survey_public(r)
-    return {"ok": True, "survey": sp, "questions": _survey_sheet(c, sp["survey_id"]),
+    qs = [{k: v for k, v in q.items() if not k.startswith("_")} for q in _survey_sheet(c, sp["survey_id"])]
+    return {"ok": True, "survey": sp, "questions": qs,
             "answer_help": "답은 {문항번호: 보기번호 | [보기번호,...] | 글 | {\"choice\": 보기번호, \"other\": 기타 내용}} 로 줘."}
 
 
@@ -656,24 +720,27 @@ def mysnu_survey_submit(survey: str, *, answers: dict[str, Any] | None = None, e
     for k in given:
         if k not in known:
             problems.append(f"'{k}' 문항이 이 설문에 없어.")
+    # Built as SrvyRsch.save() does: walk the page in order and take every checked radio/checkbox and
+    # EVERY textarea (an unanswered free-text question still goes, with empty text).
     for q in qs:
         v = given.get(q["question_no"])
+        label = q.get("order") or q["question_no"]
+        if q["type"] == "text":
+            txt = "" if v is None else (v.strip() if isinstance(v, str) else _s(v))
+            if not txt and q["required"]:
+                problems.append(f"{label}번은 꼭 답해야 해.")
+            if q["_reply"] is None:
+                problems.append(f"{label}번 서술형 문항에 답항 정보가 없어 화면처럼 보낼 수 없어.")
+                continue
+            rows.append({"prblNo": q["question_no"], "replySectNo": q["_reply"], "stateReplyCtnt": txt, "etcReplyCtnt": ""})
+            continue
         if v in (None, "", []):
             if q["required"]:
-                problems.append(f"{q['question_no']}번은 꼭 답해야 해.")
+                problems.append(f"{label}번은 꼭 답해야 해.")
             continue
         choice_nos = {ch["no"]: ch for ch in q["choices"]}
-        if q["type"] == "text":
-            txt = str(v).strip()
-            if len(txt) > 4000:
-                problems.append(f"{q['question_no']}번 답이 너무 길어.")
-            first = q["choices"][0]["no"] if q["choices"] else ""
-            rows.append({"prblNo": q["question_no"], "replySectNo": first, "stateReplyCtnt": txt, "etcReplyCtnt": ""})
-            continue
         picks = v if isinstance(v, list) else [v]
-        if q["type"] == "single" and len(picks) != 1:
-            problems.append(f"{q['question_no']}번은 하나만 고를 수 있어.")
-            continue
+        picked: dict[str, str] = {}
         for p in picks:
             other = ""
             if isinstance(p, dict):
@@ -682,22 +749,38 @@ def mysnu_survey_submit(survey: str, *, answers: dict[str, Any] | None = None, e
             no = _s(p)
             ch = choice_nos.get(no)
             if not ch:
-                problems.append(f"{q['question_no']}번에 {no}번 보기가 없어.")
+                problems.append(f"{label}번에 {no}번 보기가 없어.")
                 continue
             if other and not ch["other_text"]:
-                problems.append(f"{q['question_no']}번 {no}번 보기는 기타 내용을 받지 않아.")
-            rows.append({"prblNo": q["question_no"], "replySectNo": no, "stateReplyCtnt": "", "etcReplyCtnt": other})
+                problems.append(f"{label}번 {no}번 보기는 기타 내용을 받지 않아.")
+            picked[no] = other or picked.get(no, "")
+        if q["type"] == "single" and len(picked) > 1:
+            problems.append(f"{label}번은 하나만 고를 수 있어.")
+            continue
+        for ch in q["choices"]:  # page order, one row per ticked box
+            if ch["no"] in picked:
+                etc = picked[ch["no"]] if ch["other_text"] else ""
+                rows.append({"prblNo": q["question_no"], "replySectNo": ch["no"], "stateReplyCtnt": "", "etcReplyCtnt": etc})
     if not sp["open_now"]:
         problems.append("지금은 설문 기간이 아니야.")
     if sp["answered"]:
         problems.append("이미 응답한 설문이라 다시 낼 수 없어.")
-    result: dict[str, Any] = {"ok": True, "executed": False, "survey": sp, "answers": rows, "problems": problems}
+    result: dict[str, Any] = {
+        "ok": True,
+        "executed": False,
+        "survey": sp,
+        "answers": rows,
+        "problems": problems,
+        "verified": False,
+        "verify_note": UNVERIFIED_NOTE,
+    }
     if problems:
         result.update(ok=False, status="not_allowed", message="이대로는 낼 수 없어. 아무것도 보내지 않았어.")
         return result
     if not execute:
         result.update(status="preview", message="설문 답을 낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 내.")
         return result
+    # The page adds rowStatus "insert" to each row, then sets surveySeq on every row as a string.
     body = [{**row, "rowStatus": "insert", "surveySeq": sp["survey_id"]} for row in rows]
     c.call(_SRVY + "saveSrvyRsch.action", {"MSV_COMM404": body}, PGM_SURVEY)
     again = next((_survey_public(x) for x in _survey_list(c) if _s(x.get("surveySeq")) == sp["survey_id"]), None)

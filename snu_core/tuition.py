@@ -15,12 +15,14 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from . import security, sso
+from . import shine_forms as sf
 from .mysnu import _TERM_CODES, _client, _date, _first, _int, _normalize_term, _rows, _s, _term_text
 
 PGM_BILL = "S020101"
 PGM_HISTORY = "S020103"
 PGM_INSTALLMENT = "S020201"
 PGM_SEASONAL = "S020104"
+REQUEST_NOTE = "학교 화면 코드와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어."
 _ENRO = "/uni/uni/enro/eweb/"
 _DEFAULT_SCHE = "/uni/uni/common/base/findUniCommonDefaultSchaffSche.action"
 
@@ -296,24 +298,32 @@ def tuition_bill(
 # ---------------------------------------------------------------------------
 
 
-def _installment_target(c: Any, t: dict[str, str]) -> dict[str, Any]:
+def _user_no(c: Any) -> str:
+    """SnuUserController.snuUserInfo.userNo: the installment screen puts it in strStuno (never returned)."""
+    info = _first(c.call("/com/dev/user/findWebUserInfo.action", {}, PGM_INSTALLMENT), "USER_INFO")
+    return _s(info.get("loginUserNo"))
+
+
+def _installment_target(c: Any, t: dict[str, str], user_no: str = "") -> dict[str, Any]:
     return _first(
         c.call(
             _ENRO + "findRegObjCtntInqList.action",
-            {"GRD_ENRO200": {"strSchyy": t["schyy"], "strShtmFg": t["shtmFg"], "strDetaShtmFg": t["detaShtmFg"], "strBdegrSystemFg": t.get("bdegrSystemFg", ""), "strStuno": ""}},
+            {"GRD_ENRO200": {"strSchyy": t["schyy"], "strShtmFg": t["shtmFg"], "strDetaShtmFg": t["detaShtmFg"], "strBdegrSystemFg": t.get("bdegrSystemFg", ""), "strStuno": user_no}},
             PGM_INSTALLMENT,
         ),
         "GRD_ENRO200",
     )
 
 
-def _installment_applied(c: Any, t: dict[str, str]) -> list[dict[str, Any]]:
+def _installment_applied(c: Any, t: dict[str, str], user_no: str = "") -> list[dict[str, Any]]:
+    # TuitPartAply's search row: addRow() (rowStatus "insert") with strDetaBussCd F0066 and the term, then find()
+    # adds strOpen*; its substring slip always leaves strOpenDetaShtmFg "" (kept, it is what the screen sends).
     return _rows(
         c.call(
             _ENRO + "findTuitPartAplyList.action",
             {"SNU": {
-                "strSchyy": t["schyy"], "strShtmDetaShtmFg": t["shtmFg"] + t["detaShtmFg"], "strOpenSchyy": t["schyy"],
-                "strOpenShtmFg": t["shtmFg"], "strOpenDetaShtmFg": t["detaShtmFg"], "strStuno": "",
+                "strSchyy": t["schyy"], "strShtmDetaShtmFg": t["shtmFg"] + t["detaShtmFg"], "rowStatus": "insert", "strDetaBussCd": "F0066",
+                "strOpenShtmFg": t["shtmFg"], "strOpenDetaShtmFg": "", "strOpenSchyy": t["schyy"], "strStuno": user_no,
             }},
             PGM_INSTALLMENT,
         ),
@@ -322,15 +332,27 @@ def _installment_applied(c: Any, t: dict[str, str]) -> list[dict[str, Any]]:
 
 
 def _installment_blocker(target: dict[str, Any]) -> str:
+    """TuitPartAply.init() checks, in its order (its GvStYn check reads a capitalised key the server never sends)."""
     if not target:
         return "등록 대상자가 아니라서 분납을 신청할 수 없어."
-    if _s(target.get("totScalYn")).upper() == "Y":
+    if _s(target.get("totScalYn")) == "Y":
         return "전액 장학생은 분납을 신청할 수 없어."
-    if not _s(target.get("partCnt")):
+    if not _s(target.get("partCnt")).strip():
         return "이번 학기 분납 대상이 아니야 (분납 횟수가 정해져 있지 않음)."
-    if _s(target.get("schregModFg")) == "U030300035":
+    if _s(target.get("schregModFg")).strip() in ("U030300035", "U030300036"):
         return "재입학생은 분납을 신청할 수 없어."
     return ""
+
+
+def _installment_period(c: Any, t: dict[str, str]) -> str:
+    """printSchaffSche(strDetaBussCd A0111): outside the window the screen blocks itself (apply and cancel)."""
+    sch = sf.schedule(c, PGM_INSTALLMENT, strSchyy=t["schyy"], strShtmFg=t["shtmFg"], strDetaShtmFg=t["detaShtmFg"], strDetaBussCd="A0111")
+    if sch.get("open"):
+        return ""
+    if not sch.get("found"):
+        return "분납 신청 학사일정이 없어서 지금은 신청·취소할 수 없어."
+    when = f" ({sch['from']} ~ {sch['to']})" if sch.get("from") else ""
+    return f"{sch.get('name') or '분납 신청'} 기간이 아니야{when}. 학교 화면도 이때는 막혀 있어."
 
 
 def _split(total: int, n: int) -> list[int]:
@@ -383,23 +405,27 @@ def tuition_installment(
         raise security.InputValidationError("분납 신청 사유는 200자 이내로 줘.")
     c = _client(client)
     t = _term_codes(c, 0, "")
-    target = _installment_target(c, t)
-    applied = _installment_applied(c, t)
+    user_no = _user_no(c)
+    period = _installment_period(c, t)
+    target = _installment_target(c, t, user_no)
+    applied = _installment_applied(c, t, user_no)
     leave = c.call(_ENRO + "findTuitNotiDocPrn03.action", {"SNU": {
-        "strSchyy": t["schyy"], "strShtmFg": t["shtmFg"], "strDetaShtmFg": t["detaShtmFg"], "strBdegrSystemFg": t.get("bdegrSystemFg", ""), "strStuno": "",
+        "strSchyy": t["schyy"], "strShtmFg": t["shtmFg"], "strDetaShtmFg": t["detaShtmFg"], "strBdegrSystemFg": t.get("bdegrSystemFg", ""), "strStuno": user_no,
     }}, PGM_INSTALLMENT).get("SNU")
     result: dict[str, Any] = {
         "ok": True,
         "action": action,
         "term": _term_label(t),
         "executed": False,
+        # Built from the TuitPartAply screen code; this save has not been sent live yet.
         "request_verified": False,
+        "request_note": REQUEST_NOTE,
     }
-    blocker = "휴학 신청자는 분납을 신청할 수 없어." if leave else _installment_blocker(target)
+    blocker = period or _installment_blocker(target) or ("휴학 신청자는 분납을 신청할 수 없어." if leave else "")
     if action == "apply" and applied:
         blocker = blocker or "이미 분납을 신청했어."
     if action == "cancel" and not applied:
-        blocker = "취소할 분납 신청이 없어."
+        blocker = blocker or "취소할 분납 신청이 없어."
     n = _int(target.get("partCnt")) or 0
     plan = []
     if target and n:
@@ -444,7 +470,7 @@ def tuition_installment(
         )
         return result
     c.call(_ENRO + "saveTuitPartAplyList.action", payload, PGM_INSTALLMENT)
-    after = _installment_applied(c, t)
+    after = _installment_applied(c, t, user_no)
     done = bool(after) if action == "apply" else not after
     result.update(
         executed=True,

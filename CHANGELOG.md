@@ -5,6 +5,24 @@
 ### Fixed
 - **Return-from-leave (복학) applications were never sent**: the save left out the fields SHINE's own form always sends (blank when unused: 사유, 입대·제대·귀가일자, 첨부, 취소 칸), and the school answered its "페이지를 찾을 수 없습니다" page. The row now carries the same blanks as the screen. Checked live: a 2027-1 일반복학 application was accepted and shows as 지도교수 승인대기. The withdrawal (자퇴) row gets its form's blanks the same way (not sent live).
 - **mySNU's error page is no longer read as a lost login**: that page (HTTP 200 on shine itself) was taken for an ended session, so the skill signed in again and then reported `[사이트 문제]`. It is now an ordinary school error that says the request was probably not processed.
+- **mySNU's error page is recognised in its own encoding**: the page is EUC-KR, so a UTF-8 check could miss it; it is now found in either encoding or by its error image.
+- **Every act was checked against the school's own screen code** (no act was sent). What the screens send and the skill did not:
+  - **Status changes (휴학, 자퇴, 학적부 기재사항 변경, 전과, 전공배정, 복학)**: rows now carry every field of the screen's form; cancelling or editing an application sends the server's row as `update`, as the screen does; keys the screen never sends are dropped. The file popup's text is read with `attcFileNo` in the URL, as the screen asks for it.
+  - **Scholarships (교내·생활비·긴급·교외)**: the main save is wrapped as `{"SUN": row}`, sub-screens use their own program codes, and search rows are form rows with `rowStatus: "insert"` (a blank status gets the school's error page).
+  - **Tuition installments, consent, uploads**: the installment period is checked first and sent with the login's own student number; each upload gets its own token from the file service, as the screen does.
+  - **Certificates**: clearing the basket sends an empty body, the whole certificate grid is sent with its print marks, and the English-use `purpose` is no longer sent (the student screen never asks; English copies need an English name on the record, as the screen checks).
+  - **Lecture and TA evaluations**: only changed answers are sent, and nothing is saved when nothing changed (`unchanged`); text length is counted in UTF-16 as the screen does. Course surveys send unanswered text questions as empty text, as the screen does.
+  - **Dormitory**: all six screens were matched; the welfare priority and `parent_insurance_total` (a hidden section) were removed.
+  - **Course registration**: removing and cancelling submit the list screens' own forms instead of a guessed request, and the list is read again to confirm.
+  - **Library**: extension follows the extension screen's choices (30-minute steps, up to 3 hours), moving only to seats the move screen offers, room booking takes `기타: 내용` as the screen does, and accessible seats and zones that need a companion are blocked online as on the site.
+  - **eTL**: uploads add `no_redirect` and `success_url`, the CopyKiller pledge sends its time, group comments and bulk messages follow the screens, and Canvas's 401 `unauthorized` is a permission refusal, not a lost login.
+  - **Extracurricular, career, space booking, repair reports, sports**: forms, field order and limits (photo under 1.5 MB, 500-byte content, phone prefixes, group bookings, companions) follow each site's form and scripts.
+
+### Added
+- **`snu_core/shine_screens`**: the input fields of each mySNU screen the skill writes to, kept as JSON snapshots taken from the school's screen code (`python3 -m snu_core.shine_screens.snapshot <screen>`). `blank_row()` builds a row the way the screen's `addRow` does, so a row can no longer leave out a field the school expects. Every act's result carries `request_verified`; `references/acts.md` lists which acts were sent live, which were matched to the screen only, and which screens could not be read (the sports site's logged-in pages, and cancel/edit buttons that only show with an existing application).
+
+### Removed
+- `dorm apply --parent-insurance-total` and the welfare priority: the school screen hides that section.
 
 ## [1.4.1] - 2026-12-18
 

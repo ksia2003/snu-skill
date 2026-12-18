@@ -147,6 +147,62 @@ def _s(v: Any) -> str:
     return "" if v is None else str(v).strip()
 
 
+SCREEN_NOTE = "학교 화면 코드와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어."
+
+
+def _jq(v: Any) -> str:
+    """A value the way jQuery's $.param writes it (null/undefined -> '', booleans -> 'true'/'false', no trimming)."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def _crlf(v: str) -> str:
+    """Line breaks as jQuery's serialize sends them (the HTML parser and textarea API give LF; serialize makes CRLF)."""
+    return re.sub(r"\r\n|\r|\n", "\r\n", v or "")
+
+
+def _one_line(v: str) -> str:
+    """A text <input>'s value: the browser strips line breaks from it."""
+    return re.sub(r"[\r\n]", "", v or "")
+
+
+def _js_args(arg_text: str) -> list[tuple[str, bool]]:
+    """Literal arguments of an inline JS call -> [(value as jQuery would send it, was a bare literal)]."""
+    out: list[tuple[str, bool]] = []
+    for m in re.finditer(r"""'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|([^,\s'"][^,'"]*)""", arg_text or ""):
+        if m.group(1) is not None or m.group(2) is not None:
+            raw = m.group(1) if m.group(1) is not None else m.group(2)
+            out.append((re.sub(r"\\(.)", r"\1", raw), False))
+            continue
+        tok = m.group(3).strip()
+        if tok in ("null", "undefined"):
+            out.append(("", True))
+        elif tok in ("true", "false"):
+            out.append((tok, True))
+        else:
+            try:
+                num = float(tok)
+                out.append((str(int(num)) if num.is_integer() else tok, True))
+            except ValueError:
+                out.append((tok, True))
+    return out
+
+
+def _js_loose_eq(a: str, a_bare: bool, b: str) -> bool:
+    """`a == 'b'` in JS where `a` may have been a bare number (then compared numerically)."""
+    if a_bare:
+        try:
+            return float(a) == float(b)
+        except ValueError:
+            return False
+    return a == b
+
+
 def _int(v: Any) -> int | None:
     try:
         return int(re.sub(r"[,\s]", "", str(v)))
@@ -427,7 +483,12 @@ class ExtraClient:
             headers["X-OWASP-CSRFTOKEN"] = self.csrf
             headers["Origin"] = ORIGIN
         if ajax or method == "POST":
+            # jQuery adds X-Requested-With; the site's $.ajaxSetup adds `ajax: true` (beforeSend) and the
+            # page's CSRF header (document.ready) to every $.ajax call.
             headers["X-Requested-With"] = "XMLHttpRequest"
+            headers["ajax"] = "true"
+            if self.csrf:
+                headers["X-OWASP-CSRFTOKEN"] = self.csrf
         for attempt in range(3):
             final, _status, text = self._open(url, data, headers)
             fp = urllib.parse.urlparse(final)
@@ -1282,10 +1343,9 @@ def parse_my_table(html_text: str) -> dict[str, Any]:
                 continue
             key = h if h not in rec else f"{h}_{i}"
             rec[key] = _line(cells[i])
-        cancel = re.search(r"fnCancel\(([^)]*)\)", tr)
+        cancel = re.search(r"fnCancel\s*\(([^)]*)\)", tr)
         if cancel:
-            args = re.findall(r"'([^']*)'|\"([^\"]*)\"", cancel.group(1))
-            vals = [a or b for a, b in args]
+            vals = [v for v, _ in _js_args(html_lib.unescape(cancel.group(1)))]
             if vals and re.fullmatch(r"\w{1,40}", vals[0] or ""):
                 rec["booking_id"] = vals[0]
                 rec["can_cancel"] = True
@@ -1372,11 +1432,13 @@ def _form_elements(form_html: str) -> list[dict[str, Any]]:
         if tag_name == "select":
             end = form_html.find("</select>", m.end())
             inner = form_html[m.end():end if end > 0 else None]
-            el["options"] = [{"value": html_lib.unescape(v), "label": _line(lab), "skip_to": _int(sk) if sk else None}
-                             for v, sk, lab in re.findall(r"<option value='([^']*)'(?:[^>]*data-skipTo='([^']*)')?[^>]*>(.*?)</option>", inner, re.S)]
-            if not el["options"]:
-                el["options"] = [{"value": html_lib.unescape(v), "label": _line(lab), "skip_to": None}
-                                 for v, lab in re.findall(r'<option value="([^"]*)"[^>]*>(.*?)</option>', inner, re.S)]
+            el["options"] = []
+            for otag, lab in re.findall(r"(<option\b[^>]*>)(.*?)</option>", inner, re.S | re.I):
+                has_value = re.search(r"\bvalue\s*=", otag, re.I) is not None
+                sk = _attr(otag, "data-skipTo")
+                el["options"].append({"value": _attr(otag, "value") if has_value else _line(lab), "label": _line(lab),
+                                      "skip_to": _int(sk) if sk else None,
+                                      "selected": re.search(r"\sselected\b", otag, re.I) is not None})
         if tag_name == "textarea":
             end = form_html.find("</textarea>", m.end())
             el["value"] = html_lib.unescape(form_html[m.end():end]) if end > 0 else ""
@@ -1501,6 +1563,9 @@ def parse_apply_form(html_text: str) -> dict[str, Any]:
     pre = re.search(r'name="nsbjAbly2Count"[^>]*value="(\d*)"', t) or re.search(r'value="(\d*)"[^>]*name="nsbjAbly2Count"', t)
     if pre and pre.group(1) == "0" and not re.search(r'if\s*\(\s*"0002"\s*!=\s*"0002"', t):
         problems.append({"code": "pre_survey", "message": "사전 설문(역량진단)에 먼저 참여해야 신청할 수 있대. extra.snu.ac.kr > 역량·학습유형 진단에서 먼저 해 줘."})
+    if "srvshRplyDscList" in form_html or re.search(r'class="[^"]*\bparam_group\b', form_html):
+        # the page renames/updates these survey blocks right before serialize; not mirrored here
+        problems.append({"code": "survey_block", "message": "이 신청서에는 사이트가 보내기 직전에 번호를 다시 매기는 설문 묶음이 있어서, 이 도구로는 정확히 보낼 수 없어. 사이트에서 직접 신청해 줘."})
     files = []
     for tag in re.findall(r"<input[^>]*name=['\"]fileCheck['\"][^>]*>", t):
         if not re.search(r"\bdisabled\b", tag):
@@ -1524,6 +1589,8 @@ def parse_apply_form(html_text: str) -> dict[str, Any]:
         "ai_notices": ai_notes,
         "_elements": elements,
         "_form_start": form_start,
+        # document.ready appends <input type="hidden" name="OWASP_CSRFTOKEN"> (this meta's value) to every form
+        "_csrf": (re.search(r'<meta\s+name="OWASP_CSRFTOKEN"\s+content="([^"]*)"', t) or [None, ""])[1],
     }
 
 
@@ -1602,9 +1669,27 @@ def map_answers(form: dict[str, Any], answers: Any) -> tuple[dict[int, Any], lis
     return out, problems
 
 
-def build_apply_body(form: dict[str, Any], mapped: dict[int, Any]) -> tuple[list[tuple[str, str]], list[str], list[int]]:
+def _select_default(el: dict[str, Any]) -> str:
+    """What an untouched <select> submits: its selected option, else the first one."""
+    opts = el.get("options") or []
+    sel = next((o for o in opts if o.get("selected")), None) or (opts[0] if opts else None)
+    return sel["value"] if sel else ""
+
+
+def _el_value(el: dict[str, Any], value: Any = None) -> str:
+    """A control's submitted value as jQuery's serialize writes it."""
+    if value is None:
+        value = _select_default(el) if el["tag"] == "select" else el["value"]
+    v = str(value)
+    if el["tag"] == "input" and el["type"] not in ("hidden", "checkbox", "radio"):
+        v = _one_line(v)
+    return _crlf(v)
+
+
+def build_apply_body(form: dict[str, Any], mapped: dict[int, Any], *, csrf: str | None = None) -> tuple[list[tuple[str, str]], list[str], list[int]]:
     """Serialize the form the way the page would after the answers are entered (jQuery serialize, in DOM
-    order; boxes a skip rule hides are disabled and left out). Returns (pairs, missing, inactive)."""
+    order; boxes a skip rule hides are disabled and left out; line breaks as CRLF; the OWASP_CSRFTOKEN
+    field the page appends to the form on load comes last). Returns (pairs, missing, inactive)."""
     qs = {q["index"]: q for q in form["questions"]}
     box_to_q = {q["box"]: q for q in form["questions"] if q.get("box") is not None}
     # which boxes are disabled by skip rules
@@ -1639,27 +1724,32 @@ def build_apply_body(form: dict[str, Any], mapped: dict[int, Any]) -> tuple[list
             ans = mapped.get(qi)
             if el["type"] == "checkbox":
                 if isinstance(ans, list) and el["value"] in ans:
-                    pairs.append((el["name"], el["value"]))
+                    pairs.append((el["name"], _el_value(el)))
             elif el["type"] == "radio":
                 if ans == el["value"]:
-                    pairs.append((el["name"], el["value"]))
+                    pairs.append((el["name"], _el_value(el)))
             else:
-                pairs.append((el["name"], "" if ans is None else str(ans)))
+                pairs.append((el["name"], _el_value(el, ans)))
             continue
         if el["type"] in ("checkbox", "radio"):
             if el["checked"]:
-                pairs.append((el["name"], el["value"] or "on"))
+                pairs.append((el["name"], _el_value(el, el["value"] or "on")))
             continue
         if el["type"] in ("button", "submit", "file", "image", "reset"):
             continue
-        pairs.append((el["name"], el["value"]))
+        pairs.append((el["name"], _el_value(el)))
+    token = form.get("_csrf", "") if csrf is None else csrf
+    if token and not any(el["name"] == "OWASP_CSRFTOKEN" for el in form["_elements"]):
+        pairs.append(("OWASP_CSRFTOKEN", token))
     return pairs, missing, inactive
 
 
 def _redact_pairs(pairs: list[tuple[str, str]], user_id: str) -> list[list[str]]:
     out = []
     for k, v in pairs:
-        if k.endswith(".childCd") or k in ("stuid", "userId", "stuId") or (user_id and v == user_id):
+        if k == "OWASP_CSRFTOKEN":
+            v = "<CSRF 토큰: 신청서 화면이 폼에 붙여 둔 값 그대로>"
+        elif k.endswith(".childCd") or k in ("stuid", "userId", "stuId") or (user_id and v == user_id):
             v = "<학번: 사이트가 넣어 준 값 그대로>"
         out.append([k, v])
     return out
@@ -1763,7 +1853,7 @@ def extra_apply(program_id: Any, *, answers: Any = None, confirm: Any = None, ex
     detail, form, warnings = _load_apply(c, key)
     result: dict[str, Any] = {"ok": True, "executed": False, "action": "apply", "id": key, "title": detail.get("title", ""),
                               "apply_period": detail.get("apply_period"), "applied": detail.get("applied"), "capacity": detail.get("capacity"),
-                              "selection_method": detail.get("selection_method")}
+                              "selection_method": detail.get("selection_method"), "request_verified": False, "request_note": SCREEN_NOTE}
     if form is None:
         st = detail["apply"].get("state")
         result.update(ok=False, status="not_ready", problems=[_STATE_MESSAGES.get(st, "신청할 수 없는 상태야.")])
@@ -1788,7 +1878,8 @@ def extra_apply(program_id: Any, *, answers: Any = None, confirm: Any = None, ex
         "answers_mapped": {str(k): v for k, v in sorted(mapped.items())},
         "inactive_questions": inactive,
         "consents": form["consents"],
-        "would_send": {"url": ORIGIN + APPLY_SAVE_PATH, "method": "POST", "form": _redact_pairs(pairs, getattr(c, "user_id", ""))},
+        "would_send": {"url": ORIGIN + APPLY_SAVE_PATH, "method": "POST", "form": _redact_pairs(pairs, getattr(c, "user_id", "")),
+                       "shape_note": "신청서 화면(#survSaveBtn → NetFunnel programaplyfix → $form.serialize())과 같은 순서·값으로 만들었어. " + SCREEN_NOTE},
     })
     if ai_notices:
         result["ai_notices"] = ai_notices
@@ -1811,7 +1902,8 @@ def extra_apply(program_id: Any, *, answers: Any = None, confirm: Any = None, ex
     w = _try_gate(c, "programaplyfix")
     if w:
         result.setdefault("warnings", []).append(w)
-    resp = c.post(APPLY_SAVE_PATH, pairs, want="json", referer=f"{ORIGIN}{APPLY_FORM_PATH}")
+    form_url = f"{ORIGIN}{APPLY_FORM_PATH}" + ("?" + urllib.parse.urlencode(form["_apply_params"]) if form.get("_apply_params") else "")
+    resp = c.post(APPLY_SAVE_PATH, pairs, want="json", referer=form_url)
     code = _s(resp.get("result") if isinstance(resp, dict) else "")
     result["executed"] = True
     result["site_result"] = code
@@ -1855,9 +1947,13 @@ def _cancel_from_list(c: Any, key: str, title: str) -> dict[str, Any] | None:
             row_title = _line(cells[0]) if cells else ""
             if row_seq == seq or (title and _norm(title) == _norm(row_title)):
                 p = dict(p)
-                if getattr(c, "user_id", ""):
-                    p["stuid"] = c.user_id
-                    p["userId"] = c.user_id
+                # the list page's .pgmCancelBtn handler: params.stuid = '<id>'; params.userId = '<id>';
+                for k in ("stuid", "userId"):
+                    m = re.search(rf"params\.{k}\s*=\s*'([^']*)'", html_text) or re.search(rf'params\.{k}\s*=\s*"([^"]*)"', html_text)
+                    if m:
+                        p[k] = m.group(1)
+                    elif getattr(c, "user_id", ""):
+                        p[k] = c.user_id
                 return p
         _, last = _pager(html_text)
         if page >= last:
@@ -1874,7 +1970,7 @@ def extra_cancel(program_id: Any, *, execute: bool = False, client: Any = None) 
     detail = parse_program_detail(detail_html)
     state = parse_apply_state(detail_html)
     result: dict[str, Any] = {"ok": True, "executed": False, "action": "cancel", "id": key, "title": detail.get("title", ""),
-                              "warning": NO_REAPPLY_NOTICE, "verified": False}
+                              "warning": NO_REAPPLY_NOTICE, "verified": False, "request_verified": False, "request_note": SCREEN_NOTE}
     params = state.get("_cancel_params")
     source = "detail"
     if not params:
@@ -1885,12 +1981,14 @@ def extra_cancel(program_id: Any, *, execute: bool = False, client: Any = None) 
         msg = "취소할 신청을 찾지 못했어." if st != "cancelled_no_reapply" else "이미 취소한 프로그램이야. " + NO_REAPPLY_NOTICE
         result.update(ok=False, status="not_ready", problems=[msg])
         return result
-    result["would_send"] = {"url": ORIGIN + APPLY_SAVE_PATH, "method": "POST", "form": _redact_pairs([(k, _s(v)) for k, v in params.items()], getattr(c, "user_id", "")),
-                            "from": source, "shape_note": "요청 모양은 사이트 스크립트(.pgmCancelBtn)에서 읽은 것이고 실제로 보내 본 적은 없어."}
+    body = [(k, _jq(v)) for k, v in params.items()]  # $.ajax data: the button's data-params object as-is
+    referer = f"{ORIGIN}{DETAIL_PATH}" if source == "detail" else f"{ORIGIN}{MY_PROGRAMS_PATH}"
+    result["would_send"] = {"url": ORIGIN + APPLY_SAVE_PATH, "method": "POST", "form": _redact_pairs(body, getattr(c, "user_id", "")),
+                            "from": source, "shape_note": "요청 모양은 " + ("상세 화면" if source == "detail" else "비교과 활동이력 화면") + "의 .pgmCancelBtn 스크립트와 같아. " + SCREEN_NOTE}
     if not execute:
         result.update(status="preview", message="취소를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. 취소하면 다시 신청할 수 없어. \ue000execute=true\ue001로 부르면 실제로 취소해.")
         return result
-    resp = c.post(APPLY_SAVE_PATH, [(k, _s(v)) for k, v in params.items()], want="json", referer=f"{ORIGIN}{DETAIL_PATH}")
+    resp = c.post(APPLY_SAVE_PATH, body, want="json", referer=referer)
     result["executed"] = True
     result["site_result"] = _s(resp.get("result") if isinstance(resp, dict) else "")
     after = parse_apply_state(_detail_html(c, key)[1])
@@ -1909,23 +2007,30 @@ def extra_scrap(program_id: Any, *, on: bool = True, execute: bool = False, clie
     _, detail_html = _detail_html(c, key)
     title = parse_program_detail(detail_html).get("title", "")
     tag = re.search(r'<label class="scrap">\s*(<input[^>]*>)', detail_html)
-    result: dict[str, Any] = {"ok": True, "executed": False, "action": "scrap" if on else "unscrap", "id": key, "title": title}
+    result: dict[str, Any] = {"ok": True, "executed": False, "action": "scrap" if on else "unscrap", "id": key, "title": title,
+                              "request_verified": False, "request_note": SCREEN_NOTE}
     if not tag:
         result.update(ok=False, status="not_ready", problems=["이 프로그램 화면에 스크랩 버튼이 없어."])
         return result
     p = _data_params(tag.group(1))
+    if not _jq(p.get("pgmSeq")):
+        result.update(ok=False, status="not_ready", problems=["스크랩 버튼의 프로그램 정보를 읽지 못했어."])
+        return result
     now_on = bool(re.search(r"\bchecked\b", tag.group(1)))
     result["scrapped_now"] = now_on
     if now_on == bool(on):
         result.update(status="no_change", message="이미 " + ("스크랩돼" if on else "스크랩이 해제돼") + " 있어. 보낼 게 없어.")
         return result
-    body = {"pgmSeq": _s(p.get("pgmSeq")) or seq, "dataSeq": _s(p.get("smsSeq")), "scrpDivCd": _s(p.get("pgmType")) or key[:5], "stuid": "", "chkVal": "Y" if on else "N"}
-    result["would_send"] = {"url": ORIGIN + SCRAP_PATH, "method": "POST", "form": [[k, v] for k, v in body.items()],
-                            "shape_note": "요청 모양은 사이트 스크립트(scrpChk)에서 읽은 것이고 실제로 보내 본 적은 없어."}
+    # scrpChk(obj): {pgmSeq, dataSeq: smsSeq, scrpDivCd: pgmType, stuid: <the student's id written into the page's script>, chkVal}
+    sm = re.search(r"function\s+scrpChk\b.*?[\"']stuid[\"']\s*:\s*[\"']([^\"']*)[\"']", detail_html, re.S)
+    stuid = sm.group(1) if sm else (_jq(p.get("userId")) or getattr(c, "user_id", "") or "")
+    body = {"pgmSeq": _jq(p.get("pgmSeq")), "dataSeq": _jq(p.get("smsSeq")), "scrpDivCd": _jq(p.get("pgmType")), "stuid": stuid, "chkVal": "Y" if on else "N"}
+    result["would_send"] = {"url": ORIGIN + SCRAP_PATH, "method": "POST", "form": _redact_pairs(list(body.items()), getattr(c, "user_id", "")),
+                            "shape_note": "요청 모양은 상세 화면의 scrpChk 스크립트와 같아. " + SCREEN_NOTE}
     if not execute:
         result.update(status="preview", message="아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 " + ("스크랩해." if on else "스크랩을 해제해."))
         return result
-    resp = c.post(SCRAP_PATH, body, want="json", referer=f"{ORIGIN}/ptfol/pgm/index.do")
+    resp = c.post(SCRAP_PATH, list(body.items()), want="json", referer=f"{ORIGIN}{DETAIL_PATH}")
     n = _int(resp.get("result") if isinstance(resp, dict) else None)
     result["executed"] = True
     if n is not None and n > 0:
@@ -2008,9 +2113,18 @@ def parse_counsel_week(html_text: str, base_date: dt.date) -> dict[str, Any]:
                     slot["slot"] = _slot_id(date, _s(p.get("dataSeq")))
                     slot["_data_seq"] = _s(p.get("dataSeq"))
                     slot["_empid"] = _s(p.get("empid"))
+                    slot["_params"] = p  # the cell's data-params, as nowBtnFn reads them
                 slots.append(slot)
     notes = [_line(x) for x in re.findall(r'<p class="warn">(.*?)</p>', t, re.S)]
-    return {"dates": dates, "subtypes": subtypes, "slots": slots, "notes": notes}
+    knd = re.search(r'<input[^>]*\bid="cuslKndCd"[^>]*>', t)
+    dept = re.search(r"<select name='counslDeptFgSh'[^>]*>(.*?)</select>", t, re.S)
+    dept_val = ""
+    if dept:
+        opts = re.findall(r"<option value='([^']*)'([^>]*)>", dept.group(1))
+        sel = next((v for v, a in opts if re.search(r"\bselected\b", a)), None)
+        dept_val = sel if sel is not None else (opts[0][0] if opts else "")
+    return {"dates": dates, "subtypes": subtypes, "slots": slots, "notes": notes,
+            "_cusl_knd_cd": _attr(knd.group(0), "value") if knd else None, "_dept": dept_val}
 
 
 def _counsel_week(c: Any, code: str, date: str, subtype: str = "") -> tuple[dict[str, Any], dt.date]:
@@ -2103,10 +2217,21 @@ def extra_counsel_book(
         result.update(ok=False, status="not_ready", problems=[{"too_soon": "당일(사이트 기준 임박한 날) 상담은 신청할 수 없어.", "beyond_two_weeks": "2주 이내 상담만 예약할 수 있어.",
                                                                 "not_eligible": hit.get("who_can_book") or "신청 대상이 아니래.", "mine": "이미 내가 예약한 칸이야."}.get(hit["status"], "예약할 수 없는 칸이야 (" + (hit["label"] or hit["status"]) + ").")])
         return result
-    dialog_html = c.get(f"/ptfol/cusl/cldr/{code}/snu/dialog/nowIndex.do",
-                        {"cuslKndCd": "", "dataSeq": hit["_data_seq"], "offCusl": "", "empid": hit["_empid"], "cuslTyCd": "", "viewType": "false"},
-                        ajax=True, referer=f"{ORIGIN}/ptfol/cusl/cldr/{code}/snu/index.do")
+    sp = hit.get("_params") or {"dataSeq": hit["_data_seq"], "empid": hit["_empid"]}
+    page_url = f"{ORIGIN}/ptfol/cusl/cldr/{code}/snu/index.do"
+    # nowBtnFn(obj): $.ajax("./dialog/nowIndex.do") with the site's ajaxSetup (POST, urlencoded)
+    open_body = [
+        ("cuslKndCd", _jq(sp.get("cuslKndCd")) or _jq(wk.get("_cusl_knd_cd"))),
+        ("dataSeq", _jq(sp.get("dataSeq"))),
+        ("offCusl", _jq(sp.get("offCusl"))),
+        ("empid", _jq(sp.get("empid"))),
+        ("cuslTyCd", _jq(sp.get("cuslTyCd"))),
+        ("viewType", "false"),
+    ]
+    dialog_html = c.post(f"/ptfol/cusl/cldr/{code}/snu/dialog/nowIndex.do", open_body, want="html", referer=page_url)
     dlg = parse_counsel_dialog(dialog_html)
+    result["request_verified"] = False
+    result["request_note"] = SCREEN_NOTE
     result["fields"] = dlg["fields"]
     result["consents"] = [{"id": x["id"], "statement": x["statement"], "required": x["required"]} for x in dlg["consents"]]
     if dlg["notice"]:
@@ -2126,24 +2251,35 @@ def extra_counsel_book(
             problems.append(f"{f['name']} 칸은 {f['max_length']}자 이내야.")
         values[f["name"]] = v
     lacking = [x["id"] for x in dlg["consents"] if x["required"] and x["id"] not in given]
+    if not any(el["name"].endswith("stuid") for el in dlg["elements"]):
+        problems.append("상담 신청 창에 학생 칸(stuid)이 없어 (사이트: [학생] 항목을 등록해주세요).")
+    # global.confirm($form, url): $form.serialize() of clMngtForm (the dialog comes after document.ready,
+    # so it carries no OWASP_CSRFTOKEN field; the CSRF header still goes with the ajax call)
     pairs = []
     for el in dlg["elements"]:
         if el["disabled"]:
             continue
         if el["name"] in values:
-            pairs.append((el["name"], values[el["name"]]))
-        elif el["type"] == "checkbox":
-            if el["name"] in given:
-                pairs.append((el["name"], el["value"] or "on"))
-        elif el["type"] not in ("button", "submit", "file"):
-            pairs.append((el["name"], el["value"]))
-    url = f"/ptfol/cusl/cldr/{code}/snu/dialog/nowProc.do"
+            pairs.append((el["name"], _el_value(el, values[el["name"]])))
+        elif el["type"] in ("checkbox", "radio"):
+            if el["name"] in given or el["checked"]:
+                pairs.append((el["name"], _el_value(el, el["value"] or "on")))
+        elif el["type"] not in ("button", "submit", "file", "image", "reset"):
+            pairs.append((el["name"], _el_value(el)))
+    if _jq(sp.get("offCusl")) == "Y":
+        url = "/ptfol/cusl/cldr/dialog/offProc.do"
+    else:
+        dept = wk.get("_dept") or code
+        url = "/ptfol/cusl/cldr/dialog/nowProc.do" if dept == "SY00000001" else f"/ptfol/cusl/cldr/{dept}/snu/dialog/nowProc.do"
     shown = []
     for k, v in pairs:
         if k in ("stuid", "counslOrgnPersNo", "empid"):
             v = "<사이트가 넣어 준 값 그대로>"
         shown.append([k, v])
-    result["would_send"] = {"url": ORIGIN + url, "method": "POST", "form": shown, "shape_note": "요청 모양은 사이트 스크립트(nowBtnFn → global.confirm)에서 읽은 것이고 실제로 보내 본 적은 없어."}
+    result["would_send"] = {"url": ORIGIN + url, "method": "POST", "form": shown,
+                            "opened_with": {"url": f"{ORIGIN}/ptfol/cusl/cldr/{code}/snu/dialog/nowIndex.do", "method": "POST",
+                                            "form": [[k, v if k not in ("empid", "dataSeq") else "<달력 칸에 사이트가 넣어 둔 값 그대로>"] for k, v in open_body]},
+                            "shape_note": "요청 모양은 상담 달력 화면의 nowBtnFn → global.confirm($form.serialize()) 스크립트와 같아. " + SCREEN_NOTE}
     if dlg["has_file_widget"]:
         result["warnings"] = ["신청 창에 선택 첨부파일 칸이 있어. 이 도구는 첨부 없이 보내."]
     if problems:
@@ -2156,12 +2292,12 @@ def extra_counsel_book(
     if not execute:
         result.update(status="preview", message="상담 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 예약해.")
         return result
-    resp = c.post(url, pairs, want="json", referer=f"{ORIGIN}/ptfol/cusl/cldr/{code}/snu/index.do")
+    resp = c.post(url, pairs, want="json", referer=page_url)
     raw = _s(resp.get("result") if isinstance(resp, dict) else "")
     n = _int(raw)
     result["executed"] = True
     result["site_result"] = raw
-    if "초 후에 다시 시도" in raw or "너무 깁니다" in raw or "빈값" in raw:
+    if "초 후에 다시 시도" in raw or "너무 깁니다" in raw or "빈값을 넣을 수 없" in raw:
         result.update(ok=False, status="refused", message=raw[:200])
     elif n == -99:
         result.update(ok=False, status="taken", message="해당 시간대에 이미 예약이 되어 있대.")
@@ -2186,23 +2322,25 @@ def extra_counsel_cancel(booking_id: str, *, execute: bool = False, client: Any 
         html_text = c.get(spec["path"], {"currentPageNo": str(page), **spec["extra"]})
         headers, rows = _table_rows(html_text)
         for cells, tr in rows:
-            m = re.search(r"fnCancel\(([^)]*)\)", tr)
+            m = re.search(r"fnCancel\s*\(([^)]*)\)", tr)
             if not m:
                 continue
-            vals = [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", m.group(1))]
-            if vals and vals[0] == bid:
-                found = vals
+            args = _js_args(html_lib.unescape(m.group(1)))
+            if args and args[0][0] == bid:
+                found = args
                 row_rec = {h: _line(cells[i]) for i, h in enumerate(headers) if i < len(cells) and h and h not in _PERSONAL_COLUMNS and h not in ("취소", "상담피드백")}
                 break
         if found or page >= _pager(html_text)[1]:
             break
     result: dict[str, Any] = {"ok": True, "executed": False, "action": "counsel_cancel", "booking_id": bid,
-                              "rule": "예약완료 상태는 당일 취소가 안 되고, 상담일 하루 전까지만 취소할 수 있어 (사이트 안내)."}
+                              "rule": "예약완료 상태는 당일 취소가 안 되고, 상담일 하루 전까지만 취소할 수 있어 (사이트 안내).",
+                              "request_verified": False, "request_note": SCREEN_NOTE}
     if not found:
         result.update(ok=False, status="not_ready", problems=["취소 버튼이 있는 그 예약을 찾지 못했어. \ue000extra_my_list kind=counselling\ue001으로 확인해 줘."])
         return result
     result["booking"] = row_rec
-    data_seq, grp, parent, typ, dept = (found + ["", "", "", "", ""])[:5]
+    # fnCancel(dataSeq, grp, parentSeq, type, counslDeptFg) on the 상담참여이력 page
+    (data_seq, _), (grp, grp_bare), (parent, _), (typ, _), (dept, _) = (list(found) + [("", True)] * 5)[:5]
     if typ == "psgy":
         url, body = "/ptfol/cusl/unit/stu/psgyDelete.do", {"sclmgSeq": parent, "cuslGrpCd": grp, "dataSeq": data_seq}
     elif typ == "snu":
@@ -2213,14 +2351,14 @@ def extra_counsel_cancel(booking_id: str, *, execute: bool = False, client: Any 
     else:
         url = "/ptfol/cusl/unit/stu/proc.do"
         body = {"sclmgSeq": parent, "cuslGrpCd": grp, "dataSeq": data_seq, "cuslStaCd": "0001", "stuid": "0"}
-        if grp == "0001":
+        if _js_loose_eq(grp, grp_bare, "0001"):
             body.update(aplyFileSeq="0", aplyCont="stuResvCncl", title="stuResvCncl")
     result["would_send"] = {"url": ORIGIN + url, "method": "POST", "form": [[k, v] for k, v in body.items()],
-                            "shape_note": "요청 모양은 사이트 스크립트(fnCancel)에서 읽은 것이고 실제로 보내 본 적은 없어."}
+                            "shape_note": "요청 모양은 상담참여이력 화면의 fnCancel 스크립트와 같아. " + SCREEN_NOTE}
     if not execute:
         result.update(status="preview", message="상담 취소를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 취소해.")
         return result
-    resp = c.post(url, body, want="json", referer=f"{ORIGIN}{spec['path']}")
+    resp = c.post(url, list(body.items()), want="json", referer=f"{ORIGIN}{spec['path']}")
     raw = _s(resp.get("result") if isinstance(resp, dict) else "")
     n = _int(raw)
     result["executed"] = True

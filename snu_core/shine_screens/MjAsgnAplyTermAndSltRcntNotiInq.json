@@ -1,0 +1,25 @@
+{
+ "screen": "/shine/uni/sreg/mamj/MjAsgnAplyTermAndSltRcntNotiInq.html",
+ "containers": {
+  "search": [
+   [
+    "strSchyy",
+    ""
+   ],
+   [
+    "strShtmFg",
+    ""
+   ],
+   [
+    "strShtmFg2",
+    ""
+   ]
+  ]
+ },
+ "disabled": {
+  "search": [
+   "strShtmFg",
+   "strShtmFg2"
+  ]
+ }
+}

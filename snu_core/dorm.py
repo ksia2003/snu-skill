@@ -24,7 +24,11 @@ and have never been sent from this tool, so every result says `verified: False`)
 - `dorm_checkout` 완전퇴거 신청 (and cancelling it while the screen still allows).
 - `dorm_temp_checkout` 임시퇴거 신청 (the dormitory says it cannot be cancelled once filed).
 
-Pledges on the application screen (동 선택별 방학 거주 서약, 맞춤형 복지 개인정보 동의) and the temporary-checkout
+Every body is built the way the screen's own script builds it (blank `addRow` rows from the screen snapshots in
+`snu_core.shine_screens`, the bound server row for updates, the same load-time and click-time values), and the
+tests pin each body to those scripts. 맞춤형 복지 is not offered: the screens keep that row hidden.
+
+Pledges on the application screen (동 선택별 방학 거주 서약) and the temporary-checkout
 notice are statements the student makes: they are listed under `needs_confirmation` and the act only sends
 when the caller passes each id in `confirmations`.
 
@@ -52,6 +56,7 @@ from typing import Any, Callable
 
 from . import clock, dept_notices, mysnu, paths, portal, security, sso
 from . import shine_forms as sf
+from . import shine_screens
 
 _s, _rows, _first, _int, _date = mysnu._s, mysnu._rows, mysnu._first, mysnu._int, mysnu._date
 
@@ -77,7 +82,7 @@ INFO_BASE = SITE + "/생활관-정보/학생생활관/"
 MENU_URL = SITE + "/foodmenu/"
 
 UNVERIFIED_NOTE = (
-    "이 신청은 SHINE 화면 스크립트의 요청을 그대로 재현했지만 실제로 보내 본 적은 아직 없어. "
+    "이 신청은 학교 화면 코드(SHINE 화면 스크립트)와 대조해 만든 요청이지만 실제 전송으로는 아직 확인하지 않았어. "
     "보낸 뒤 결과 확인이 실패하면 마이스누 화면(학사정보 > 학생생활관 > 관악학생생활관)에서 꼭 다시 확인해 줘."
 )
 OUTING_NOTE = (
@@ -151,10 +156,6 @@ PLEDGE_GLOBAL = (
     "pledge_global_building",
     "'글로벌동(915~916동)'에 선발될 경우, 방학 중 거주 할 수 있으며, 방학 중 거주를 원하지 않을 경우 임시퇴거를 해야합니다. 이점 유의하기 바랍니다.",
 )
-WELFARE_CONSENT = (
-    "welfare_personal_info",
-    "맞춤형 복지 제도는 한국장학재단 협조 하에 개인 가계 소득분을 확인하기 위하여 개인정보 수집·이용 동의가 필요합니다. 이에 동의합니다.",
-)
 TEMP_CHECKOUT_NOTICE = (
     "temp_checkout_no_cancel",
     "임시퇴거는 신청한 이후에는 취소할 수 없고, 임시퇴거 기간 동안 개인 짐을 호실에 보관할 수 없으며 호실에 출입할 수 없습니다. "
@@ -203,7 +204,6 @@ _PRIORITY_ALIASES = {
     "다문화": "multicultural", "다문화가족": "multicultural", "북한이탈주민": "defector", "탈북": "defector",
     "소년소녀가정": "child_breadwinner", "맞춤형복지": "welfare", "맞춤형 복지": "welfare", "none": "", "없음": "",
 }
-_GRAD_PRIORITY = {"handicap", "welfare"}
 
 ROOM_OPTIONS = {
     "none": "선택 안 함(모두 미신청)",
@@ -1208,7 +1208,7 @@ def _refund_account(
     if not _s(bank) and not _s(account):
         if org_bank and org_acct and org_holder:
             plan.summary["refund_account"] = {"source": "등록된 계좌 그대로", "last4": _mask_account(org_acct)}
-            return {"bankFg": org_bank, "bacctNo": org_acct, "depotrNm": org_holder, "chgResn": _s(on_file.get("chgResn"))}
+            return {}  # nothing typed: the screen sends the bound row as it is
         plan.missing.append("refund_bank, refund_account: 관리비 환불 계좌(은행 이름과 계좌번호)")
         return {}
     if not _s(bank) or not _s(account):
@@ -1224,7 +1224,9 @@ def _refund_account(
         plan.missing.append(
             "refund_change_reason: 화면이 등록된 계좌와 다르면 '계좌변경사유'를 꼭 받아(예: 환불 계좌 신규 입력). 다른 사람 명의 계좌면 그 사유를 적어."
         )
-    fields = {"bankFg": code, "bacctNo": acct, "depotrNm": "", "chgResn": reason}
+    fields = {"bankFg": code, "bacctNo": acct, "depotrNm": ""}
+    if reason or "chgResn" in on_file:
+        fields["chgResn"] = reason  # a text box: the screen writes it into the row only when typed
     plan.summary["refund_account"] = {
         "source": "새로 입력" if changed else "등록된 계좌와 같음",
         "bank": name or sf.code_name([], code) or code,
@@ -1243,6 +1245,16 @@ def _refund_account(
     else:
         plan.missing.append("refund_holder: 예금주 이름(외국인 학생은 화면에서도 직접 입력해)")
     return fields
+
+
+def _bacct_chg_yn(row: dict[str, Any]) -> str:
+    """The screens' own `bacctChgYn` rule.
+
+    GwsaLivinAbanAply.js / GwsaChkoutAply.js compute
+    `orgData.bankFg != row.bankFg && orgData.bacctNo != row.bacctNo ? "Y" : "N"`, but `orgData` is an array, so
+    `orgData.bankFg` is always undefined: the flag is "Y" whenever both keys hold a value other than null/undefined.
+    """
+    return "Y" if row.get("bankFg") is not None and row.get("bacctNo") is not None else "N"
 
 
 def _parse_date(v: str, what: str) -> str:
@@ -1370,7 +1382,7 @@ def dorm_abandon(
     body_row.update(edits)
     body_row.update(
         joinGvupYn="Y",
-        bacctChgYn="Y" if body_row.get("bankFg") and body_row.get("bacctNo") else "N",
+        bacctChgYn=_bacct_chg_yn(body_row),
         leavdormAplyTypeFg="F012300002",
         rowStatus=row_status,
     )
@@ -1515,7 +1527,7 @@ def dorm_checkout(
         body_row = dict(merged)
         body_row.update(
             dormLeavdormAplyStFg="F012100005", tretDt=today, joinGvupYn="N",
-            bacctChgYn="Y" if body_row.get("bankFg") and body_row.get("bacctNo") else "N",
+            bacctChgYn=_bacct_chg_yn(body_row),
             leavdormAplyTypeFg="F012300001", rowStatus=row_status, locale="ko",
         )
         plan.body = {"DORM400Model": [body_row]}
@@ -1555,16 +1567,20 @@ def dorm_checkout(
             lack = [k for k in _OVERSEAS_REQUIRED if not _s(overseas_account.get(k))]
             if lack:
                 plan.missing.append("overseas_account: " + ", ".join(lack))
-            edits["frnBacctYn"] = "Y"
+            edits["frnBacctYn"] = "Y"  # the 해외계좌여부 checkbox handler
             for k, f in OVERSEAS_FIELDS.items():
-                edits[f] = _s(overseas_account.get(k))
-            edits.update(bankFg="", bacctNo="", depotrNm="", chgResn=_s(refund_change_reason))
-            plan.summary["refund_account"] = {"source": "해외 계좌", "last4": _mask_account(edits["ebacctNo"])}
+                if _s(overseas_account.get(k)) or f in merged:  # text boxes reach the row only when typed
+                    edits[f] = _s(overseas_account.get(k))
+            # The screen keeps the bound domestic bankFg/bacctNo/depotrNm in the row (it only hides that block).
+            if _s(refund_change_reason):
+                edits["chgResn"] = _s(refund_change_reason)
+            plan.summary["refund_account"] = {"source": "해외 계좌", "last4": _mask_account(edits.get("ebacctNo", ""))}
             plan.warnings.append("해외 계좌를 고르면 등록돼 있던 국내 계좌 정보는 지워진다고 화면이 안내해.")
         else:
             acct = _refund_account(c, plan, merged, bank=refund_bank, account=refund_account, change_reason=refund_change_reason)
             edits.update(acct)
-            edits["frnBacctYn"] = "N"
+            if _s(merged.get("frnBacctYn")) == "Y":
+                edits["frnBacctYn"] = "N"  # unticking the checkbox; untouched otherwise
             if _s(merged.get("foreignerYn")) == "Y":
                 plan.warnings.append("국내 계좌를 고르면 등록돼 있던 해외 계좌 정보는 지워진다고 화면이 안내해.")
         plan.warnings += [
@@ -1577,7 +1593,7 @@ def dorm_checkout(
         body_row.update(edits)
         body_row.update(
             joinGvupYn="N",
-            bacctChgYn="Y" if body_row.get("bankFg") and body_row.get("bacctNo") else "N",
+            bacctChgYn=_bacct_chg_yn(body_row),
             leavdormAplyTypeFg="F012300001",
             rowStatus=row_status,
             locale="ko",
@@ -1653,7 +1669,11 @@ def dorm_temp_checkout(
     cancel_until = _plus_days(prev_date, -4) if prev_date else ""
     if prev_type != "F012300003":
         row_status, can_apply, can_cancel = "insert", True, False
-    elif prev_st == "F012100001" and cancel_until and today <= cancel_until:
+    elif not prev_date:
+        # GwsaTmpChkoutAply.js compares against a cut-off it only computes when tmpLeavdormAplyDt is set:
+        # without it every comparison is false and both buttons stay disabled.
+        row_status, can_apply, can_cancel = "update", False, False
+    elif prev_st == "F012100001" and today <= cancel_until:
         row_status, can_apply, can_cancel = "update", False, True
     elif prev_st == "F012100005":
         row_status, can_apply, can_cancel = "update", True, False
@@ -1760,6 +1780,7 @@ def dorm_room_option(
             plan.missing.append("roommate_student_id: 함께 살 학생의 학번(예: 2099-12345)")
         elif not re.fullmatch(r"\d{4}-?\d{5}", mate) or len(mate) > 10:
             raise security.InputValidationError("roommate_student_id는 2099-12345 같은 학번 형식으로 줘.")
+        mate = re.sub(r"[^0-9|\-]", "", mate)  # the rmmateStuno blur handler
         flags.update(rmmateStunoYn="Y", rmmateStuno=mate)
         plan.summary["roommate"] = "학번 입력됨"
     elif o == "female_only":
@@ -1770,18 +1791,21 @@ def dorm_room_option(
         flags["sleepTmMnightBfYn"] = "Y"
     names = {"roommate": "룸메이트", "female_only": "여성전용동", "early_sleeper": "생활패턴"}
     if room_fixed and o in names:
-        label = f"{names[o]} 신청으로 방고정 해지 됩니다."
-        plan.warnings.append(f"지금 방이 고정돼 있어. {label}")
-    else:
-        label = "신청" if flags["roomFixTrmnYn"] == "Y" else "미신청"
-    flags["roomFixTrmnYnLabel"] = label
-    flags["femaleDvrsDongYnLabel"] = "신청" if flags["femaleDvrsDongYn"] == "Y" else "미신청"
-    flags["sleepTmMnightBfYnLabel"] = "신청" if flags["sleepTmMnightBfYn"] == "Y" else "미신청"
+        plan.warnings.append(f"지금 방이 고정돼 있어. {names[o]} 신청으로 방고정 해지 됩니다.")
     plan.warnings.append("LnL생활관 운영동(906동, 919C·D동)은 호실선택사항이 해당 안 돼.")
+    if o == "none" and not current or (o != "none" and current == [o] and (o != "roommate" or _s(r.get("rmmateStuno")) == mate)):
+        plan.blockers.append("지금 상태와 같아서 바꿀 게 없어(화면에서도 체크를 바꾸지 않으면 보낼 내용이 없어).")
+    # The screen binds GRD_DORM200 extended with GRD_DORM010, writes roomInfoNm (a display cell) when the room is
+    # fixed, and a checkbox click sets the clicked box, resets the other three and empties rmmateStuno when the
+    # roommate box is off. The 신청/미신청 labels are only written into the page, never into the row.
     body_row = dict(r)
     body_row.update(win)
+    if room_fixed and "roomInfo" in r:
+        body_row["roomInfoNm"] = r["roomInfo"]
     body_row.update(flags)
+    body_row["rowStatus"] = "update"
     if o == "roommate" and mate and not plan.blockers:
+        # save(): with the roommate box ticked the screen first posts the same row to this read-only check.
         chk = _row(c.call(AFF + "gssm/findRmmateStunoYn.action", {"MSV_DORM200": [body_row]}, PGM_ROOM) or {}, "GRD_DORM200_1")
         if _s(chk.get("cnt")) == "0":
             plan.blockers.append("그 학번은 룸메이트로 신청할 수 있는 대상이 아니야(학부-대학원, 장애인-일반, 2인실-1인실, 신축-기존끼리만 돼).")
@@ -1807,16 +1831,24 @@ _GUARDIAN_KEYS = {
 _REL = {"부": "A016900003", "father": "A016900003", "아버지": "A016900003", "모": "A016900004", "mother": "A016900004", "어머니": "A016900004"}
 
 
-def _building_list(dorm: str, std: str) -> list[tuple[Any, ...]]:
+def _radio_tag(dorm: str, group: str) -> str:
+    """The third part of a building radio's value on the screen (the 입사생 group the radio belongs to)."""
     if dorm == DORM_LNL:
-        group = "lnl"
+        return "F010100006"
+    return "F010100002" if group == "grad" else "F010100001"
+
+
+def _building_list(dorm: str, std: str) -> list[tuple[Any, ...]]:
+    """The building radios the screen shows for this 입사생 구분 (the others stay in hidden blocks)."""
+    if dorm == DORM_LNL:
+        group = "lnl" if std in ("F010100006", "F010100008") else ""  # GwsaLivinAplyLnL.js shows #sinbun01 only for these
     elif std in ("F010100002", "F010100003"):
         group = "grad"
     elif std in ("F010100001", "F010100004"):
         group = "undergrad"
     else:
-        return []
-    return [b for b in BUILDINGS if b[5] == group]
+        group = ""
+    return [b for b in BUILDINGS if b[5] == group] if group else []
 
 
 def _pick_building(options: list[tuple[Any, ...]], value: str) -> tuple[Any, ...] | None:
@@ -1836,46 +1868,109 @@ def _pick_building(options: list[tuple[Any, ...]], value: str) -> tuple[Any, ...
     )
 
 
-def _guardians(saved: list[dict[str, Any]], prefill: dict[str, Any], given: Any) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = [dict(r) for r in saved[:2]]
-    if not rows and prefill:
-        one = {k.replace("parent", ""): v for k, v in prefill.items() if "parent" in k}
-        if "curAddr" in one and "currAddr" not in one:
-            one["currAddr"] = one.pop("curAddr")
-        if any(_s(v) for v in one.values()):
-            rows = [one]
-    fixed: list[dict[str, Any]] = [{}, {}]
-    for r in rows:
-        slot = 1 if _s(r.get("fmRelFg")) == "A016900004" else 0
-        if fixed[slot]:
-            slot = 1 - slot
-        fixed[slot] = r
-    fixed[0]["fmRelFg"] = "A016900003"
-    fixed[1]["fmRelFg"] = "A016900004"
-    if given:
-        if not isinstance(given, list) or len(given) > 2:
-            raise security.InputValidationError("guardians는 부·모 두 명까지의 목록으로 줘.")
-        for g in given:
-            if not isinstance(g, dict):
-                raise security.InputValidationError("guardians 항목은 객체로 줘.")
-            rel = _REL.get(_s(g.get("relation")).lower(), _s(g.get("relation")))
-            if rel not in ("A016900003", "A016900004"):
-                raise security.InputValidationError("guardians[].relation은 부 또는 모야.")
-            target = fixed[0] if rel == "A016900003" else fixed[1]
-            for k, f in _GUARDIAN_KEYS.items():
-                if k in g and g[k] is not None:
-                    v = _s(g[k])
-                    if len(v) > 150:
-                        raise security.InputValidationError(f"guardians[].{k}는 150자 이하로 줘.")
-                    if k == "zip_code" and v and not re.fullmatch(r"\d{5}", v):
-                        raise security.InputValidationError("guardians[].zip_code는 5자리 우편번호로 줘.")
-                    if k in ("phone", "mobile") and v and not re.fullmatch(r"[0-9-]{7,15}", v):
+FATHER, MOTHER = "A016900003", "A016900004"
+
+
+def _guardian_grid(screen: str, new: bool, saved_rows: list[dict[str, Any]], ds_guard: dict[str, Any]) -> list[dict[str, Any]]:
+    """dGridDorm205 as the screen fills it (GwsaLivinAply.js init + dGridDorm205.find).
+
+    A new application binds one row made from DS_GUARD (every key containing "parent", with "parent" removed);
+    otherwise the saved GRD_DORM205 rows. The grid is then padded to two rows with `addRow` (blank insert rows)
+    and the relation set: the first row 부 when empty, the added row the other parent, reversed when the one
+    bound row was 모.
+    """
+    if new:
+        rows = [{k.replace("parent", ""): v for k, v in (ds_guard or {}).items() if "parent" in k}]
+    else:
+        rows = [dict(r) for r in saved_rows]
+    length = len(rows)
+    for i in range(2 - length):
+        rows.append(shine_screens.blank_row(screen, "dGridDorm205"))
+        if not _s(rows[0].get("fmRelFg")):
+            rows[0]["fmRelFg"] = FATHER
+        if length == 1:
+            if rows[0]["fmRelFg"] == FATHER:
+                rows[1]["fmRelFg"] = MOTHER
+            else:
+                rows[1]["fmRelFg"] = FATHER
+                rows.reverse()
+        else:
+            rows[i]["fmRelFg"] = (FATHER, MOTHER)[i]
+    return rows
+
+
+def _fill_guardians(rows: list[dict[str, Any]], given: Any) -> None:
+    if not given:
+        return
+    if not isinstance(given, list) or len(given) > 2:
+        raise security.InputValidationError("guardians는 부·모 두 명까지의 목록으로 줘.")
+    for g in given:
+        if not isinstance(g, dict):
+            raise security.InputValidationError("guardians 항목은 객체로 줘.")
+        rel = _REL.get(_s(g.get("relation")).lower(), _s(g.get("relation")))
+        if rel not in (FATHER, MOTHER):
+            raise security.InputValidationError("guardians[].relation은 부 또는 모야.")
+        bad = [k for k in g if k not in _GUARDIAN_KEYS and k != "relation"]
+        if bad:
+            raise security.InputValidationError(f"guardians[]에 모르는 항목이 있어: {', '.join(bad)}")
+        target = next((r for r in rows if _s(r.get("fmRelFg")) == rel), None)
+        if target is None:
+            raise security.InputValidationError("저장된 보호자 줄에 그 관계(부/모)가 없어. 마이스누 화면에서 확인해 줘.")
+        for k, f in _GUARDIAN_KEYS.items():
+            if k in g and g[k] is not None:
+                v = _s(g[k])
+                if k in ("address", "address_detail") and len(v) > 80:
+                    raise security.InputValidationError(f"guardians[].{k}는 80자 이하로 줘(화면 규칙).")
+                if len(v) > 150:
+                    raise security.InputValidationError(f"guardians[].{k}는 150자 이하로 줘.")
+                if k == "zip_code" and v and not re.fullmatch(r"\d{5}", v):
+                    raise security.InputValidationError("guardians[].zip_code는 5자리 우편번호로 줘.")
+                if k in ("phone", "mobile", "zip_code"):
+                    v = re.sub(r"[^0-9\-+]", "", v)  # the .rule01 focusout handler
+                    if k != "zip_code" and v and not re.fullmatch(r"[0-9-]{7,15}", v):
                         raise security.InputValidationError("guardians[] 전화번호 형식이 이상해.")
-                    target[f] = v
-            bad = [k for k in g if k not in _GUARDIAN_KEYS and k != "relation"]
-            if bad:
-                raise security.InputValidationError(f"guardians[]에 모르는 항목이 있어: {', '.join(bad)}")
-    return fixed
+                target[f] = v
+
+
+# `.priority_option` inputs in document order (GwsaLivinAply.html): checkboxes, two selects and two text boxes.
+_PRIORITY_INPUTS = (
+    ("handicapYn", "N"), ("hindTypeFg", ""), ("hindGrdFg", ""), ("whlchrUseYn", "N"), ("meritChildYn", "N"),
+    ("hindDetaCtnt", ""), ("sangboYn", "N"), ("carUpTtFlrYn", "N"), ("singleParentHomeYn", "N"),
+    ("multCultHomeYn", "N"), ("nkdfctrHomeYn", "N"), ("childBreadwYn", "N"), ("scalWelfrStdYn", "N"),
+    ("parentInsuAmtTtAmt", ""), ("personInforYn", "N"),
+)
+_PRIORITY_CHECKBOXES = tuple(f for f, d in _PRIORITY_INPUTS if d == "N")
+# viewController empties these cells for 대학원생·연구생, so they are neither reset nor counted for them.
+_GRAD_REMOVED = ("meritChildYn", "sangboYn", "carUpTtFlrYn", "singleParentHomeYn", "multCultHomeYn", "nkdfctrHomeYn", "childBreadwYn")
+
+
+def _doc_string(row: dict[str, Any], skip: tuple[str, ...] = ()) -> str:
+    """`$(".priority_option input:checkbox:checked").each(name +=)`: names of the ticked boxes, in order."""
+    return "".join(f for f in _PRIORITY_CHECKBOXES if f not in skip and _s(row.get(f)) == "Y")
+
+
+def _set_field(row: dict[str, Any], key: str, value: Any) -> bool:
+    """BindFields' `setValue` / focusout on a text or hidden value: the row changes, and a bound server row
+    (not an `insert` row) becomes `update` when the value really changed. Returns whether it changed."""
+    changed = row.get(key) != value
+    row[key] = value
+    if changed and row.get("rowStatus") != "insert":
+        row["rowStatus"] = "update"
+    return changed
+
+
+def _extend(row: dict[str, Any], values: dict[str, Any]) -> None:
+    """`$.extend(row, values)`: undefined values are skipped (here: values missing from the source row)."""
+    for k, v in values.items():
+        if v is not _MISSING:
+            row[k] = v
+
+
+_MISSING = object()
+
+
+def _src(row: dict[str, Any], key: str) -> Any:
+    return row.get(key, _MISSING)
 
 
 def dorm_apply(
@@ -1911,23 +2006,41 @@ def dorm_apply(
     execute: bool = False,
     client: Any = None,
 ) -> dict[str, Any]:
-    """입주신청 (관악사 or LnL), or cancel (delete) a saved application while the window is open."""
+    """입주신청 (관악사 or LnL), or cancel (delete) a saved application while the window is open.
+
+    The body is the one GwsaLivinAply.js / GwsaLivinAplyLnL.js `save` builds: the application row is the
+    screen's blank `addRow` row for a new application (every dFrmDorm200 field) or the saved row, with the
+    load-time values (blood type, 건강보험료, 외국인 여부), the user's edits and the save-time extend on top; the
+    student row is GRD_HURT200 + DATE_CHECK; the guardian grid is padded to 부·모 with blank rows; `SNU` is the
+    screen's request parameters (no separate term keys).
+    """
     prog = _s(program).lower() or "gwanak"
     if prog in ("관악사", "관악", "gwanak"):
-        dorm, pgm, deta_buss = DORM_GWANAK, PGM_APPLY, "F0118"
+        dorm, pgm, deta_buss, screen = DORM_GWANAK, PGM_APPLY, "F0118", "GwsaLivinAply"
     elif prog == "lnl":
-        dorm, pgm, deta_buss = DORM_LNL, PGM_APPLY_LNL, "F0163"
+        dorm, pgm, deta_buss, screen = DORM_LNL, PGM_APPLY_LNL, "F0163", "GwsaLivinAplyLnL"
     else:
         raise security.InputValidationError("program은 gwanak(관악사) 또는 lnl이야.")
     act = _s(action).lower() or "apply"
     if act not in ("apply", "cancel"):
         raise security.InputValidationError("action은 apply 또는 cancel이야.")
+    pr = _s(priority).lower()
+    pr = pr if pr in PRIORITY else _PRIORITY_ALIASES.get(pr, pr)
+    if pr == "welfare":
+        raise security.InputValidationError(
+            "맞춤형 복지(scalWelfrStdYn)는 지금 마이스누 입주신청 화면에서 숨겨져 있어서 고를 수 없어(학교 화면 코드가 그 줄을 표시하지 않아)."
+        )
+    if pr in ("none",):
+        pr = ""
+    if pr and pr not in PRIORITY:
+        raise security.InputValidationError("priority는 " + ", ".join(k for k in PRIORITY if k != "welfare") + " 중 하나야(없으면 none).")
     c = _client(client)
     label = ("LnL " if dorm == DORM_LNL else "관악사 ") + ("입주신청" if act == "apply" else "입주신청 취소")
     plan = _Plan("apply", act, label)
     plan.pgm = pgm
     u = sf.user(c, pgm)
-    stuno, rpst = u["user_no"], u["user_id"] or u["user_no"]
+    stuno = u["user_no"]
+    rpst = u["user_id"] or stuno
     if dorm == DORM_LNL:
         now_year = _now(c, pgm)[:4]
         if stuno[:4] != now_year or stuno[:6] != f"{now_year}-1":
@@ -1949,6 +2062,7 @@ def dorm_apply(
     date_chk = _row(_call(c, "gsam/findGwsaLivinAplyCheck2.action", dict(base, shtmFg=term["shtmFg"], detaShtmFg=term["detaShtmFg"]), pgm), "DATE_CHECK")
     if _s(date_chk.get("check5")) != "Y":
         plan.blockers.append("입사신청 기간이 아니야.")
+    # ServiceController.requestParam[0]: the screen's defaults + stuno/examStdYn + the DATE_CHECK row (+ reDocYn at save).
     request = {
         "dormFg": dorm,
         "dormAplyDongFg": "F010400010" if dorm == DORM_LNL else "F010400001",
@@ -1957,7 +2071,6 @@ def dorm_apply(
         "stuno": stuno,
         "examStdYn": "N",
     }
-    request.update(term)
     request.update(date_chk)
     data = c.call(AFF + "gsam/findGwsaLivinAplyUser.action", {"SNU": request}, pgm) or {}
     stud = _row(data, "GRD_HURT200")
@@ -1965,28 +2078,99 @@ def dorm_apply(
     if not stud:
         plan.blockers.append("학생 기본 정보를 읽지 못했어.")
         return _run(c, plan, confirmations=confirmations, execute=execute)
+    # dFrmHurt200 binds nullToString(GRD_HURT200[0]) extended with the DATE_CHECK row.
     stud_row = {k: ("" if v is None else v) for k, v in stud.items()}
     stud_row.update(date_chk)
-    foreigner = _s(stud.get("foreignerYn")) == "Y"
-    if _s(stud.get("aplyYn")) == "N":
+    foreigner = _s(stud_row.get("foreignerYn")) == "Y"
+    if _s(stud_row.get("aplyYn")) == "N":
         plan.blockers.append("이미 등록한 입사신청 내역이 있어(다른 생활관 신청 포함).")
-    if _s(stud.get("stdFg")) == "U030500006":
+    if _s(stud_row.get("stdFg")) == "U030500006":
         plan.blockers.append("국내교환(IN) 학생은 입사신청 대상이 아니야.")
-    chk6 = (c.call(AFF + "gsam/findGwsaLivinAplyCheck6.action", {"SNU": {"strDormJoinPsnNo": stuno, "examStdYn": "N", "stuno": stuno, "schyy": term["schyy"], "shtmFg": term["shtmFg"]}}, pgm) or {}).get("CHECK")
+    chk6 = (c.call(AFF + "gsam/findGwsaLivinAplyCheck6.action", {"SNU": {"strDormJoinPsnNo": stuno, "examStdYn": "N", "stuno": stuno, "schyy": request.get("schyy"), "shtmFg": request.get("shtmFg")}}, pgm) or {}).get("CHECK")
     if isinstance(chk6, dict) and chk6.get("value") is False:
         plan.blockers.append("연건캠퍼스 학생은 관악사 입사신청을 할 수 없어.")
-    std = _s(saved.get("dormJoinStdFg")) or _s(stud.get("dormJoinStdFg"))
+
+    # --- the screen's load: dFrmDorm200.find, dFrmHurt200.find, dGridDorm205.find, viewController -------------
+    new = not saved
+    if new:
+        dorm_row = shine_screens.blank_row(screen, "dFrmDorm200")
+        dorm_row.pop("personInforYn", None)  # init disables #personInfoYn before makeBind's addRow reads the form
+    else:
+        dorm_row = dict(saved)
+    std = _s(dorm_row.get("dormJoinStdFg")) or _s(stud_row.get("dormJoinStdFg"))
     if dorm == DORM_LNL and std == "F010100007" and stuno[5:6] != "1":
         plan.blockers.append("입사신청 대상이 아니야.")
-    plan.summary["student_type"] = _s(stud.get("dormJoinStdFgNm")) or STD_NAMES.get(std, std)
+    grad = std in ("F010100002", "F010100003")
+
+    def researcher_auto() -> str:
+        if not new:
+            return "Y" if _s(dorm_row.get("dormJoinStdFg")) == "F010100003" else "N"
+        return "Y"
+
+    stud_row["thtmStdFg"] = (
+        ("Y" if _s(dorm_row.get("dormJoinStdFg")) == "F010100003" else "N")
+        if not new
+        else ("Y" if _s(stud_row.get("stdFg")) == "U030500002" and _s(stud_row.get("stdYn")) == "Y" else "N")
+    )
+    stud_row["thtmCptnCorsFg"] = "Y" if _s(dorm_row.get("thtmProgCorsFg")) == "C013300003" and _s(stud_row.get("docYn")) == "Y" else "N"
+    if "bldtpFg" in stud_row:
+        dorm_row["bldtpFg"] = stud_row["bldtpFg"]  # a select: setValue writes the key only
+    if "mediInsuAmt" in stud_row:
+        _set_field(dorm_row, "mediInsuAmt", stud_row["mediInsuAmt"])
+    if dorm == DORM_GWANAK and std == "F010100003":
+        stud_row["thtmStdFg"] = researcher_auto()
+    if _s(stud_row.get("recherYn")) == "Y":
+        stud_row["thtmStdFg"] = researcher_auto()
+    if foreigner:
+        _set_field(dorm_row, "foreignerYn", "Y")
+    if dorm == DORM_LNL and std in ("F010100008", "F010100006") and _s(dorm_row.get("tempDormAplyDongFg")):
+        dorm_row["tempDormAplyDongFg"] = _s(dorm_row["tempDormAplyDongFg"]).split("|")[0]
+    old_doc = _doc_string(dorm_row)
+    g_rows = _guardian_grid(screen, new, _rows(data, "GRD_DORM205"), _row(data, "DS_GUARD"))
+
+    plan.summary["student_type"] = _s(stud_row.get("dormJoinStdFgNm")) or STD_NAMES.get(std, std)
     if saved:
         plan.summary["saved_application"] = {
             "status": APLY_ST_NAMES.get(_s(saved.get("dormAplyStFg")), _s(saved.get("dormAplyStFg"))),
             "applied_on": _date(saved.get("aplyDt")),
         }
-    guard_saved = _rows(data, "GRD_DORM205")
-    guard_pre = _row(data, "DS_GUARD")
+    options = _building_list(dorm, std)
+    radios = {f"{b[1]}|{_radio_tag(dorm, b[5])}": b for b in options}
     plan.url = AFF + "gsam/saveGwsaLivinAplyUser.action"
+
+    def finish(row_status_405: str | None) -> None:
+        """`save`: room choice, the insert-only extend, the always-on extend, guardian rows, reDocYn."""
+        checked = radios.get(_s(dorm_row.get("tempDormAplyDongFg")))
+        if checked:
+            dong, room = checked[1].split("|")
+        else:
+            dong, room = request["dormAplyDongFg"], request["dorm1DesireAplyRoomRmmFg"]
+        if not dorm_row.get("rowStatus"):
+            dorm_row["rowStatus"] = "update"
+        if dorm_row["rowStatus"] == "insert":
+            _extend(dorm_row, {
+                "dormJoinPsnNo": _src(stud_row, "stuno"), "genFg": _src(stud_row, "genFg"), "dormFg": request["dormFg"],
+                "schyy": _src(request, "schyy"), "shtmFg": _src(request, "shtmFg"), "detaShtmFg": _src(request, "detaShtmFg"),
+                "aplySeq": _src(stud_row, "aplySeq"), "thtmColgCd": _src(stud_row, "colgCd"), "thtmSustCd": _src(stud_row, "sustCd"),
+                "thtmAvgMrks": _src(stud_row, "avgMrks"), "parentInsuAmtTtAmt": dorm_row.get("parentInsuAmtTtAmt") or 0,
+                "foreignerYn": _src(stud_row, "foreignerYn"),
+            })
+        _extend(dorm_row, {
+            "dormAplyDongFg": dong, "dorm1DesireAplyRoomRmmFg": room,
+            "dormJoinStdFg": "F010100003" if stud_row.get("thtmStdFg") == "Y" else _src(stud_row, "dormJoinStdFg"),
+            "thtmStdFg": _src(stud_row, "stdFg"),
+            "thtmCptnCorsFg": _src(stud_row, "progCorsFg"),
+            "thtmProgCorsFg": "C013300003" if stud_row.get("thtmCptnCorsFg") == "Y" else _src(stud_row, "cptnCorsFg"),
+        })
+        for g in g_rows:
+            _extend(g, {
+                "rowStatus": row_status_405 or g.get("rowStatus") or "update",
+                "schyy": _src(dorm_row, "schyy"), "shtmFg": _src(dorm_row, "shtmFg"), "dormFg": _src(dorm_row, "dormFg"),
+                "detaShtmFg": _src(dorm_row, "detaShtmFg"), "dormJoinPsnNo": _src(dorm_row, "dormJoinPsnNo"),
+            })
+        new_doc = _doc_string(dorm_row, _GRAD_REMOVED if grad and dorm == DORM_GWANAK else ())
+        snu = dict(request, reDocYn="N" if old_doc == new_doc else "Y")
+        plan.body = {"MSV_STUD200": [stud_row], "MSG_DORM205": g_rows, "MSG_DORM200": [dorm_row], "SNU": snu}
 
     if act == "cancel":
         if not saved:
@@ -1994,20 +2178,8 @@ def dorm_apply(
             return _run(c, plan, confirmations=confirmations, execute=execute)
         if _s(saved.get("dormAplyStFg")) not in ("F010300001", "F010300006"):
             plan.blockers.append("신청 상태일 때만 취소(삭제)할 수 있어.")
-        dorm_row = dict(saved)
         dorm_row["rowStatus"] = "delete"
-        dorm_row.update(
-            dormAplyDongFg=_s(saved.get("dormAplyDongFg")) or request["dormAplyDongFg"],
-            dorm1DesireAplyRoomRmmFg=_s(saved.get("dorm1DesireAplyRoomRmmFg")) or request["dorm1DesireAplyRoomRmmFg"],
-            dormJoinStdFg=_s(saved.get("dormJoinStdFg")) or _s(stud.get("dormJoinStdFg")),
-        )
-        g_rows = []
-        for g in guard_saved:
-            g2 = dict(g)
-            g2.update(rowStatus="delete", schyy=dorm_row.get("schyy"), shtmFg=dorm_row.get("shtmFg"), dormFg=dorm_row.get("dormFg"), detaShtmFg=dorm_row.get("detaShtmFg"), dormJoinPsnNo=dorm_row.get("dormJoinPsnNo"))
-            g_rows.append(g2)
-        snu = dict(request, reDocYn="N")
-        plan.body = {"MSV_STUD200": [stud_row], "MSG_DORM205": g_rows, "MSG_DORM200": [dorm_row], "SNU": snu}
+        finish("delete")
         plan.shown = {"MSG_DORM200.rowStatus": "delete", "MSG_DORM205.rowStatus": "delete"}
         plan.warnings.append("취소하면 저장된 신청서가 지워져. 기간 안에 다시 신청할 수 있어.")
 
@@ -2018,145 +2190,200 @@ def dorm_apply(
         plan.verify = verify_del
         return _run(c, plan, confirmations=confirmations, execute=execute)
 
-    if _s(stud.get("dormPnshScorYn")) == "N":
+    if _s(stud_row.get("dormPnshScorYn")) == "N":
         plan.blockers.append("상벌점이 6점 이상이면 입사신청을 할 수 없어.")
     if saved and _s(saved.get("dormAplyStFg")) not in ("", "F010300001", "F010300006"):
         plan.blockers.append("이미 선발 결과가 나온 신청이라 고칠 수 없어.")
-    # 학적 단계 (다음 학기 연구생, 석박통합 박사진입)
-    if next_term_researcher and std != "F010100002":
-        raise security.InputValidationError("next_term_researcher(다음 학기 연구생)는 대학원생만 고를 수 있어.")
-    if integrated_phd and _s(stud.get("docYn")) != "Y":
-        raise security.InputValidationError("integrated_phd(석박통합 박사진입)는 해당 학생만 고를 수 있어.")
-    eff_std = "F010100003" if next_term_researcher else std
-    # 연락처·주소
-    ph = _s(phone) or _s(stud.get("handTelno"))
-    if _s(phone) and not sf.valid_phone(phone):
-        raise security.InputValidationError("phone은 010-1234-5678 같은 전화번호로 줘.")
-    em = _s(email) or _s(stud.get("email"))
-    if _s(email) and not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,190}\.[A-Za-z]{2,}", _s(email)):
-        raise security.InputValidationError("email 형식이 이상해.")
-    zp = _s(zip_code) or _s(stud.get("zipNo"))
-    if _s(zip_code) and not re.fullmatch(r"\d{5}", _s(zip_code)):
-        raise security.InputValidationError("zip_code는 5자리 우편번호로 줘.")
-    ad = _s(address) or _s(stud.get("addr"))
-    ad2 = _s(address_detail) or _s(stud.get("detaAddr"))
-    for v, what in ((ad, "address"), (ad2, "address_detail"), (_s(note), "note")):
+    stud_touched = False
+
+    def stud_set(key: str, value: Any) -> None:
+        nonlocal stud_touched
+        if stud_row.get(key) != value:
+            stud_row[key] = value
+            stud_touched = True
+
+    # 학적 단계 checkboxes (다음 학기 연구생, 석박통합 박사진입): ticking one is a click on the student form.
+    if next_term_researcher:
+        if not grad:
+            raise security.InputValidationError("next_term_researcher(다음 학기 연구생)는 대학원생만 고를 수 있어.")
+        stud_set("thtmStdFg", "Y")
+    if integrated_phd:
+        if _s(stud_row.get("docYn")) != "Y":
+            raise security.InputValidationError("integrated_phd(석박통합 박사진입)는 해당 학생만 고를 수 있어.")
+        stud_set("thtmCptnCorsFg", "Y")
+    plan.summary["next_term_researcher"] = stud_row.get("thtmStdFg") == "Y"
+    plan.summary["integrated_phd"] = stud_row.get("thtmCptnCorsFg") == "Y"
+    # 연락처·주소 (dFrmHurt200 text boxes; zipNo/addr are written again from the form at the apply click)
+    if _s(phone):
+        if not sf.valid_phone(phone):
+            raise security.InputValidationError("phone은 010-1234-5678 같은 전화번호로 줘.")
+        stud_set("handTelno", _s(phone))
+    if _s(email):
+        if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,190}\.[A-Za-z]{2,}", _s(email)):
+            raise security.InputValidationError("email 형식이 이상해.")
+        stud_set("email", _s(email))
+    if _s(zip_code):
+        if not re.fullmatch(r"\d{5}", _s(zip_code)):
+            raise security.InputValidationError("zip_code는 5자리 우편번호로 줘.")
+        stud_set("zipNo", _s(zip_code))
+    for v, what in ((_s(address), "address"), (_s(address_detail), "address_detail"), (_s(note), "note")):
         if len(v) > 200:
             raise security.InputValidationError(f"{what}는 200자 이하로 줘.")
-    if not foreigner and not zp:
+    if _s(address):
+        stud_set("addr", _s(address))
+    if _s(address_detail):
+        stud_set("detaAddr", _s(address_detail))
+    if not foreigner and not _s(stud_row.get("zipNo")):
         plan.missing.append("zip_code: 본인 주소 우편번호")
-    if not foreigner and not ad2:
+    if not foreigner and not _s(stud_row.get("detaAddr")):
         plan.missing.append("address_detail: 본인 상세주소")
-    plan.summary["contact"] = {"phone": "등록됨" if ph else "없음", "email": "등록됨" if em else "없음", "address": "입력됨" if (zp and ad) else "없음"}
-    stud_row.update(handTelno=ph, email=em, zipNo=zp, addr=ad, detaAddr=ad2, thtmCptnCorsFg=_yn(integrated_phd), thtmStdFg=_yn(next_term_researcher))
+    plan.summary["contact"] = {
+        "phone": "등록됨" if _s(stud_row.get("handTelno")) else "없음",
+        "email": "등록됨" if _s(stud_row.get("email")) else "없음",
+        "address": "입력됨" if _s(stud_row.get("zipNo")) and _s(stud_row.get("addr")) else "없음",
+    }
     # 보호자
-    g_rows = _guardians(guard_saved, guard_pre, guardians)
+    _fill_guardians(g_rows, guardians)
     lacks = []
-    for g, who in zip(g_rows, ("부", "모")):
+    for g in g_rows[:2]:
+        who = {FATHER: "부", MOTHER: "모"}.get(_s(g.get("fmRelFg")), "보호자")
         miss = [k for k, f in _GUARDIAN_KEYS.items() if not _s(g.get(f))]
         if miss:
             lacks.append(f"{who}({', '.join(miss)})")
     if lacks:
         plan.missing.append("guardians: 보호자(부·모) 정보를 모두 채워야 해 - 빠진 항목: " + "; ".join(lacks))
-    plan.summary["guardians"] = [{"relation": who, "complete": not any(not _s(g.get(f)) for f in GUARDIAN_FIELDS)} for g, who in zip(g_rows, ("부", "모"))]
-    # 우선선발·소득분위
-    pr = _s(priority).lower()
-    pr = pr if pr in PRIORITY else _PRIORITY_ALIASES.get(pr, pr)
-    if pr and pr not in PRIORITY:
-        raise security.InputValidationError("priority는 " + ", ".join(PRIORITY) + " 중 하나야(없으면 비워 둬).")
+    plan.summary["guardians"] = [
+        {"relation": {FATHER: "부", MOTHER: "모"}.get(_s(g.get("fmRelFg")), ""), "complete": all(_s(g.get(f)) for f in GUARDIAN_FIELDS)}
+        for g in g_rows[:2]
+    ]
+    # 우선선발 (.priority_option): a click on one box resets every other input of the block.
     if pr and foreigner:
         raise security.InputValidationError("외국인 학생은 우선선발 항목을 고를 수 없어.")
-    if pr and eff_std in ("F010100002", "F010100003") and pr not in _GRAD_PRIORITY:
-        raise security.InputValidationError("대학원생은 우선선발 항목 중 장애인·맞춤형 복지만 고를 수 있어.")
-    handicap = pr == "handicap"
-    dorm_fields: dict[str, Any] = {f: ("Y" if k == pr else "N") for k, (f, _) in PRIORITY.items()}
-    confirm: list[tuple[tuple[str, str], bool]] = []
+    if pr and grad and dorm == DORM_GWANAK and PRIORITY[pr][0] in _GRAD_REMOVED:
+        raise security.InputValidationError("대학원생은 우선선발 항목 중 장애인만 고를 수 있어.")
     codes = sf.codes(c, "A0199|A0169|U0710|C0170|C0192", pgm)
+    current = [k for k, (f, _) in PRIORITY.items() if _s(dorm_row.get(f)) == "Y"]
+    want = pr
+    clear_all = _s(priority).lower() in ("none", "없음") and bool(current)
+    if (want and want not in current) or clear_all:
+        present = [(f, d) for f, d in _PRIORITY_INPUTS if not (grad and dorm == DORM_GWANAK and f in _GRAD_REMOVED)]
+        clicked = PRIORITY[want][0] if want else PRIORITY[current[0]][0]
+        for f, d in present:
+            if f == clicked:
+                continue
+            if f in ("hindDetaCtnt", "parentInsuAmtTtAmt"):
+                _set_field(dorm_row, f, d)  # text box: setValue fires focusout
+            else:
+                dorm_row[f] = d  # checkbox / select: setValue writes the key only
+        _set_field(dorm_row, clicked, "Y" if want else "N")
+    handicap = _s(dorm_row.get("handicapYn")) == "Y"
     if handicap:
-        if not _s(disability_type) or not _s(disability_grade) or not _s(disability_detail):
-            plan.missing.append("disability_type, disability_grade, disability_detail: 장애 유형·정도·상세 내용")
-        dorm_fields.update(
-            hindTypeFg=sf.pick_code(codes.get("C0170", []), disability_type, what="장애 유형") if _s(disability_type) else "",
-            hindGrdFg=sf.pick_code(codes.get("C0192", []), disability_grade, what="장애 정도") if _s(disability_grade) else "",
-            hindDetaCtnt=_s(disability_detail)[:200],
-            whlchrUseYn=_yn(wheelchair),
-        )
-    else:
-        dorm_fields.update(hindTypeFg="", hindGrdFg="", hindDetaCtnt="", whlchrUseYn="N")
-    if pr == "welfare":
-        amt = _int(parent_insurance_total) if parent_insurance_total not in (None, "") else None
-        if amt is None:
-            plan.missing.append("parent_insurance_total: 부모님 건강보험료 합산금액(숫자)")
-        elif amt < 0:
-            raise security.InputValidationError("parent_insurance_total은 0 이상 숫자로 줘.")
-        dorm_fields.update(parentInsuAmtTtAmt=amt if amt is not None else 0, personInforYn="Y")
-        confirm.append((WELFARE_CONSENT, True))
-    else:
-        dorm_fields.update(parentInsuAmtTtAmt=_s(saved.get("parentInsuAmtTtAmt")) or 0, personInforYn="N")
-    ib = _s(income_bracket)
-    if ib:
-        if pr:
-            raise security.InputValidationError("income_bracket(소득분위)은 우선선발 항목과 같이 고를 수 없어.")
-        if foreigner or eff_std in ("F010100002", "F010100003"):
-            raise security.InputValidationError("소득분위 신청은 내국인 학부생만 할 수 있어.")
-        dorm_fields.update(earnStagAplyYn="Y", earnStagVal=sf.pick_code(codes.get("U0710", []), ib, what="소득분위"))
-        plan.summary["income_bracket"] = sf.code_name(codes.get("U0710", []), dorm_fields["earnStagVal"])
-    else:
-        dorm_fields.update(earnStagAplyYn="N", earnStagVal="")
-    plan.summary["priority"] = PRIORITY[pr][1] if pr else "없음"
-    if pr:
+        if _s(disability_type):
+            _set_field(dorm_row, "hindTypeFg", sf.pick_code(codes.get("C0170", []), disability_type, what="장애 유형"))
+        if _s(disability_grade):
+            _set_field(dorm_row, "hindGrdFg", sf.pick_code(codes.get("C0192", []), disability_grade, what="장애 정도"))
+        if _s(disability_detail):
+            if len(_s(disability_detail)) > 30:
+                raise security.InputValidationError("disability_detail은 30자 이하로 줘(화면 규칙).")
+            _set_field(dorm_row, "hindDetaCtnt", _s(disability_detail))
+        if wheelchair:
+            _set_field(dorm_row, "whlchrUseYn", "Y")
+        if not (_s(dorm_row.get("hindTypeFg")) and _s(dorm_row.get("hindGrdFg")) and _s(dorm_row.get("hindDetaCtnt"))):
+            plan.missing.append("disability_type, disability_grade, disability_detail: 장애 유형·정도·상세 내용(30자 이내)")
+    elif _s(disability_type) or _s(disability_grade) or _s(disability_detail) or wheelchair:
+        raise security.InputValidationError("장애 정보는 priority=handicap일 때만 넣을 수 있어.")
+    if parent_insurance_total not in (None, ""):
+        raise security.InputValidationError("parent_insurance_total은 맞춤형 복지 항목에만 쓰이는데, 그 항목은 지금 화면에서 숨겨져 있어.")
+    now_pr = [k for k, (f, _) in PRIORITY.items() if _s(dorm_row.get(f)) == "Y"]
+    plan.summary["priority"] = PRIORITY[now_pr[0]][1] if now_pr else "없음"
+    if now_pr:
         plan.warnings.append("우선선발 대상은 등록 기간에 증빙 서류를 내야 해(생활관 '등록' 안내 참고).")
-    # 혈액형·비상연락처·비고
-    bt = sf.pick_code(codes.get("A0199", []), blood_type, what="혈액형") if _s(blood_type) else _s(saved.get("bldtpFg"))
-    if not bt:
+    # 소득분위 (.earnstag_option)
+    ib = _s(income_bracket)
+    if ib.lower() in ("none", "없음"):
+        if _s(dorm_row.get("earnStagAplyYn")) == "Y":
+            _set_field(dorm_row, "earnStagAplyYn", "N")
+            _set_field(dorm_row, "earnStagVal", "")
+    elif ib:
+        if now_pr:
+            raise security.InputValidationError("income_bracket(소득분위)은 우선선발 항목과 같이 고를 수 없어.")
+        if foreigner or grad:
+            raise security.InputValidationError("소득분위 신청은 내국인 학부생만 할 수 있어.")
+        _set_field(dorm_row, "earnStagAplyYn", "Y")
+        _set_field(dorm_row, "earnStagVal", sf.pick_code(codes.get("U0710", []), ib, what="소득분위"))
+    if _s(dorm_row.get("earnStagAplyYn")) == "Y":
+        plan.summary["income_bracket"] = sf.code_name(codes.get("U0710", []), _s(dorm_row.get("earnStagVal"))) or _s(dorm_row.get("earnStagVal"))
+        if not _s(dorm_row.get("earnStagVal")):
+            plan.missing.append("income_bracket: 소득분위(학자금 지원구간)")
+    # 혈액형 (select; its focusout copies the value onto the student row)
+    if _s(blood_type):
+        bt = sf.pick_code(codes.get("A0199", []), blood_type, what="혈액형")
+        _set_field(dorm_row, "bldtpFg", bt)
+        stud_set("bldtpFg", bt)
+    if not _s(dorm_row.get("bldtpFg")):
         plan.missing.append("blood_type: 혈액형(A형/B형/O형/AB형)")
-    plan.summary["blood_type"] = sf.code_name(codes.get("A0199", []), bt) or bt
-    er = sf.pick_code(codes.get("A0169", []), emergency_relation, what="비상연락처 관계") if _s(emergency_relation) else _s(saved.get("emergCoctPsnRelNm"))
-    en = _s(emergency_name) or _s(saved.get("emergCoctPsnNm"))
-    ep = _s(emergency_phone) or _s(saved.get("emergCoctPsnTelno"))
-    if _s(emergency_phone) and not re.fullmatch(r"[0-9-]{7,15}", _s(emergency_phone)):
-        raise security.InputValidationError("emergency_phone 형식이 이상해.")
-    if len(en) > 50:
-        raise security.InputValidationError("emergency_name은 50자 이하로 줘.")
-    if not (er and en and ep):
+    plan.summary["blood_type"] = sf.code_name(codes.get("A0199", []), _s(dorm_row.get("bldtpFg"))) or _s(dorm_row.get("bldtpFg"))
+    # 비상연락처·건강상특이사항
+    if _s(emergency_relation):
+        _set_field(dorm_row, "emergCoctPsnRelNm", sf.pick_code(codes.get("A0169", []), emergency_relation, what="비상연락처 관계"))
+    if _s(emergency_name):
+        if len(_s(emergency_name)) > 50:
+            raise security.InputValidationError("emergency_name은 50자 이하로 줘.")
+        _set_field(dorm_row, "emergCoctPsnNm", _s(emergency_name))
+    if _s(emergency_phone):
+        ep = re.sub(r"[^0-9\-+]", "", _s(emergency_phone))
+        if not re.fullmatch(r"[0-9-]{7,15}", ep):
+            raise security.InputValidationError("emergency_phone 형식이 이상해.")
+        _set_field(dorm_row, "emergCoctPsnTelno", ep)
+    if _s(note):
+        _set_field(dorm_row, "remk", _s(note))
+    if not (_s(dorm_row.get("emergCoctPsnRelNm")) and _s(dorm_row.get("emergCoctPsnNm")) and _s(dorm_row.get("emergCoctPsnTelno"))):
         plan.missing.append("emergency_relation, emergency_name, emergency_phone: 비상연락처(관계·이름·전화)")
-    plan.summary["emergency_contact"] = {"relation": sf.code_name(codes.get("A0169", []), er) or er, "name_and_phone": "입력됨" if en and ep else "없음"}
-    dorm_fields.update(bldtpFg=bt, remk=_s(note) or _s(saved.get("remk")), emergCoctPsnRelNm=er, emergCoctPsnNm=en, emergCoctPsnTelno=ep)
-    # 환불 계좌
-    on_file = {"bankFg": _s(saved.get("bankFg")) or _s(stud.get("bankFg")), "bacctNo": _s(saved.get("bacctNo")) or _s(stud.get("bacctNo")), "depotrNm": _s(saved.get("depotrNm")) or _s(stud.get("depotrNm"))}
+    plan.summary["emergency_contact"] = {
+        "relation": sf.code_name(codes.get("A0169", []), _s(dorm_row.get("emergCoctPsnRelNm"))) or _s(dorm_row.get("emergCoctPsnRelNm")),
+        "name_and_phone": "입력됨" if _s(dorm_row.get("emergCoctPsnNm")) and _s(dorm_row.get("emergCoctPsnTelno")) else "없음",
+    }
+    # 환불 계좌 (bankFg select + bacctNo text; a change empties 예금주 until the 인증 button fills it)
+    bank_in, acct_in = _s(refund_bank), _s(refund_account)
+    from_stud = False
+    if not bank_in and not acct_in and not (_s(dorm_row.get("bankFg")) and _s(dorm_row.get("bacctNo"))):
+        if _s(stud_row.get("bankFg")) and _s(stud_row.get("bacctNo")):
+            bank_in, acct_in, from_stud = _s(stud_row["bankFg"]), _s(stud_row["bacctNo"]), True
+    on_file = {k: _s(dorm_row.get(k)) for k in ("bankFg", "bacctNo", "depotrNm")}
     acct = _refund_account(
-        c, plan, on_file, bank=refund_bank, account=refund_account, change_reason=refund_change_reason or "입사신청 환불계좌",
-        holder=refund_holder, allow_holder=foreigner, certify=not foreigner,
+        c, plan, on_file, bank=bank_in, account=acct_in, change_reason=refund_change_reason or "입사신청 환불계좌",
+        holder=refund_holder or (_s(stud_row.get("depotrNm")) if from_stud and foreigner else ""),
+        allow_holder=foreigner, certify=not foreigner,
     )
-    acct.pop("chgResn", None)
-    dorm_fields.update(acct)
-    # 신청 동(인실)
-    options = _building_list(dorm, eff_std)
-    chosen = None
+    acct.pop("chgResn", None)  # the application form has no 계좌변경사유 box
+    if from_stud and "refund_account" in plan.summary:
+        plan.summary["refund_account"]["source"] = "학적에 등록된 계좌(보낼 때 계좌 인증)"
+    for k in ("bankFg", "bacctNo", "depotrNm"):
+        if k in acct:
+            _set_field(dorm_row, k, acct[k])
+    # 신청 동(인실): a click on a radio of the visible block
+    chosen = _pick_building(options, building) if options else None
     if options:
-        chosen = _pick_building(options, building)
-        if chosen is None and saved:
-            cur = f"{_s(saved.get('dormAplyDongFg'))}|{_s(saved.get('dorm1DesireAplyRoomRmmFg'))}"
-            chosen = next((b for b in options if b[1] == cur), None)
+        if chosen is not None:
+            _set_field(dorm_row, "tempDormAplyDongFg", f"{chosen[1]}|{_radio_tag(dorm, chosen[5])}")
+        else:
+            chosen = radios.get(_s(dorm_row.get("tempDormAplyDongFg")))
         if chosen is None:
             plan.missing.append("building: 신청 동(인실) - " + ", ".join(f"{b[0]}({b[2]})" for b in options))
-        dong, room = (chosen[1].split("|") if chosen else ("", ""))
-    else:
-        dong, room = request["dormAplyDongFg"], request["dorm1DesireAplyRoomRmmFg"]
-        if _s(building):
-            plan.warnings.append("이 입사생 구분은 화면에 동 선택이 없어서 기본값(일반동 2인실)으로 보내.")
+    elif _s(building):
+        plan.warnings.append("이 입사생 구분은 화면에 동 선택이 없어서 기본값으로 보내.")
+    confirm: list[tuple[tuple[str, str], bool]] = []
     if chosen:
         plan.summary["building"] = chosen[2]
-        std_tag = "F010100006" if dorm == DORM_LNL else ("F010100002" if chosen[5] == "grad" else "F010100001")
-        dorm_fields["tempDormAplyDongFg"] = f"{chosen[1]}|{std_tag}"
         if chosen[3]:
             confirm.append((chosen[3], chosen[4]))
-    for pid, fld in ((PLEDGE_NEW[0], "chkRd01"), (PLEDGE_GENERAL[0], "chkRd02"), (PLEDGE_MULTI[0], "chkRd03"), (PLEDGE_GLOBAL[0], "chkRd04")):
-        dorm_fields[fld] = "Y" if any(it[0][0] == pid for it in confirm) and pid in sf.norm_confirmations(confirmations) else "N"
+            fld = {PLEDGE_NEW[0]: "chkRd01", PLEDGE_GENERAL[0]: "chkRd02", PLEDGE_MULTI[0]: "chkRd03", PLEDGE_GLOBAL[0]: "chkRd04"}[chosen[3][0]]
+            if chosen[3][0] in sf.norm_confirmations(confirmations):
+                _set_field(dorm_row, fld, "Y")  # the pledge's 확인 checkbox
     plan.confirm = _confirm_items(confirm)
     if plan.blockers:
         return _run(c, plan, confirmations=confirmations, execute=execute)
-    # 서버 확인 (화면의 저장 전 검사와 같은 읽기 전용 호출)
+    # 서버 확인 (validate: checkZipNo / checkAvgMrks, read-only calls the screen makes before saving)
     if dorm == DORM_GWANAK and not foreigner and not handicap and not lacks:
         zc = _row(
             _call(
@@ -2165,7 +2392,7 @@ def dorm_apply(
                 {
                     "zipNoBu": _s(g_rows[0].get("zipNo")), "zipNoMo": _s(g_rows[1].get("zipNo")),
                     "currAddrNoBu": _s(g_rows[0].get("currAddr")), "currAddrNoMo": _s(g_rows[1].get("currAddr")),
-                    "allYn": "Y", "dormJoinStdFg": eff_std, "dormFg": DORM_GWANAK,
+                    "allYn": "Y", "dormJoinStdFg": std, "dormFg": DORM_GWANAK,
                 },
                 pgm,
             ),
@@ -2178,52 +2405,38 @@ def dorm_apply(
             _call(
                 c,
                 "gsam/findGwsaLivinAplyCheck3_2.action",
-                {"dormFg": dorm, "foreignerYn": _s(stud.get("foreignerYn")), "dormJoinStdFg": eff_std, "colgCd": _s(stud.get("colgCd")), "avgMrks": _s(stud.get("avgMrks"))},
+                {"dormFg": dorm, "foreignerYn": _s(stud_row.get("foreignerYn")), "dormJoinStdFg": std, "colgCd": _s(stud_row.get("colgCd")), "avgMrks": _s(stud_row.get("avgMrks"))},
                 pgm,
             ),
             "CHECK",
         )
         if (_int(gc.get("cnt")) or 0) != 0:
             plan.blockers.append("입사신청 성적 자격이 미달이야.")
-    # 본문 조립
-    row_status = "update" if saved else "insert"
-    dorm_row = dict(saved)
-    dorm_row.update(dorm_fields)
-    dorm_row.update(aplyDt=_today(), dormAplyStFg="F010300001", rowStatus=row_status)
-    if row_status == "insert":
-        dorm_row.update(
-            dormJoinPsnNo=_s(stud.get("stuno")) or stuno, genFg=_s(stud.get("genFg")), dormFg=dorm,
-            schyy=_s(request.get("schyy")), shtmFg=_s(request.get("shtmFg")), detaShtmFg=_s(request.get("detaShtmFg")),
-            aplySeq=stud.get("aplySeq"), thtmColgCd=_s(stud.get("colgCd")), thtmSustCd=_s(stud.get("sustCd")),
-            thtmAvgMrks=stud.get("avgMrks"), parentInsuAmtTtAmt=dorm_fields.get("parentInsuAmtTtAmt") or 0, foreignerYn=_s(stud.get("foreignerYn")),
-        )
-    dorm_row.update(
-        dormAplyDongFg=dong, dorm1DesireAplyRoomRmmFg=room,
-        dormJoinStdFg="F010100003" if next_term_researcher else _s(stud.get("dormJoinStdFg")),
-        thtmStdFg=_s(stud.get("stdFg")), thtmCptnCorsFg=_s(stud.get("progCorsFg")),
-        thtmProgCorsFg="C013300003" if integrated_phd else _s(stud.get("cptnCorsFg")),
-    )
-    for g in g_rows:
-        g.update(
-            rowStatus="insert" if not saved else (_s(g.get("rowStatus")) or "update"),
-            schyy=dorm_row.get("schyy"), shtmFg=dorm_row.get("shtmFg"), dormFg=dorm_row.get("dormFg"),
-            detaShtmFg=dorm_row.get("detaShtmFg"), dormJoinPsnNo=dorm_row.get("dormJoinPsnNo"),
-        )
-    old_doc = "".join(f for _, (f, _n) in PRIORITY.items() if _s(saved.get(f)) == "Y")
-    new_doc = "".join(f for _, (f, _n) in PRIORITY.items() if dorm_fields.get(f) == "Y")
-    snu = dict(request, reDocYn="N" if (saved and old_doc == new_doc) or (not saved and not new_doc) else "Y")
-    plan.body = {"MSV_STUD200": [stud_row], "MSG_DORM205": g_rows, "MSG_DORM200": [dorm_row], "SNU": snu}
+    # 신청 click: aplyDt / dormAplyStFg, then save("insert")
+    _set_field(dorm_row, "aplyDt", _now(c, pgm))
+    _set_field(dorm_row, "dormAplyStFg", "F010300001")
+    if stud_touched and stud_row.get("rowStatus") != "insert":
+        stud_row["rowStatus"] = "update"
+    finish("insert" if new else None)
     plan.shown = _shown(
         {
-            **{k: v for k, v in dorm_fields.items() if k not in ("hindDetaCtnt",)},
-            "dormAplyDongFg": dong, "dorm1DesireAplyRoomRmmFg": room, "rowStatus": row_status,
-            "handTelno": ph, "email": em, "zipNo": zp, "addr": ad, "detaAddr": ad2,
+            **{k: dorm_row.get(k) for k in (f for f, _ in _PRIORITY_INPUTS) if k in dorm_row and k != "hindDetaCtnt"},
+            "earnStagAplyYn": dorm_row.get("earnStagAplyYn"), "earnStagVal": dorm_row.get("earnStagVal"),
+            "bldtpFg": dorm_row.get("bldtpFg"), "bankFg": dorm_row.get("bankFg"), "bacctNo": _s(dorm_row.get("bacctNo")),
+            "depotrNm": _s(dorm_row.get("depotrNm")), "tempDormAplyDongFg": dorm_row.get("tempDormAplyDongFg"),
+            "dormAplyDongFg": dorm_row.get("dormAplyDongFg"), "dorm1DesireAplyRoomRmmFg": dorm_row.get("dorm1DesireAplyRoomRmmFg"),
+            "dormJoinStdFg": dorm_row.get("dormJoinStdFg"), "rowStatus": dorm_row.get("rowStatus"),
+            "handTelno": stud_row.get("handTelno"), "email": stud_row.get("email"), "zipNo": stud_row.get("zipNo"),
+            "addr": stud_row.get("addr"), "detaAddr": stud_row.get("detaAddr"),
+            "emergCoctPsnRelNm": dorm_row.get("emergCoctPsnRelNm"), "emergCoctPsnNm": dorm_row.get("emergCoctPsnNm"),
+            "emergCoctPsnTelno": dorm_row.get("emergCoctPsnTelno"),
             "guardians": "부·모 2명(내용은 보여주지 않아)",
         }
     )
     plan.warnings.append("신청 후 '입사신청 확인증' 출력은 마이스누 화면에서 해(이 도구는 출력하지 않아).")
     if saved:
         plan.warnings.append("이미 저장된 신청서가 있어. 보내면 마지막으로 보낸 내용으로 바뀌어(기간 안에는 계속 수정 가능).")
+    dong = dorm_row.get("dormAplyDongFg")
 
     def set_holder(name: str) -> None:
         dorm_row["depotrNm"] = name

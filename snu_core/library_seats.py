@@ -17,6 +17,13 @@ cookies are kept, in a `0600` file outside the repo tied to the SSO session they
 Output is a whitelist: the site's booking answers also carry the student's name, student number,
 phone and e-mail; none of these is copied into results. The phone and e-mail the site prefills on the
 study-room form are sent back to the site as-is when booking, never printed.
+
+Act requests follow the site's own pages: the seat map books only seats it shows as bookable (not
+장애인석, not zones that need companions); the study-room booking sends the form page's `bookingFrm`
+as its `seatBooking()` fills it; return/extend/move go through the mobile 배정/예약 현황 page and the
+extend/move pages it opens, sending those pages' forms (extend only with a time the page's own script
+leaves clickable). Seat booking and cancelling were sent once on a real account
+(`request_verified=True`); the rest say `request_verified=False`.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from typing import Any, Callable
 
 from . import auth, clock, paths, security, sso
@@ -63,7 +71,12 @@ PURPOSES = ("강의", "과제", "동아리활동", "연구", "취업", "기타")
 SEAT_OPEN, SEAT_CLOSE = "0700", "2300"  # reading-room slider range on the site
 SEAT_MIN_MIN, SEAT_MAX_MIN = 60, 360
 ROOM_MIN_MIN, ROOM_MAX_MIN = 30, 180
-EXTEND_MAX_MIN = 360
+
+# How sure each act's request is. Seat booking and cancelling were sent once on a real account; the
+# others are built the way the site's own pages build them (form fields read from the page the site
+# serves, the same steps its scripts take) but were never sent.
+VERIFIED_NOTE = "실제 계정으로 한 번 보내서 확인한 요청 모양이야."
+UNVERIFIED_NOTE = "학교 화면 코드와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어."
 
 STATUS_NAMES = {1: "승인대기", 2: "예약완료", 3: "사용중", 4: "이용완료", 5: "취소", 6: "만료", 7: "예약취소"}
 
@@ -729,9 +742,13 @@ def _seat_rows(c: Any, sec: dict[str, Any], day: dt.date, st: int, dur: int) -> 
 
 
 def _seat_public(r: dict[str, Any]) -> dict[str, Any]:
-    free = _s(r.get("USECNT")) == "0" and _s(r.get("STATUS")) in ("1", "9")  # 9 = 장애인석
-    d = {"seat": _s(r.get("VNAME")) or _s(r.get("NAME")), "seat_id": _int(r.get("SEATNO")), "free": free}
-    if _s(r.get("STATUS")) == "9":
+    # The seat map (pc/booking/seatList) books a seat only when USECNT == "0" and STATUS == "1"; a
+    # 장애인석 (STATUS 9) opens "예약이 가능하지 않은 좌석입니다" instead, so it is never bookable online.
+    status = _s(r.get("STATUS"))
+    free = _s(r.get("USECNT")) == "0" and status in ("1", "9")
+    d = {"seat": _s(r.get("VNAME")) or _s(r.get("NAME")), "seat_id": _int(r.get("SEATNO")), "free": free,
+         "bookable": _s(r.get("USECNT")) == "0" and status == "1"}
+    if status == "9":
         d["accessible_seat"] = True
     return d
 
@@ -766,7 +783,7 @@ def library_seats_free(sector: Any, *, date: str = "", start: str = "", hours: A
         "free_count": len(free),
         "free_seats": [s["seat"] for s in free if not s.get("accessible_seat")][:limit],
         "free_accessible_seats": [s["seat"] for s in free if s.get("accessible_seat")][:limit],
-        "notes": ["좌석 번호(seat)로 \ue000library_seat_book\ue001을 부르면 예약해. 장애인석(accessible)은 해당 이용자만 쓸 수 있어."],
+        "notes": ["좌석 번호(seat)로 \ue000library_seat_book\ue001을 부르면 예약해. 장애인석(accessible)은 비어 있어도 학교 예약 화면이 온라인 예약을 막아 둬서 현장에서 문의해야 해."],
     }
 
 
@@ -835,13 +852,18 @@ def library_seat_book(
             "다 쓰면 예약 시간이 끝나기 전에 반납해 (\ue000library_booking_act act=return\ue001). 예약 부도·미반납 5회 누적이면 10일간 배정 불가.",
         ],
     }
+    result.update(request_verified=True, verified_note=VERIFIED_NOTE)
     problems = []
     if not operating:
         problems.append("이 날은 운영일이 아니래.")
     if not pub["free"]:
         problems.append(f"{pub['seat']}번 좌석은 그 시간에 이미 예약돼 있어.")
-    if pub.get("accessible_seat"):
-        result["rules"].insert(0, "장애인석이야. 해당 이용자만 쓸 수 있어.")
+    elif pub.get("accessible_seat"):
+        problems.append(f"{pub['seat']}번은 장애인석이라 학교 예약 화면이 온라인 예약을 막아 둬 (\"예약이 가능하지 않은 좌석\"). 현장에서 문의해.")
+    gmin, _gmax = _group_size(c, sec)
+    if gmin > 1:
+        # The seat map then asks for companions (addUserArea, at least GR_MIN people); this tool books one seat alone.
+        problems.append(f"이 구역은 본인 포함 {gmin}명 이상이 함께 예약해야 해서 혼자 좌석 예약으로는 보낼 수 없어.")
     if problems:
         result.update(ok=False, status="not_ready", problems=problems)
         return result
@@ -962,40 +984,146 @@ def library_rooms_free(*, date: str = "", sector: Any = "", people: int = 0, cli
     }
 
 
+def _screen_page(html_text: str) -> Any:
+    """The page's forms as a browser builds them (same parser the 수강신청 acts use)."""
+    from .sugang_account import ScreenPage  # local: only the acts need it
+
+    return ScreenPage(html_text)
+
+
+def _set_by_id(page: Any, element_id: str, value: Any) -> None:
+    """`$("#id").val(value)` on a page: the element with that id, whatever its name."""
+    ctl = page.control_by_id(element_id)
+    if ctl is None:
+        raise RuntimeError(f"학교 화면에서 `{element_id}` 칸을 찾지 못했어. 사이트 구조가 바뀌었을 수 있어.")
+    ctl.value = "" if value is None else str(value)
+
+
+def _time_list(abletime: str) -> str:
+    """`useStatusChart.getTimeList`: "YYYY-MM-DD HH:MM:SS,..." -> "HHMM,HHMM,..." (characters 11-13 and 14-16)."""
+    if not abletime:
+        return ""
+    return ",".join(p[11:13] + p[14:16] for p in abletime.split(","))
+
+
+def _js_var(html_text: str, name: str) -> str | None:
+    m = re.search(rf"""\bvar\s+{name}\s*=\s*(["'])(.*?)\1""", html_text)
+    return m.group(2) if m else None
+
+
+def _js_calls(html_text: str, fname: str) -> list[list[str]]:
+    """Every literal call `fname('a', 'b', 3)` on a page (onclick/href), its arguments as strings."""
+    out = []
+    for m in re.finditer(rf"\b{re.escape(fname)}\(([^()]*)\)", html_lib.unescape(html_text)):
+        args = re.findall(r"""'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|([^,'"\s][^,]*)""", m.group(1))
+        out.append([q1 or q2 or bare.strip() for q1, q2, bare in args])
+    return out
+
+
+class _ClassText(HTMLParser):
+    """jQuery `$("#<container> .<cls>").text()`: the text of every element with that class inside the element with that id."""
+
+    _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
+
+    def __init__(self, container_id: str, cls: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.container_id, self.cls = container_id, cls
+        self.depth = 0
+        self.inside_at: int | None = None
+        self.capture_at: list[int] = []
+        self.text = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._VOID:
+            return
+        a = {k: v or "" for k, v in attrs}
+        self.depth += 1
+        if self.inside_at is None and a.get("id") == self.container_id:
+            self.inside_at = self.depth
+        elif self.inside_at is not None and self.cls in a.get("class", "").split():
+            self.capture_at.append(self.depth)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._VOID:
+            return
+        if self.capture_at and self.capture_at[-1] == self.depth:
+            self.capture_at.pop()
+        if self.inside_at == self.depth:
+            self.inside_at = None
+        self.depth = max(0, self.depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self.capture_at:
+            self.text += data
+
+
+def _class_text(html_text: str, container_id: str, cls: str) -> str:
+    p = _ClassText(container_id, cls)
+    p.feed(html_text)
+    p.close()
+    return p.text
+
+
+def _area_value(text: str) -> str:
+    """`area.substring(area.indexOf('>')+1, area.length - 1).trim()` (JS substring swaps a reversed range)."""
+    a, b = text.find(">") + 1, max(0, len(text) - 1)
+    if a > b:
+        a, b = b, a
+    return text[a:b].strip()
+
+
 def _room_form(c: Any, sec: dict[str, Any], row: dict[str, Any], day: dt.date) -> dict[str, Any]:
-    """Read the study-room booking form: self entry, prefilled contact (kept private), pledge box."""
+    """Open the study-room booking form the way the room list's `goBookingPage` does and read it.
+
+    The list posts its `listFrm` (searchDate, roomNo, sectorNo, seatNo, TIME_START/TIME_END = the room's
+    OPENTIME/CLOSETIME, ABLETIME = `useStatusChart.getTimeList(ABLETIME)`, NAME, sectorName, roomName,
+    tab_on, libNo) to `pc/booking/roomForm`. The form page carries `bookingFrm` (sent as is by
+    `seatBooking`), `addUserFrm` (companion check), the self entry, the prefilled contact (kept
+    private), the durations it offers, the group limits and the pledge box.
+    """
     html_text = c.page(
         "pc/booking/roomForm",
         {
             "searchDate": day.strftime("%Y%m%d"), "roomNo": _int(sec.get("ROOMNO")), "sectorNo": _int(sec.get("SECTORNO")),
-            "seatNo": _int(row.get("SEATNO")), "TIME_START": _s(row.get("OPENTIME")), "TIME_END": _s(row.get("CLOSETIME")),
-            "ABLETIME": _s(row.get("ABLETIME")), "NAME": _s(row.get("NAME")), "sectorName": _s(sec.get("NAME")),
+            "seatNo": _s(row.get("SEATNO")), "TIME_START": _s(row.get("OPENTIME")), "TIME_END": _s(row.get("CLOSETIME")),
+            "ABLETIME": _time_list(_s(row.get("ABLETIME"))), "NAME": _s(row.get("NAME")), "sectorName": _s(sec.get("NAME")),
             "roomName": _s(sec.get("ROOM_NAME")), "tab_on": "", "libNo": sec.get("_libno") or 1,
         },
     )
+    page = _screen_page(html_text)
+    form = page.form("bookingFrm")
+    names = [x for x in (_js_var(html_text, "tmpUserNames") or "").split(",") if x]
+    ids = [x for x in (_js_var(html_text, "tmpSchoolNos") or "").split(",") if x]
+    want = ("roomNo", "sectorNo", "seatNo", "bookTime", "bookDate", "useDesc", "phoneNum", "eMail", "sMemberJsInfo")
+    if form is None or not names or not ids or any(len(form.named(n)) != 1 for n in want):
+        raise RuntimeError("스터디룸 예약 화면을 읽지 못했어 (예약 폼이나 본인 정보가 없음). 사이트 구조가 바뀌었을 수 있어.")
+    shown = {n: (form.named(n)[0].value or "") for n in ("roomNo", "sectorNo", "seatNo", "bookDate")}
+    if (shown["seatNo"] != _s(row.get("SEATNO")) or shown["bookDate"] != day.strftime("%Y%m%d")
+            or shown["sectorNo"] != _s(sec.get("SECTORNO"))):
+        raise RuntimeError("스터디룸 예약 화면이 고른 방·날짜와 다른 값을 보여줬어. 보내지 않았어.")
 
-    def var(name: str) -> str:
-        m = re.search(rf'var {name}\s*=\s*"([^"]*)"', html_text)
-        return m.group(1) if m else ""
-
-    def val(cls: str) -> str:
-        m = re.search(rf'<input[^>]*class="{cls}"[^>]*value="([^"]*)"', html_text)
-        return html_lib.unescape(m.group(1)).strip() if m else ""
+    def by_class(cls: str) -> str:
+        ctl = next((x for x in page.controls if cls in (x.attrs.get("class") or "").split()), None)
+        return (ctl.value or "").strip() if ctl is not None else ""
 
     pledge = ""
-    if 'id="chk_pledge"' in html_text:
+    if page.control_by_id("chk_pledge") is not None:  # validate(): `$("#chk_pledge").val() != undefined`
         m = re.search(r'(?:서약서|서약)(.{0,1200}?)id="chk_pledge"', html_text, re.S)
         pledge = _strip_tags(m.group(0)).replace("\n", " ")[:800] if m else "서약서 동의"
-    names = [x for x in var("tmpUserNames").split(",") if x]
-    ids = [x for x in var("tmpSchoolNos").split(",") if x]
-    if not names or not ids or "bookingFrm" not in html_text:
-        raise RuntimeError("스터디룸 예약 화면을 읽지 못했어 (본인 정보가 없음). 사이트 구조가 바뀌었을 수 있어.")
+    add_form = page.form("addUserFrm")
+    room_ctl = add_form.named("pRoomNo") if add_form is not None else []
+    durations = sorted({int(h) * 60 + int(m) for h, m in re.findall(r"setTime\('(\d{2}):(\d{2})'", html_text)})
     return {
+        "page": page,
+        "form": form,
         "self": (names[0], ids[0]),
-        "phone": val("phoneNum"),
-        "email": val("eMail"),
+        "phone": by_class("phoneNum"),
+        "email": by_class("eMail"),
         "pledge": pledge,
-        "min": _int(var("grSeatMin")),
+        "min": _int(_js_var(html_text, "grSeatMin")),
+        "max": _int(_js_var(html_text, "max")),
+        "user_room": (room_ctl[0].value or "") if len(room_ctl) == 1 else _s(sec.get("ROOMNO")),
+        "durations": durations,
     }
 
 
@@ -1013,7 +1141,8 @@ def _parse_members(members: Any) -> list[tuple[str, str]]:
         else:
             parts = re.split(r"[:,/ ]+", _s(m), maxsplit=1)
             name, sid = (parts + [""])[:2]
-        sid = sid.replace("-", "")
+        sid = sid.strip().replace("-", "")  # addUserValidate: trim, then drop the hyphens
+        name = name.strip()
         if not name or len(name) > 40 or not re.fullmatch(r"[0-9A-Za-z]{4,20}", sid or ""):
             raise security.InputValidationError("동반 이용자는 `이름:학번` 형식으로 줘 (예: 홍길동:2099-12345).")
         if any(ch in name for ch in ",|<>\"'"):
@@ -1022,6 +1151,20 @@ def _parse_members(members: Any) -> list[tuple[str, str]]:
     if len({sid for _, sid in out}) != len(out):
         raise security.InputValidationError("같은 학번이 두 번 들어 있어.")
     return out
+
+
+def _use_desc(purpose: Any) -> str:
+    """The form's 사용용도 text: a radio choice, or `기타: <what>` (기타 makes the box editable after "기타: ")."""
+    raw = _s(purpose) or "과제"
+    if raw in PURPOSES and raw != "기타":
+        return raw
+    m = re.fullmatch(r"기타\s*:?\s*(.*)", raw, re.S)
+    if not m:
+        raise security.InputValidationError("purpose는 " + ", ".join(PURPOSES) + " 중 하나야 (기타는 `기타: 내용`).")
+    what = " ".join(m.group(1).split())
+    if len(what) > 100 or any(ch in what for ch in "<>"):
+        raise security.InputValidationError("기타 사용용도는 100자 이내로 줘.")
+    return "기타: " + what
 
 
 def library_room_book(
@@ -1041,9 +1184,7 @@ def library_room_book(
     client: Any = None,
 ) -> dict[str, Any]:
     """Book a group study room / media room for a time range. Preview (nothing sent) unless `execute=True`."""
-    purpose = _s(purpose) or "과제"
-    if purpose not in PURPOSES:
-        raise security.InputValidationError("purpose는 " + ", ".join(PURPOSES) + " 중 하나야.")
+    use_desc = _use_desc(purpose)
     phone, email = _s(phone), _s(email)
     if phone and not re.fullmatch(r"[0-9+\- ]{8,20}", phone):
         raise security.InputValidationError("연락처는 숫자와 - 로 줘.")
@@ -1071,6 +1212,8 @@ def library_room_book(
     gmin, gmax = _group_size(c, sec)
     form = _room_form(c, sec, row, day)
     gmin = form["min"] or gmin
+    if form["max"]:  # addUserValidate: no more names once the list holds `max`
+        gmax = min(gmax, form["max"]) if gmax else form["max"]
     self_name, self_id = form["self"]
     if any(sid == self_id for _, sid in companions):
         raise security.InputValidationError("본인은 자동으로 들어가니 members에서 빼 줘.")
@@ -1080,6 +1223,8 @@ def library_room_book(
     slots = set(_slots(_s(row.get("ABLETIME")), day))
     need = list(range(st, st + dur, 30))
     problems = []
+    if form["durations"] and dur not in form["durations"]:
+        problems.append("이 방의 예약 화면이 주는 사용시간은 " + ", ".join(_hm(d) for d in form["durations"]) + "이야.")
     if st < open_min or st + dur > close_min:
         problems.append(f"이 방은 {_hm(open_min)}~{_hm(close_min)} 안에서만 예약돼.")
     now = _now()
@@ -1094,7 +1239,8 @@ def library_room_book(
         problems.append(f"이 방은 최대 {gmax}명이야 (지금 {total}명).")
     checked = []
     for name, sid in companions:
-        resp = c.json("getUserCheck", {"pRoomNo": _int(sec.get("ROOMNO")), "pUserName": name, "pSchoolNo": sid})
+        # addUser(): `$("#addUserFrm").serialize()` = pRoomNo (the form's own value), pUserName, pSchoolNo; OS_KIND WEB
+        resp = c.json("getUserCheck", {"pRoomNo": form["user_room"], "pUserName": name, "pSchoolNo": sid})
         info = resp.get("useCheckInfo") or {}
         if not _ok(resp) or not info.get("SCHOOLNO"):
             problems.append(f"동반 이용자 {name}: {_msg(resp, '확인되지 않았어')}")
@@ -1112,6 +1258,8 @@ def library_room_book(
         "ok": True,
         "executed": False,
         "action": "room_book",
+        "request_verified": False,
+        "verified_note": UNVERIFIED_NOTE,
         "sector": _sector_public(sec),
         "room": _s(row.get("NAME")),
         "date": day.isoformat(),
@@ -1120,7 +1268,7 @@ def library_room_book(
         "min_people": gmin,
         "max_people": gmax,
         "members": [n for n, _ in companions],
-        "purpose": purpose,
+        "purpose": use_desc,
         "contact": "직접 준 연락처" if phone or email else "학교에 등록된 연락처·이메일 (출력하지 않음)",
         "rules": ["예약 뒤 연장은 안 돼. 쓰지 않으면 시작 전에 취소해 (\ue000library_booking_act act=cancel\ue001)."],
     }
@@ -1129,12 +1277,16 @@ def library_room_book(
     if problems:
         result.update(ok=False, status="not_ready", problems=problems)
         return result
-    member_info = ",".join(f"{n},{s}" for n, s in [(self_name, self_id)] + checked)
-    payload = {
-        "roomNo": _int(sec.get("ROOMNO")), "sectorNo": _int(sec.get("SECTORNO")), "seatNo": _int(row.get("SEATNO")),
-        "bookTime": f"{_hhmm(st)}-{_hhmm(st + dur)}", "bookDate": day.strftime("%Y%m%d"), "useDesc": purpose,
-        "phoneNum": use_phone, "eMail": use_email, "sMemberJsInfo": member_info,
-    }
+    # seatBooking(): validate() fills sMemberJsInfo ("name,id,name,id", self first) and bookTime (the
+    # shown "HH:MM ~ HH:MM" without ":" and spaces, "~" -> "-"), then useDesc/phoneNum/eMail are copied
+    # from the visible boxes and `$("#bookingFrm").serialize()` goes to json/setRoomBooking (OS_KIND WEB).
+    bk = form["form"]
+    bk.set("sMemberJsInfo", ",".join(f"{n},{s}" for n, s in [(self_name, self_id)] + checked))
+    bk.set("bookTime", f"{_hhmm(st)}-{_hhmm(st + dur)}")
+    bk.set("useDesc", use_desc)
+    bk.set("phoneNum", use_phone)
+    bk.set("eMail", use_email)
+    payload = dict(bk.pairs())
     if not execute:
         result.update(status="preview", message="스터디룸 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 예약해.")
         return result
@@ -1207,6 +1359,98 @@ def _find_booking(c: Any, booking_id: Any) -> dict[str, Any]:
 
 
 ACTIONS = ("cancel", "return", "extend", "move")
+MY_LIST_PAGE = "mobile/mybooking/list"
+
+
+def _js_null(value: str) -> bool:
+    """util.js `isNull`: empty, blank, "null" or "undefined"."""
+    v = value.strip()
+    return v in ("", "null", "undefined")
+
+
+def _hour_min(date_text: str) -> str:
+    """`getHourMin`: "YYYY-MM-DD HH:MM:SS" -> "HH:MM" (from after the space to 3 characters before the end)."""
+    a, b = date_text.find(" ") + 1, max(0, len(date_text) - 3)
+    if a > b:
+        a, b = b, a
+    return date_text[a:b]
+
+
+def _after_time(title: str, use_expire: str) -> str:
+    """`getAfterTime(title, useExpire)`: the expiry "HH:MM" plus the button's "HH:MM", wrapped past 24:00."""
+    exp = _hour_min(use_expire)
+
+    def mins(t: str) -> int:
+        def num(x: str) -> int:
+            x = x.strip()
+            return int(x) if x.isdigit() else 0
+        return num(t[0:2]) * 60 + num(t[3:5])
+
+    total = mins(exp) + mins(title)
+    if total > 1440:
+        total -= 1440
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _change_after_time(after: str) -> str:
+    """`changeAfterTime`: the half-hour slot that has to be free for an end time ("20:00" -> "1930")."""
+    hh, _, mm = after.partition(":")
+    m = int(mm) if mm.strip().isdigit() else 0
+    if m == 0:
+        h = str(int(hh) - 1) if hh.strip().lstrip("-").isdigit() else "NaN"
+        return h.rjust(2, "0") + "30"
+    return hh + ("00" if m <= 30 else "30")
+
+
+def _extend_options(html_text: str) -> dict[str, Any]:
+    """The extend page's buttons and which of them its load script leaves clickable.
+
+    Port of the page's `$(document).ready`: with more than one `.btn_time`, from the shortest up, a
+    button stays clickable while the half hour before its new end is in `abletimeList` (or the new end
+    is the closing time); the first that fails and every longer one lose their onclick. An empty
+    `abletimeList` leaves none. With a single button nothing is checked.
+    """
+    buttons = []
+    for m in re.finditer(r'<div[^>]*class="(btn_time[^"]*)"[^>]*>\s*<a[^>]*>\s*(\d{2}:\d{2})\s*</a>', html_text):
+        buttons.append({"title": m.group(2), "minutes": int(m.group(2)[:2]) * 60 + int(m.group(2)[3:5]), "clickable": True})
+    expire = _js_var(html_text, "expire") or ""
+    able = _js_var(html_text, "abletimeList")
+    close_m = re.search(r"""var\s+closeTime\s*=\s*getHourMin\((["'])(.*?)\1\)\.replace""", html_text)
+    close = _hour_min(close_m.group(2)).replace(":", "", 1) if close_m else ""
+    last = len(buttons) - 1
+    if last > 0:
+        if able is None or _js_null(able):
+            for b in buttons:
+                b["clickable"] = False
+        else:
+            going, pre_add = True, ""
+            for i in range(last, -1, -1):
+                if going:
+                    add = _after_time(buttons[i]["title"], expire)
+                    after = _change_after_time(add)
+                    if after in able or (close == after and pre_add != close):
+                        pre_add = add.replace(":", "", 1)
+                    else:
+                        going = False
+                if not going:
+                    buttons[i]["clickable"] = False
+    return {"buttons": buttons, "expire": expire, "close": close}
+
+
+def _my_list_form(c: Any, bid: int, fname: str) -> tuple[Any, list[str] | None, str]:
+    """Read 배정/예약 현황 (mobile list) and find this booking's `fname(...)` button and its 좌석 text."""
+    html_text = c.page(MY_LIST_PAGE)
+    page = _screen_page(html_text)
+    if page.form("actFrm") is None:
+        raise RuntimeError("배정/예약 현황 화면에서 actFrm을 찾지 못했어. 사이트 구조가 바뀌었을 수 있어.")
+    args = next((a for a in _js_calls(html_text, fname) if a and a[0] == str(bid)), None)
+    return page, args, html_text
+
+
+def _fill_area(page: Any, html_text: str, bid: int) -> None:
+    area = _class_text(html_text, f"assignInfo_{bid}", "areainfo")
+    _set_by_id(page, "area", _area_value(area))
+    _set_by_id(page, "areatime", _class_text(html_text, f"assignInfo_{bid}", "atreatime"))
 
 
 def library_booking_act(
@@ -1219,25 +1463,45 @@ def library_booking_act(
     execute: bool = False,
     client: Any = None,
 ) -> dict[str, Any]:
-    """Cancel (before use), return (in use), extend (in use) or move seat (in use) for one of my bookings."""
+    """Cancel (before use), return (in use), extend (in use) or move seat (in use) for one of my bookings.
+
+    Each request is the one the site's mobile 배정/예약 현황 pages send: cancel `bseqno=<id>` and
+    return `actFrm` with only `b_SeqNo` to their json endpoints; extend and move open the site's own
+    extend/move page from the list's `extendForm(...)` / `moveForm(...)` button and send that page's
+    form (`actFrm` with `extendM`, `moveFrm` with the chosen `seatNo`), all with OS_KIND APP.
+    """
     action = _s(action).lower()
     if action not in ACTIONS:
         raise security.InputValidationError("action은 cancel, return, extend, move 중 하나야.")
+    if action == "move" and not _s(seat):
+        raise security.InputValidationError("옮길 좌석 번호(seat)를 줘.")
     c = _client(client)
     b = _find_booking(c, booking_id)
     pub = _booking_public(b)
     result: dict[str, Any] = {"ok": True, "executed": False, "action": action, "booking": pub}
+    if action == "cancel":
+        result.update(request_verified=True, verified_note=VERIFIED_NOTE)
+    else:
+        result.update(request_verified=False, verified_note=UNVERIFIED_NOTE)
     problems: list[str] = []
     payload: dict[str, Any] = {}
     endpoint = ""
     os_kind = "APP"
     bid = pub["id"]
+
+    def no_extend_reason() -> None:
+        reason = c.json("getNoExtendReason", {"bseqno": bid}, os_kind="APP")
+        why = _s((reason.get("reasonInfo") or {}).get("reason")) if _ok(reason) else ""
+        problems.append("지금은 연장할 수 없어" + (f": {why}" if why else " (연장 가능 시간이 아니거나 뒤에 예약이 있어)."))
+
     if action == "cancel":
+        # cancleBooking(): data "bseqno=" + id -> json/setCancelBooking
         if not pub["can_cancel"]:
             problems.append(f"'{pub['status']}' 상태라 취소할 수 없어 (사용 전 예약만 취소돼, 사용 중이면 return).")
         endpoint, payload = "setCancelBooking", {"bseqno": bid}
         done_msg = "예약을 취소했어."
     elif action == "return":
+        # returnAlert(id) sets only #b_SeqNo; returnSeat() sends `$("#actFrm").serialize()` -> json/setReturnSeat
         if not pub["can_return"]:
             problems.append(f"'{pub['status']}' 상태라 반납할 수 없어 (사용 중인 좌석만 반납돼, 사용 전이면 cancel).")
         endpoint = "setReturnSeat"
@@ -1248,64 +1512,86 @@ def library_booking_act(
         done_msg = "좌석을 반납했어."
     elif action == "extend":
         add = _minutes(hours, minutes if minutes not in (None, "", 0) else (None if hours not in (None, "") else 60))
-        if add > EXTEND_MAX_MIN:
-            problems.append("한 번에 최대 6시간까지 연장할 수 있어.")
+        result["extend_minutes"] = add
+        endpoint = "setExtend"
+        done_msg = "연장했어."
         if pub["status_code"] != 3:
             problems.append(f"'{pub['status']}' 상태라 연장할 수 없어 (사용 중인 열람실 좌석만 연장돼).")
         elif not pub["can_extend"]:
-            reason = c.json("getNoExtendReason", {"bseqno": bid}, os_kind="APP")
-            why = _s((reason.get("reasonInfo") or {}).get("reason")) if _ok(reason) else ""
-            problems.append("지금은 연장할 수 없어" + (f": {why}" if why else " (연장 가능 시간이 아니거나 뒤에 예약이 있어)."))
-        expire = _s(b.get("USEEXPIRE"))
-        m = re.match(r"(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})", expire)
-        if m and not problems:
-            end_min = int(m.group(2)) * 60 + int(m.group(3))
-            page = c.page(
-                "mobile/mybooking/extend",
-                {"b_SeqNo": bid, "roomNo": _int(b.get("ROOMNO")), "sectorNo": _int(b.get("SECTORNO")), "seatNo": _int(b.get("SEATNO")),
-                 "USEEXPIRE": expire, "USESTART": _s(b.get("USESTART")), "area": "", "areatime": ""},
-            )
-            close = re.search(r"var closeTime = getHourMin\('\d{4}-\d{2}-\d{2} (\d{2}):(\d{2})", page)
-            close_min = int(close.group(1)) * 60 + int(close.group(2)) if close else 1380
-            able = re.search(r"var abletimeList = '([0-9,]*)'", page)
-            new_end = end_min + add
-            if close_min and close_min != 0 and new_end > close_min:
-                problems.append(f"운영 종료({_hm(close_min)})를 넘겨서 연장할 수 없어. 최대 {max(0, close_min - end_min)}분.")
-            elif able and able.group(1):
-                ok_slots = set(able.group(1).split(","))
-                blocked = [t for t in range(end_min, new_end, 30) if _hhmm(t) not in ok_slots]
-                if blocked:
-                    problems.append(f"{_hm(blocked[0])}부터는 다른 예약이 있어서 그만큼 연장할 수 없어.")
-            result["new_end"] = f"{m.group(1)} {_hm(new_end)}"
-        endpoint = "setExtend"
-        payload = {
-            "b_SeqNo": bid, "roomNo": _int(b.get("ROOMNO")), "sectorNo": _int(b.get("SECTORNO")), "extendM": add,
-            "issueFrom": "10", "issueDetail": "mobile", "useExpire": expire,
-        }
-        result["extend_minutes"] = add
-        done_msg = "연장했어."
+            no_extend_reason()
+        if not problems:
+            page, args, html_text = _my_list_form(c, bid, "extendForm")
+            if args is None or len(args) < 6:
+                if any(a and a[0] == str(bid) for a in _js_calls(html_text, "extendNo")):
+                    no_extend_reason()
+                else:
+                    problems.append("배정/예약 현황 화면에 이 예약의 연장 버튼이 없어. 지금은 연장할 수 없는 상태야.")
+            else:
+                # extendForm(b_SeqNo, roomNo, sectorNo, seatNo, USEEXPIRE, USESTART) fills actFrm and posts it to the extend page
+                for el, val in zip(("b_SeqNo", "roomNo", "sectorNo", "seatNo"), args[:4]):
+                    _set_by_id(page, el, val)
+                _fill_area(page, html_text, bid)
+                _set_by_id(page, "USEEXPIRE", args[4])
+                _set_by_id(page, "USESTART", args[5])
+                ext_html = c.page("mobile/mybooking/extend", dict(page.form("actFrm").pairs()))
+                ext_page = _screen_page(ext_html)
+                ext_form = ext_page.form("actFrm")
+                if ext_form is None or len(ext_form.named("extendM")) != 1:
+                    raise RuntimeError("연장 화면에서 actFrm을 찾지 못했어. 사이트 구조가 바뀌었을 수 있어.")
+                opts = _extend_options(ext_html)
+                allowed = [o["minutes"] for o in opts["buttons"] if o["clickable"]]
+                result["extend_options"] = sorted(allowed)
+                if add not in allowed:
+                    problems.append(
+                        "연장 화면에서 고를 수 있는 시간은 " + (", ".join(_hm(m) for m in sorted(allowed)) if allowed else "없어")
+                        + f" (요청 {_hm(add)})."
+                    )
+                else:
+                    # extend(title): extendM = minutes of the chosen button; `$("#actFrm").serialize()` -> json/setExtend
+                    _set_by_id(ext_page, "extendM", add)
+                    payload = dict(ext_form.pairs())
+                    exp = opts["expire"]
+                    new_end = _after_time(f"{add // 60:02d}:{add % 60:02d}", exp)
+                    close_hm = f"{opts['close'][:2]}:{opts['close'][2:]}" if len(opts["close"]) == 4 else ""
+                    if close_hm and close_hm != "00:00" and int(close_hm.replace(":", "")) < int(new_end.replace(":", "")):
+                        new_end = close_hm  # selUseTime(): the shown end stops at the closing time
+                    result["new_end"] = f"{exp[:10]} {new_end}".strip()
     else:  # move
         if not pub["can_move"]:
             problems.append(f"지금은 좌석을 옮길 수 없어 ('{pub['status']}').")
-        target = None
-        if not _s(seat):
-            raise security.InputValidationError("옮길 좌석 번호(seat)를 줘.")
-        sec = _find_sector(c, b.get("SECTORNO"))
-        now = _now()
-        expire = _s(b.get("USEEXPIRE"))
-        m = re.match(r"\d{4}-\d{2}-\d{2} (\d{2}):(\d{2})", expire)
-        end_min = int(m.group(1)) * 60 + int(m.group(2)) if m else 1380
-        st = (now.hour * 60 + now.minute) // 30 * 30
-        if not problems and end_min > st:
-            rows, _ = _seat_rows(c, sec, now.date(), st, end_min - st)
-            target = _pick_seat(rows, seat)
-            tp = _seat_public(target)
-            if not tp["free"]:
-                problems.append(f"{tp['seat']}번 좌석은 남은 시간에 이미 예약돼 있어.")
-            result["to_seat"] = tp["seat"]
         endpoint = "setMove"
-        payload = {"bSeqNo": bid, "seatNo": _int(target.get("SEATNO")) if target else "", "issueFrom": "10", "issueDetail": "mobile"}
         done_msg = "좌석을 옮겼어."
+        if not problems:
+            page, args, html_text = _my_list_form(c, bid, "moveForm")
+            if args is None or len(args) < 4:
+                problems.append("배정/예약 현황 화면에 이 예약의 좌석 이동 버튼이 없어. 지금은 옮길 수 없는 상태야.")
+            else:
+                # moveForm(b_SeqNo, USESTART, USEEXPIRE, SECTORNO) fills actFrm; moveMain() posts it to the move page
+                _set_by_id(page, "sectorNo", args[3])
+                _set_by_id(page, "USEEXPIRE", args[2])
+                _set_by_id(page, "USESTART", args[1])
+                _fill_area(page, html_text, bid)
+                _set_by_id(page, "b_SeqNo", args[0])
+                mv_html = c.page("mobile/mybooking/move", dict(page.form("actFrm").pairs()))
+                mv_page = _screen_page(mv_html)
+                mv_form = mv_page.form("moveFrm")
+                if mv_form is None or len(mv_form.named("seatNo")) != 1:
+                    raise RuntimeError("좌석 이동 화면에서 moveFrm을 찾지 못했어. 사이트 구조가 바뀌었을 수 있어.")
+                # Only free seats carry seatMoveDiv(floor, seatNo, sector, VNAME); taken ones are `seatPiece disable`.
+                choices = [a for a in _js_calls(mv_html, "seatMoveDiv") if len(a) >= 4 and a[1] and a[1] != "seatNo"]
+                raw = _s(seat)
+                pick = [a for a in choices if raw in (a[3], a[1])] or [a for a in choices if _norm(a[3]) == _norm(raw)]
+                if len(pick) != 1:
+                    taken = re.search(rf'seatPiece[^"]*disable[^>]*>\s*<a[^>]*>\s*{re.escape(raw)}\s*</a>', mv_html)
+                    problems.append(
+                        f"{raw}번 좌석은 지금 옮길 수 없어 (이미 쓰는 중)." if taken
+                        else f"'{raw}' 좌석을 좌석 이동 화면에서 찾지 못했어. 옮길 수 있는 좌석: "
+                        + (", ".join(a[3] for a in choices[:40]) or "없음")
+                    )
+                else:
+                    result["to_seat"] = pick[0][3]
+                    _set_by_id(mv_page, "seatNo", pick[0][1])  # seatMoveDiv() sets #seatNo; seatMove() sends moveFrm
+                    payload = dict(mv_form.pairs())
     if problems:
         result.update(ok=False, status="not_ready", problems=problems)
         return result

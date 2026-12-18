@@ -69,6 +69,9 @@ class PlanTest(unittest.TestCase):
         p = mock.patch.object(sugang, "sugang_search", side_effect=fake_search)
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(sugang_account, "_fetch_search_result", side_effect=fake_search_page)
+        p.start()
+        self.addCleanup(p.stop)
         guard = _sso_fakes.no_network_probe()
         guard.start()
         self.addCleanup(guard.stop)
@@ -211,12 +214,54 @@ class MajorTest(unittest.TestCase):
         self.assertNotIn("majors", r)
 
 
+def fake_search_page(form):
+    """A 강좌검색 result page (made-up courses) with the site's CC100 form shape."""
+    rows = [r for r in CATALOG if r["course_code"] == form.get("srchSbjtCd")]
+    items = "".join(
+        f'''<div class="course-info-item"><div class="left"><label class="cc-check-item round full">
+        <input type="radio" name="check" value="{i}" /><em></em>
+        <input type="hidden" name="openSchyy" value="{r['year']}" />
+        <input type="hidden" name="openShtmFg" value="{r['semester_code'][:10]}" />
+        <input type="hidden" name="openDetaShtmFg" value="{r['semester_code'][10:]}" />
+        <input type="hidden" name="sbjtNm" value="{r['title']}" />
+        <input type="hidden" name="sbjtCd" value="{r['course_code']}" />
+        <input type="hidden" name="ltNo" value="{r['section']}" />
+        <input type="hidden" name="ltTimeForTT" value="" />
+        <input type="hidden" name="sbjtSubhCd" value="000" />
+        <input type="hidden" name="lsnTmtablFormaSmryCtnt_hidden" /></label></div></div>'''
+        for i, r in enumerate(rows)
+    )
+    return (
+        '<form id="CC100" name="CC100" method="post" action="cc100.action">'
+        f'<input type="hidden" name="pageNo" value="{form.get("pageNo")}" /><input type="hidden" name="workType" />'
+        f'<input type="hidden" name="srchOpenSchyy" value="{form.get("srchOpenSchyy")}" />'
+        f'<input type="hidden" name="srchSbjtCd" value="{form.get("srchSbjtCd")}" />'
+        '<input type="text" id="hTotalSearch" name="hTotalSearch">'
+        f'<div class="course-info-list">{items}</div>'
+        '<input type="text" name="inputTextView" id="inputTextView" /><input type="hidden" name="inputText" id="inputText" />'
+        '</form>'
+    )
+
+
+def list_page(form_name, codes):
+    """A logged-in list page (장바구니, 수강신청내역, ...) with made-up rows."""
+    items = "".join(
+        f'<div class="course-info-item"><label><input type="checkbox" name="check" value="{i}" />'
+        f'<input type="hidden" name="sbjtCd" value="{c}" /><input type="hidden" name="ltNo" value="{s}" /></label></div>'
+        for i, (c, s) in enumerate(codes)
+    )
+    return (f'<form method="post" name="{form_name}" id="{form_name}"><input type="hidden" name="workType" />'
+            f'<div class="course-info-list">{items}</div></form>')
+
+
 class FakeClient:
     """Stands in for the logged-in site; records what would be sent."""
 
-    def __init__(self, answers=None, image=PNG):
+    def __init__(self, answers=None, image=PNG, retry=True):
         self.answers = list(answers or [])
+        self.retry = retry
         self.sent = []
+        self.raw = []
         self.image_bytes = image
         self.opened_new_session = True
         self.dropped = 0
@@ -228,21 +273,36 @@ class FakeClient:
         self.dropped += 1
 
     def call(self, fn):
-        return fn()
+        if not self.retry:
+            return fn()
+        try:
+            return fn()
+        except sugang_account.SessionExpired:
+            self.drop()
+        try:
+            return fn()
+        except sugang_account.SessionExpired:
+            self.drop()
+            sso.lost(sso.SUGANG.name, "새로 들어가도 세션이 바로 끊겼어")
 
-    def image(self):
+    def image(self, *, referer=""):
         return self.image_bytes
 
-    def json(self, path, form):
-        self.sent.append((path, dict(form)))
+    def _answer(self):
         ans = self.answers.pop(0)
         if isinstance(ans, Exception):
             raise ans
         return ans
 
-    def page(self, path, form=None):
-        self.sent.append((path, None))
-        return self.answers.pop(0)
+    def json(self, path, form, *, referer=""):
+        self.sent.append((path, dict(form)))
+        self.raw.append((path, list(form.items()) if isinstance(form, dict) else list(form), referer))
+        return self._answer()
+
+    def page(self, path, form=None, *, referer=""):
+        self.sent.append((path, None if form is None else dict(form)))
+        self.raw.append((path, None if form is None else list(form), referer))
+        return self._answer()
 
 
 class _TmpData(unittest.TestCase):
@@ -251,6 +311,9 @@ class _TmpData(unittest.TestCase):
         self._old = os.environ.get("SNU_DATA_DIR")
         os.environ["SNU_DATA_DIR"] = self._tmp.name
         p = mock.patch.object(sugang, "sugang_search", side_effect=fake_search)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(sugang_account, "_fetch_search_result", side_effect=fake_search_page)
         p.start()
         self.addCleanup(p.stop)
         guard = _sso_fakes.no_network_probe()
@@ -268,19 +331,26 @@ class _TmpData(unittest.TestCase):
 class ActTest(_TmpData):
     def test_preview_sends_nothing(self):
         boom = mock.Mock(side_effect=AssertionError("must not touch the account"))
-        for act in sugang_account.ACTIONS:
+        for act, spec in sugang_account.ACTIONS.items():
             r = sugang_account.sugang_act(act, "X100.001(001)", client=boom)
             self.assertEqual(r["status"], "preview")
             self.assertFalse(r["sent"])
-            self.assertEqual(r["would_send"]["form"]["sbjtCd"], "X100.001")
-            self.assertEqual(r["would_send"]["form"]["ltNo"], "001")
+            self.assertFalse(r["request_verified"])
+            self.assertEqual(r["verified_note"], sugang_account.UNVERIFIED_NOTE)
+            form = r["would_send"]["form"]
+            if spec["kind"] in ("add", "register"):
+                self.assertEqual((form["sbjtCd"], form["ltNo"]), ("X100.001", "001"))
+            else:
+                self.assertEqual(form["workType"], "D")
+                self.assertIn(spec["form"], r["would_send"]["built_from"])
         boom.assert_not_called()
         r = sugang_account.sugang_act("register", "X100.001(001)")
         self.assertEqual(r["would_send"]["form"]["inputText"], "<보안숫자>")
         self.assertTrue(r["would_send"]["url"].endswith("/sugang/ca/ca101InDelajax.action"))
-        r = sugang_account.sugang_act("cart_remove", "X100.001(001)")
-        self.assertFalse(r["request_verified"])
-        self.assertEqual(r["would_send"]["form"]["workType"], "D")
+        r = sugang_account.sugang_act("cart_add", "X100.001(001)")
+        self.assertEqual((r["would_send"]["form"]["check"], r["would_send"]["form"]["workType"]), ("0", "I"))
+        r = sugang_account.sugang_act("cancel", "X100.001(001)")
+        self.assertTrue(r["would_send"]["url"].endswith("/sugang/ca/ca110.action"))
         r = sugang_account.sugang_act("cart_add", "X100.003(001)")
         self.assertTrue(any("정원" in w for w in r["warnings"]))
 
@@ -325,12 +395,14 @@ class ActTest(_TmpData):
         self.assertEqual(r["status"], "done")
         self.assertEqual(c.sent[1][1]["repeat"], "C")
         self.assertTrue(c.sent[1][0].endswith("ca201InDelajax.action"))
-        c = FakeClient(answers=[{"RST": {"code": "ca999", "msg": "신청 기간이 아니야", "success": "N"}}])
+        listed = list_page("CA110", [("X100.001", "001")])
+        refused = listed + '<script>MessageBox.Alert("신청 기간이 아니야");</script>'
+        c = FakeClient(answers=[listed, refused])
         r = sugang_account.sugang_act("cancel", "X100.001(001)", execute=True, client=c)
         self.assertEqual((r["status"], r["ok"], r["message"]), ("refused", False, "신청 기간이 아니야"))
-        self.assertEqual(c.sent[0][1]["workType"], "D")
-        c = FakeClient(answers=[{"RST": {"code": "ca201", "msg": "중복 로그인", "success": "N"}}])
-        r = sugang_account.sugang_act("cancel", "X100.001(001)", execute=True, client=c)
+        self.assertEqual(c.sent[1], ("/sugang/ca/ca110.action", {"workType": "D", "check": "0", "sbjtCd": "X100.001", "ltNo": "001"}))
+        c = FakeClient(answers=[list_page("CA510", [("X100.001", "001")]), {"status": "dup"}])
+        r = sugang_account.sugang_act("cart_remove", "X100.001(001)", execute=True, client=c)
         self.assertEqual(r["status"], "taken_over")
         self.assertEqual(c.dropped, 1)
 
@@ -402,7 +474,7 @@ class MyListTest(_TmpData):
         self.assertNotIn("비어", r["note"])
 
     def test_page_without_a_list_is_not_an_empty_list(self):
-        c = FakeClient(answers=["<html><body>로그인이 필요합니다</body></html>"])
+        c = FakeClient(answers=["<html><body>로그인이 필요합니다</body></html>"], retry=False)
         with self.assertRaises(sugang_account.SessionExpired):
             sugang_account.sugang_my("cart", client=c)
 
@@ -520,7 +592,8 @@ class ToolsTest(unittest.TestCase):
             self.assertIn("error", resp)
 
     def test_mcp_preview_and_array_validation(self):
-        with mock.patch.object(sugang, "sugang_search", side_effect=fake_search):
+        with mock.patch.object(sugang, "sugang_search", side_effect=fake_search), \
+                mock.patch.object(sugang_account, "_fetch_search_result", side_effect=fake_search_page):
             resp = mcp_server.handle_jsonrpc_message(
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                  "params": {"name": "sugang_act", "arguments": {"action": "cart_add", "course": "X100.001(001)"}}},

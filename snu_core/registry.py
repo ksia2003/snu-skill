@@ -330,7 +330,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="library_seat_book",
         summary="열람실 좌석 예약 (기본은 미리 보기, 전체 모드)",
-        description="열람실 좌석 하나를 예약합니다. `sector`(구역 번호·이름), `seat`(좌석 번호, `library_seats_free`에서 확인), 시작 시각과 이용 시간(1~6시간)을 줍니다. 기본은 미리 보기로 좌석이 그 시간에 비어 있는지 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 예약합니다. 예약 뒤 30분 안에 열람실 키오스크에서 배정을 확인해야 하며, 안 하면 자동 반납되고 예약 부도로 쌓입니다(5회면 10일간 배정 불가). 이미 다른 예약이 있으면 사이트가 거절하고 그 예약 정보를 돌려줍니다.",
+        description="열람실 좌석 하나를 예약합니다. `sector`(구역 번호·이름), `seat`(좌석 번호, `library_seats_free`에서 확인), 시작 시각과 이용 시간(1~6시간)을 줍니다. 기본은 미리 보기로 좌석이 그 시간에 비어 있는지 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 예약합니다. 예약 뒤 30분 안에 열람실 키오스크에서 배정을 확인해야 하며, 안 하면 자동 반납되고 예약 부도로 쌓입니다(5회면 10일간 배정 불가). 이미 다른 예약이 있으면 사이트가 거절하고 그 예약 정보를 돌려줍니다. 장애인석과 동반자가 필요한 구역은 학교 화면이 온라인 예약을 막아서 `not_ready`로 돌려줍니다.",
         schema={
             "type": "object",
             "required": ["sector", "seat"],
@@ -354,7 +354,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="library_room_book",
         summary="그룹스터디룸·미디어 공간 예약 (기본은 미리 보기, 전체 모드)",
-        description="방 단위 공간(그룹스터디룸 등)을 날짜·시각·시간(30분~3시간)으로 예약합니다. 본인은 자동으로 들어가고, 최소 인원을 채울 동반 이용자를 `members`에 `{\"name\": \"이름\", \"student_id\": \"학번\"}`로 줍니다(학교가 이름·학번을 확인). 사용 용도 `purpose`(강의·과제·동아리활동·연구·취업·기타)가 필요하고, 연락처·이메일은 학교에 등록된 값을 그대로 씁니다(출력하지 않음, 바꾸려면 `phone`·`email`). 서약서 동의가 필요한 방이면 미리 보기에 서약 내용(`pledge`)을 돌려주니, 학생이 동의하면 `agree_pledge=true`로 부릅니다. 기본은 미리 보기로 빈 시간·인원·동반자 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 예약합니다. 연장은 안 되고, 시작 전에 `library_booking_act`로 취소할 수 있습니다.",
+        description="방 단위 공간(그룹스터디룸 등)을 날짜·시각·시간(30분~3시간)으로 예약합니다. 본인은 자동으로 들어가고, 최소 인원을 채울 동반 이용자를 `members`에 `{\"name\": \"이름\", \"student_id\": \"학번\"}`로 줍니다(학교가 이름·학번을 확인). 사용 용도 `purpose`(강의·과제·동아리활동·연구·취업, 또는 `기타: 내용`)가 필요하고, 연락처·이메일은 학교에 등록된 값을 그대로 씁니다(출력하지 않음, 바꾸려면 `phone`·`email`). 서약서 동의가 필요한 방이면 미리 보기에 서약 내용(`pledge`)을 돌려주니, 학생이 동의하면 `agree_pledge=true`로 부릅니다. 기본은 미리 보기로 빈 시간·인원·동반자 확인만 하고 아무것도 보내지 않습니다. `execute=true`면 실제로 예약합니다. 연장은 안 되고, 시작 전에 `library_booking_act`로 취소할 수 있습니다.",
         schema={
             "type": "object",
             "required": ["sector", "room", "start"],
@@ -364,7 +364,7 @@ TOOLS: list[ToolSpec] = [
                 "date": {"type": "string", "maxLength": 12, "default": "", "description": "YYYY-MM-DD, today, tomorrow, +2 (생략 시 오늘)"},
                 "start": {"type": "string", "maxLength": 8, "description": "시작 시각 HH:MM (30분 단위)"},
                 "hours": {"type": "number", "minimum": 0.5, "maximum": 3, "default": 2, "description": "이용 시간(시간, 0.5 단위)"},
-                "purpose": {"type": "string", "enum": list(library_seats.PURPOSES), "default": "과제"},
+                "purpose": {"type": "string", "maxLength": 110, "default": "과제", "description": "강의/과제/동아리활동/연구/취업 또는 '기타: 내용'"},
                 "members": {
                     "type": "array",
                     "maxItems": 30,
@@ -396,14 +396,14 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="library_booking_act",
         summary="내 좌석·스터디룸 예약 취소·반납·연장·좌석 이동 (기본은 미리 보기, 전체 모드)",
-        description="`library_my_bookings`의 예약 `id` 하나에 대해: `cancel`(사용 시작 전 예약 취소), `return`(사용 중인 좌석 반납), `extend`(사용 중인 열람실 좌석 연장, `hours`, 기본 1시간, 뒤 예약·운영 종료 시각까지), `move`(사용 중 같은 구역의 다른 빈 좌석 `seat`로 이동). 기본은 미리 보기로 상태와 가능 여부만 확인하고 아무것도 보내지 않습니다. `execute=true`면 실제로 보내고 바뀐 예약 상태를 다시 읽어 돌려줍니다.",
+        description="`library_my_bookings`의 예약 `id` 하나에 대해: `cancel`(사용 시작 전 예약 취소), `return`(사용 중인 좌석 반납), `extend`(사용 중인 열람실 좌석 연장, `hours`, 30분 단위 최대 3시간, 학교 연장 화면이 고를 수 있게 둔 시간만), `move`(사용 중 좌석을 학교 좌석 이동 화면이 고를 수 있게 보여 주는 좌석 `seat`로 이동). 기본은 미리 보기로 상태와 가능 여부만 확인하고 아무것도 보내지 않습니다. `execute=true`면 실제로 보내고 바뀐 예약 상태를 다시 읽어 돌려줍니다.",
         schema={
             "type": "object",
             "required": ["action", "id"],
             "properties": {
                 "action": {"type": "string", "enum": list(library_seats.ACTIONS)},
                 "id": {"type": "integer", "minimum": 1, "description": "예약 번호"},
-                "hours": {"type": "number", "minimum": 0.5, "maximum": 6, "description": "연장 시간 (extend)"},
+                "hours": {"type": "number", "minimum": 0.5, "maximum": 3, "description": "연장 시간 (extend, 30분 단위)"},
                 "seat": {"type": "string", "maxLength": 40, "default": "", "description": "옮길 좌석 번호 (move)"},
                 "execute": {"type": "boolean", "default": False, "description": "true면 실제로 보냄 (기본 false = 미리 보기)"},
             },
@@ -1369,7 +1369,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="sugang_act",
         summary="수강신청·취소, 예비수강신청, 장바구니·예비장바구니·관심강좌 담기/빼기 (기본은 미리 보기, 전체 모드)",
-        description="한 강좌(교과목번호와 분반)에 대해 수강신청 사이트 동작을 합니다: `interest_add`/`interest_remove`(관심강좌), `cart_add`/`cart_remove`(장바구니), `precart_add`/`precart_remove`(예비장바구니), `register`/`cancel`(수강신청·취소), `preregister`/`precancel`(예비수강신청·취소). 기본은 미리 보기로, 강좌를 수강편람에서 확인하고 보낼 요청을 보여 줄 뿐 아무것도 보내지 않습니다. `execute=true`면 실제로 보냅니다. `register`·`preregister`는 사이트 보안숫자가 필요해서, 처음 실행하면 보안숫자 그림(`security_code_image`, 그림 첨부)을 돌려주니 숫자를 읽어 `security_code`로 다시 부르세요(같은 세션 10분 안). 사이트가 재이수(재수강) 확인을 물으면 `status=needs_retake_confirmation`을 돌려주고, 학생이 동의하면 `confirm_retake=true`로 다시 부릅니다. 빼기·취소 요청 모양은 아직 실제 화면으로 확인하지 않은 추정(`request_verified=false`)입니다. 이 도구가 로그인하면 브라우저의 수강신청 사이트 세션은 로그아웃됩니다.",
+        description="한 강좌(교과목번호와 분반)에 대해 수강신청 사이트 동작을 합니다: `interest_add`/`interest_remove`(관심강좌), `cart_add`/`cart_remove`(장바구니), `precart_add`/`precart_remove`(예비장바구니), `register`/`cancel`(수강신청·취소), `preregister`/`precancel`(예비수강신청·취소). 기본은 미리 보기로, 강좌를 수강편람에서 확인하고 보낼 요청을 보여 줄 뿐 아무것도 보내지 않습니다. `execute=true`면 실제로 보냅니다. `register`·`preregister`는 사이트 보안숫자가 필요해서, 처음 실행하면 보안숫자 그림(`security_code_image`, 그림 첨부)을 돌려주니 숫자를 읽어 `security_code`로 다시 부르세요(같은 세션 10분 안). 사이트가 재이수(재수강) 확인을 물으면 `status=needs_retake_confirmation`을 돌려주고, 학생이 동의하면 `confirm_retake=true`로 다시 부릅니다. 모든 요청은 수강신청 사이트 화면의 폼과 스크립트가 만드는 그대로입니다(담기는 강좌검색 결과 폼, 빼기는 각 목록 화면 폼, 취소는 신청내역 화면 폼 제출 후 목록을 다시 읽어 확인). 아직 실제 전송으로 확인하지는 않아 `request_verified=false`입니다. 이 도구가 로그인하면 브라우저의 수강신청 사이트 세션은 로그아웃됩니다.",
         schema={
             "type": "object",
             "required": ["action", "course"],
@@ -1451,7 +1451,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="mysnu_cert_list",
         summary="지금 발급할 수 있는 전자증명서 종류·국문/영문·수수료·발급 부서·출력 옵션, 발급 제한 여부 (마이스누, 본인 모드)",
-        description="마이스누 전자증명서 발급 화면을 읽어 학생의 신분(학적)별로 지금 전자 발급할 수 있는 증명서(코드, 이름, 영문 가능 여부, 국문·영문 수수료, 발급 부서, 석차 표시 같은 출력 옵션, 등록금납부확인서 같은 증명서의 연도 선택지)를 돌려주고, 도서 장기 미반납·대여장학금 미납 같은 발급 제한이 있으면 `blocked_reasons`로 알려 줍니다. 영문 증명서 사용처 코드 목록도 줍니다. 읽기만 합니다.",
+        description="마이스누 전자증명서 발급 화면을 읽어 학생의 신분(학적)별로 지금 전자 발급할 수 있는 증명서(코드, 이름, 영문 가능 여부, 국문·영문 수수료, 발급 부서, 석차 표시 같은 출력 옵션, 등록금납부확인서 같은 증명서의 연도 선택지)를 돌려주고, 도서 장기 미반납·대여장학금 미납 같은 발급 제한이 있으면 `blocked_reasons`로 알려 줍니다. 영문 증명서 사용처 코드 목록도 참고로 주지만, 학생 신청 화면은 사용처를 묻지 않습니다. 읽기만 합니다.",
         schema={
             "type": "object",
             "properties": {"identity": {"type": "integer", "minimum": 0, "maximum": 9, "default": 0, "description": "신분 번호 (학적이 여럿일 때, 기본 0)"}},
@@ -1495,7 +1495,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="mysnu_cert_issue",
         summary="전자증명서 발급 신청 (무료, 국문·영문 부수, 기본은 미리 보기, 전체 모드)",
-        description="마이스누 전자증명서 발급 화면과 같은 순서(신청 목록 비우기 → 담기 → 신청)로 전자증명서를 신청합니다. `certs`는 `[{\"code\": \"03\", \"korean\": 1, \"english\": 0}]`처럼 `mysnu_cert_list`의 코드와 국문·영문 부수(각 0~5부)입니다. 영문이 있으면 사용처 `purpose`(목록의 코드)가 필요하고, 등록금납부확인서처럼 연도를 고르는 증명서는 `options`에 해당 `optVal` 값을 줍니다(없으면 선택지를 돌려줌). 석차 표시 같은 출력 옵션도 `options`로 넘길 수 있습니다. 교육비납입증명서(65)는 연말정산 기간에만 발급되고, 학교 화면의 안내문(학자금대출 납부분 공제 제외)을 학생이 확인해야 합니다: 미리 보기의 `needs_confirmation` 문구를 학생에게 보여 주고 확인한 id를 `confirmations`로 넘깁니다. 전자증명서는 무료이며, 수수료가 붙은 증명서는 신청하지 않습니다. 기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 신청한 뒤 발급 내역에서 새 항목을 확인합니다. 신청 뒤 `mysnu_cert_download`로 PDF를 받습니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 신청으로는 아직 확인하지 않았습니다(`request_verified=false`).",
+        description="마이스누 전자증명서 발급 화면과 같은 순서(신청 목록 비우기 → 담기 → 신청)로 전자증명서를 신청합니다. `certs`는 `[{\"code\": \"03\", \"korean\": 1, \"english\": 0}]`처럼 `mysnu_cert_list`의 코드와 국문·영문 부수(각 0~5부)입니다. 영문 부수는 학적에 영문 이름이 있어야 신청되고(학교 화면도 막음), 학생 신청에는 사용처를 보내지 않으며(`purpose`는 무시), 등록금납부확인서처럼 연도를 고르는 증명서는 `options`에 해당 `optVal` 값을 줍니다(없으면 선택지를 돌려줌). 석차 표시 같은 출력 옵션도 `options`로 넘길 수 있습니다. 교육비납입증명서(65)는 연말정산 기간에만 발급되고, 학교 화면의 안내문(학자금대출 납부분 공제 제외)을 학생이 확인해야 합니다: 미리 보기의 `needs_confirmation` 문구를 학생에게 보여 주고 확인한 id를 `confirmations`로 넘깁니다. 전자증명서는 무료이며, 수수료가 붙은 증명서는 신청하지 않습니다. 기본은 미리 보기로 아무것도 보내지 않고, `execute=true`면 실제로 신청한 뒤 발급 내역에서 새 항목을 확인합니다. 신청 뒤 `mysnu_cert_download`로 PDF를 받습니다. 요청 모양은 학교 화면 코드에서 읽은 것이고 실제 신청으로는 아직 확인하지 않았습니다(`request_verified=false`).",
         schema={
             "type": "object",
             "required": ["certs"],
@@ -1516,7 +1516,7 @@ TOOLS: list[ToolSpec] = [
                     },
                 },
                 "identity": {"type": "integer", "minimum": 0, "maximum": 9, "default": 0},
-                "purpose": {"type": "string", "enum": [""] + list(certificates.PURPOSES), "default": "", "description": "영문 증명서 사용처 코드"},
+                "purpose": {"type": "string", "enum": [""] + list(certificates.PURPOSES), "default": "", "description": "학생 신청에는 보내지 않음(학교 화면이 묻지 않음). 호환용으로만 받음"},
                 "options": {
                     "type": "object",
                     "maxProperties": 17,
@@ -1627,7 +1627,7 @@ TOOLS: list[ToolSpec] = [
                 "payer_name": {"type": "string", "maxLength": 100, "default": ""},
                 "applicant": {
                     "type": "object",
-                    "description": "신청자 연락처: 마이스누 기록이 비었거나 바뀌었을 때 (학교 화면 필수 칸)",
+                    "description": "학교 화면 필수 칸 확인용. 실제 신청에는 마이스누 기록의 연락처가 들어감(화면과 같음)",
                     "properties": {
                         "phone": {"type": "string", "maxLength": 30},
                         "mobile": {"type": "string", "maxLength": 30},
@@ -1884,7 +1884,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="mysnu_lecture_eval_submit",
         summary="강의평가·강의조교 평가 답하기(저장)·확정 (기본은 미리 보기, 전체 모드)",
-        description="과목 하나의 평가에 답합니다. `answers`는 {문항 key 또는 번호(예: \"2-1\"): 점수 0~5 또는 글}, 빈 객관식은 `default_score`(1~5)로 채울 수 있습니다. 모든 문항(서술형 포함)에 답해야 저장되며, 글은 1300자까지입니다. 정기(기말) 강의평가는 `confirm=true`면 저장 뒤 확정까지 합니다(확정하면 더는 못 고침). 기본은 미리 보기로 채운 답과 빠진 문항만 보여 주고 아무것도 보내지 않습니다. `execute=true`면 실제로 저장하고 상태를 다시 읽어 확인합니다.",
+        description="과목 하나의 평가에 답합니다. `answers`는 {문항 key 또는 번호(예: \"2-1\"): 점수 0~5 또는 글}, 빈 객관식은 `default_score`(1~5)로 채울 수 있습니다. 강의평가는 모든 문항(서술형 포함)에 답해야 저장되고(조교 평가의 서술형은 선택), 학교 화면처럼 바뀐 답만 보내며 바뀐 게 없으면 저장하지 않습니다(`unchanged`). 글은 1300자까지(글자 수는 학교 화면 기준, UTF-16)입니다. 정기(기말) 강의평가는 `confirm=true`면 저장 뒤 확정까지 합니다(확정하면 더는 못 고침). 기본은 미리 보기로 채운 답과 빠진 문항만 보여 주고 아무것도 보내지 않습니다. `execute=true`면 실제로 저장하고 상태를 다시 읽어 확인합니다.",
         schema={
             "type": "object",
             "required": ["course"],
@@ -1922,7 +1922,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="mysnu_survey_submit",
         summary="마이스누 강좌설문 응답 (기본은 미리 보기, 전체 모드)",
-        description="강좌설문에 답합니다. `answers`는 {문항번호: 보기번호 | [보기번호,...] | 글 | {\"choice\": 보기번호, \"other\": 기타 내용}}입니다. 필수 문항이 빠지면 보내지 않습니다. 한 번 내면 다시 낼 수 없습니다. 기본은 미리 보기, `execute=true`면 실제로 냅니다.",
+        description="강좌설문에 답합니다. `answers`는 {문항번호: 보기번호 | [보기번호,...] | 글 | {\"choice\": 보기번호, \"other\": 기타 내용}}입니다. 필수 문항이 빠지면 보내지 않습니다. 답하지 않은 서술형 문항도 학교 화면처럼 빈 글로 함께 보냅니다. 한 번 내면 다시 낼 수 없습니다. 기본은 미리 보기, `execute=true`면 실제로 냅니다.",
         schema={
             "type": "object",
             "required": ["survey", "answers"],
@@ -2808,7 +2808,7 @@ TOOLS += [
     ToolSpec(
         name="dorm_apply",
         summary="관악사·LnL 입주신청/취소 (기본 미리 보기)",
-        description="관악학생생활관(관악사) 또는 LnL 입주신청서를 채워 보냅니다. 동·호실 유형, 연락처, 보호자, 우선선발 유형, 장애·소득 정보, 혈액형, 비상연락처, 환불 계좌를 받습니다. 학교의 기간·자격·주소·성적 확인을 먼저 돌리고, 동 선택 서약과 맞춤형 복지 개인정보 동의는 학생이 직접 확인한 id를 confirmations로 넘겨야 보냅니다. 새 환불 계좌는 실제로 보낼 때만 학교 계좌 인증을 거치고, 계좌는 저장·출력하지 않습니다. action=cancel은 저장된 신청을 취소합니다. 기본은 미리 보기이고 execute=true일 때만 보냅니다." + _DORM_OUTING,
+        description="관악학생생활관(관악사) 또는 LnL 입주신청서를 채워 보냅니다. 동·호실 유형, 연락처, 보호자, 우선선발 유형, 장애·소득 정보, 혈액형, 비상연락처, 환불 계좌를 받습니다. 학교의 기간·자격·주소·성적 확인을 먼저 돌리고, 동 선택 서약은 학생이 직접 확인한 id를 confirmations로 넘겨야 보냅니다. 새 환불 계좌는 실제로 보낼 때만 학교 계좌 인증을 거치고, 계좌는 저장·출력하지 않습니다. action=cancel은 저장된 신청을 취소합니다. 기본은 미리 보기이고 execute=true일 때만 보냅니다." + _DORM_OUTING,
         schema={
             "type": "object",
             "properties": {
@@ -2840,12 +2840,11 @@ TOOLS += [
                     },
                 },
                 "priority": {"type": "string", "maxLength": 30,
-                             "description": "우선선발: handicap, merit_child, basic_livelihood, near_poverty, single_parent, multicultural, defector, child_breadwinner, welfare (대학원은 handicap, welfare만)"},
+                             "description": "우선선발: handicap, merit_child, basic_livelihood, near_poverty, single_parent, multicultural, defector, child_breadwinner (대학원은 handicap만)"},
                 "disability_type": {"type": "string", "maxLength": 40},
                 "disability_grade": {"type": "string", "maxLength": 40},
                 "disability_detail": {"type": "string", "maxLength": 200},
                 "wheelchair": {"type": "boolean", "default": False},
-                "parent_insurance_total": {"type": "integer", "minimum": 0, "maximum": 100000000, "description": "맞춤형 복지: 부모 건강보험료 합계(원)"},
                 "income_bracket": {"type": "string", "maxLength": 20},
                 "blood_type": {"type": "string", "maxLength": 10},
                 "note": {"type": "string", "maxLength": 500},
@@ -2867,7 +2866,7 @@ TOOLS += [
             address_detail=a.get("address_detail", ""), guardians=a.get("guardians"), priority=a.get("priority", ""),
             disability_type=a.get("disability_type", ""), disability_grade=a.get("disability_grade", ""),
             disability_detail=a.get("disability_detail", ""), wheelchair=a.get("wheelchair", False),
-            parent_insurance_total=a.get("parent_insurance_total"), income_bracket=a.get("income_bracket", ""),
+            income_bracket=a.get("income_bracket", ""),
             blood_type=a.get("blood_type", ""), note=a.get("note", ""), refund_bank=a.get("refund_bank", ""),
             refund_account=a.get("refund_account", ""), refund_change_reason=a.get("refund_change_reason", ""),
             refund_holder=a.get("refund_holder", ""), emergency_relation=a.get("emergency_relation", ""),
@@ -3066,7 +3065,7 @@ TOOLS += [
     ToolSpec(
         name="facility_book",
         summary="예약하샤 공간 예약 신청 (미리 보기 기본, execute로 신청)",
-        description="예약하샤 공간을 예약 신청합니다. `room`, `date`, `start`/`end`(HH:MM, 정시 단위), `purpose`(`facility_purposes` 코드), `title`, `content`를 주고 함께 쓰는 학내 구성원은 `companions`([{name, student_no}])로 줍니다. 각 사람은 사이트의 구성원 확인으로 먼저 확인합니다. 학외 인원은 `outside_people`로 줍니다. 신청 기간, 최소·최대 시간, 횟수 제한, 인원, 예약 제한 사용자 여부, 공문 첨부 필요 여부를 먼저 확인합니다. 신청자 연락처·이메일은 사이트에 등록된 값을 그대로 보내고 출력하지 않으며, `phone`/`email`로 바꿀 수 있습니다. 개인정보 수집·이용 동의(privacy), 이용 안내 확인(usage_guide), 주의사항 서약(rules_pledge), 유료 공간의 요금 동의(fee)는 학생 본인이 읽고 확인할 문장이라 미리 보기에 원문과 id로 돌려주고, 학생이 동의한 id만 `confirmations`로 받습니다. 승인이 필요한 공간은 담당자 승인을 기다린다고 알리고, 유료 공간은 신청까지만 하며 결제는 하지 않습니다. 첨부(공문 등, 최대 5개)는 신청이 된 뒤 올립니다. 기본은 미리 보기이고 `execute=true`일 때만 신청합니다.",
+        description="예약하샤 공간을 예약 신청합니다. `room`, `date`, `start`/`end`(HH:MM, 정시 단위), `purpose`(`facility_purposes` 코드), `title`, `content`를 주고 함께 쓰는 학내 구성원은 `companions`([{name, student_no}])로 줍니다. 각 사람은 사이트의 구성원 확인으로 먼저 확인합니다. 학외 인원은 `outside_people`로 줍니다. include_self=false면 함께 쓰는 교내 구성원이 한 명 이상 필요합니다. outside_people는 그 공간의 선택지(보통 1~N명) 안에서만 됩니다. 신청 기간, 최소·최대 시간, 횟수 제한, 인원, 예약 제한 사용자 여부, 공문 첨부 필요 여부를 먼저 확인합니다. 신청자 연락처·이메일은 사이트에 등록된 값을 그대로 보내고 출력하지 않으며, `phone`/`email`로 바꿀 수 있습니다. 개인정보 수집·이용 동의(privacy), 이용 안내 확인(usage_guide), 주의사항 서약(rules_pledge), 유료 공간의 요금 동의(fee)는 학생 본인이 읽고 확인할 문장이라 미리 보기에 원문과 id로 돌려주고, 학생이 동의한 id만 `confirmations`로 받습니다. 승인이 필요한 공간은 담당자 승인을 기다린다고 알리고, 유료 공간은 신청까지만 하며 결제는 하지 않습니다. 첨부(공문 등, 최대 5개)는 신청이 된 뒤 올립니다. 기본은 미리 보기이고 `execute=true`일 때만 신청합니다.",
         schema={
             "type": "object",
             "required": ["room", "date", "start", "end"],
@@ -3089,7 +3088,7 @@ TOOLS += [
                 },
                 "include_self": {"type": "boolean", "default": True, "description": "신청자 본인도 사용자 명단에 넣기"},
                 "outside_people": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 0},
-                "group_name": {"type": "string", "maxLength": 60, "default": "", "description": "단체 이름 (단체 예약일 때)"},
+                "group_name": {"type": "string", "maxLength": 60, "default": "", "description": "예약하샤에 등록된 내 단체의 이름이나 번호 (그 단체에 단체 자격 예약 권한이 있어야 해, facility_status의 groups 참고)"},
                 "phone": {"type": "string", "maxLength": 20, "default": "", "description": "등록된 번호 대신 쓸 연락처"},
                 "email": {"type": "string", "maxLength": 100, "default": "", "description": "등록된 주소 대신 쓸 이메일"},
                 "attachments": ATTACHMENTS_SCHEMA,
@@ -3184,7 +3183,7 @@ TOOLS += [
     ToolSpec(
         name="facility_repair_submit",
         summary="시설고장신고 접수 (사진 첨부, 미리 보기 기본, execute로 접수)",
-        description="시설고장신고를 냅니다. `building`(필수, `facility_repair_options` 코드), 선택으로 `floor`, `room`, `category`(고장 분류), `content`(필수, 어디가 어떻게 고장났는지), 방문 희망 `visit_date`/`visit_time`(10분 단위), 사진 `photos`(이미지, 각 1.5MB 이하, 최대 5개)를 줍니다. 연락처·이메일은 포털에 등록된 값을 쓰고 출력하지 않으며, `phone`/`email`로 바꿀 수 있습니다. 사이트가 허용하지 않는 기호는 빼고 보냅니다. 개인정보 수집·이용 동의(privacy, 필수)와 부재 시 출입 동의(absent_entry, 선택)는 학생이 읽고 확인할 문장이라 원문과 id로 돌려주고, 동의한 id만 `confirmations`로 받습니다. 기본은 미리 보기이고 `execute=true`일 때만 접수합니다.",
+        description="시설고장신고를 냅니다. `building`(필수, `facility_repair_options` 코드), 선택으로 `floor`, `room`, `category`(고장 분류), `content`(필수, 어디가 어떻게 고장났는지, 500바이트(한글 약 250자) 이내), 방문 희망 `visit_date`/`visit_time`(10분 단위), 사진 `photos`(이미지, 각 1.5MB 미만, 최대 5개)를 줍니다. 연락처·이메일은 포털에 등록된 값을 쓰고 출력하지 않으며, `phone`/`email`로 바꿀 수 있습니다(연락처 국번은 010·011·02·031만 됨). 사이트가 허용하지 않는 기호는 빼고 보냅니다. 개인정보 수집·이용 동의(privacy, 필수)와 부재 시 출입 동의(absent_entry, 선택)는 학생이 읽고 확인할 문장이라 원문과 id로 돌려주고, 동의한 id만 `confirmations`로 받습니다. 기본은 미리 보기이고 `execute=true`일 때만 접수합니다.",
         schema={
             "type": "object",
             "required": ["building", "content"],

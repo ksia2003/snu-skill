@@ -23,7 +23,7 @@ import base64
 import re
 from typing import Any
 
-from . import mysnu, security, sso
+from . import mysnu, security, shine_screens, sso
 from . import shine_forms as sf
 
 _s, _int, _date, _strip_html = mysnu._s, mysnu._int, mysnu._date, mysnu._strip_html
@@ -130,6 +130,8 @@ UNVERIFIED_NOTE = (
     "이 신청서는 SHINE 화면의 요청을 그대로 재현했지만 실제로 보내 본 적은 아직 없어. "
     "보낸 뒤 결과 확인이 실패하면 마이스누 화면에서 꼭 다시 확인해 줘."
 )
+REQUEST_UNVERIFIED_NOTE = "학교 화면 코드와 대조한 요청이지만 실제 전송으로는 아직 확인하지 않았어."
+REQUEST_VERIFIED_NOTE = "이 요청은 실제로 보내서 학교가 받아 준 것을 확인한 모양 그대로야."
 
 
 def _client(client: Any = None) -> Any:
@@ -350,6 +352,10 @@ class _Plan:
         self.attach_row: dict[str, Any] | None = None
         self.attach_keys: tuple[str, ...] = ("attachNo",)
         self.attach_name_key = ""
+        # Status screens set this key from findFileCtnt's fileCtnt after the file popup closes.
+        self.attach_ctnt_key = ""
+        # True only for an act whose exact request has been sent live and seen to work.
+        self.request_verified = False
         self.existing_attach = ""
         self.url = ""
         self.body: Any = None
@@ -453,8 +459,9 @@ def _plan_leave(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _
         if _s(row.get("tuitRetAplyYn")) == "Y":
             plan.warnings.append("이 휴학은 등록금 반환을 신청한 건이라, 서약대로라면 휴학 취소가 안 될 수 있어(학교가 거절할 수 있어).")
         phone = _phone(c, u, pgm, a.get("phone", ""))
+        # The screen edits the bound server row with setValue, which marks it rowStatus "update".
         row.update({"cnclAplyDt": sf.today(), "schregModCnclAplyResnFg": rc, "cnclResn": reason, "accpStFg": CANCELLED, "cnclYn": "Y",
-                    "handTelno": phone, "detaBussCd": "B0010", "tuitRetAplyYn": _s(row.get("tuitRetAplyYn")) or "N"})
+                    "handTelno": phone, "detaBussCd": "B0010", "tuitRetAplyYn": _s(row.get("tuitRetAplyYn")) or "N", "rowStatus": "update"})
         plan.summary = {"cancel": LEAVE_KINDS.get(_s(row.get("schregModFg")), _s(row.get("schregModFgNm")) or "휴학"),
                         "term": _term_label(row.get("schyy"), row.get("shtmFg")), "cancel_reason": reason, "phone": sf.mask_phone(phone)}
         plan.url = U + "sreg/modi/saveCeastAply.action"
@@ -643,22 +650,33 @@ def _plan_leave(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _
         plan.missing.append("phone: 연락받을 휴대폰 번호(학적에 등록된 번호가 없어)")
     _library_warning(c, pgm, plan)
 
+    # CeastAply.js never adds a row: it binds the findCeastAply row and sets values on it (setValue on a bound
+    # server row marks it rowStatus "update"). Only keys the screen's setValue calls and bound inputs write go
+    # in; values it shows with jQuery .val() alone (detaShtmFg, basic 휴학 counts) never reach the row.
     row.update(
         {
-            "schyy": schyy, "shtmFg": shtm, "detaShtmFg": deta, "schregModAplyDt": today, "schregModFg": kind, "strSchregModFg": kind,
-            "schregModResnFg": reason_code, "strSchregModResnFg": reason_code, "schregModResn": detail, "stdtrCounFg": country,
-            "regFg": enro, "ceastToSchyy": ret_year, "ceastToShtmFg": ret_shtm,
-            "basicHuhakCnt": _s(info.get("schregModBaseShtmCnt")), "basicBokhakSchyy": _s(info.get("ceastToSchyy")),
-            "basicBokhakShtmFg": _s(info.get("ceastToShtmFg")), "schregModPosbCnt": _s(info.get("schregModPosbCnt")),
+            "schregModAplyDt": today, "schyy": schyy, "shtmFg": shtm, "regFg": enro,
+            "schregModFg": kind, "strSchregModFg": kind,
             "strMaxShtmFg": max_shtm, "strDeptCd": u.get("posi_dept", ""), "strStuNo": u["user_no"],
+            "ceastToSchyy": ret_year, "ceastToShtmFg": ret_shtm,
             "accpStFg": APPLIED, "detaBussCd": "B0010", "handTelno": phone, "tuitRetAplyYn": refund_choice,
+            "rowStatus": "update",
         }
     )
+    if kind != "U030300045":  # 창업휴학: the reason select and text are disabled on the screen
+        row.update({"schregModResnFg": reason_code, "strSchregModResnFg": reason_code, "schregModResn": detail})
+    if country:
+        row["stdtrCounFg"] = country
     if kind == "U030300014":
         row.update({"enstDt": enst, "dcmiDt": dcmi, "milsvKndFg": milsv, "strMilsvKndFg": milsv, "orginlCfmFg": "C015900003"})
+    else:
+        row["strMilsvKndFg"] = ""
     if kind == "U030300046":
         row.update({"childNm": child_nm, "childBirthDt": child_bd, "strChildNm": child_nm, "strChildBirthDt": child_bd})
+        if posb_cnt is not None and base_cnt is not None and 0 < posb_cnt and posb_cnt >= base_cnt:  # the child-birth handler's setValue
+            row["schregModPosbCnt"] = _s(info.get("schregModPosbCnt"))
     plan.attach_row = row
+    plan.attach_ctnt_key = "attachNoNm"
     plan.summary = {
         "leave_type": kind_name,
         "term": _term_label(schyy, shtm),
@@ -703,15 +721,16 @@ def _window_term(wins: list[dict[str, Any]]) -> tuple[str, str]:
     return "", ""
 
 
-_RETURN_FORM_BLANKS = (
-    "accpStFgNm", "schregModResnFg", "strSchregModResnFg", "enstDt", "dcmiDt", "hmcmDt",
-    "attachNo", "attachNoNm", "cnclAplyDt", "schregModCnclAplyResnFg", "cnclResn",
-)
+# Keys the live-accepted 복학 request (2026-12) carried beyond ReshAply's dFrmSreg404 form: the screen writes
+# them with setValue when a reason or file is picked. Kept so the request stays exactly the one sent live.
+_RETURN_LIVE_EXTRAS = {"attachNo": "", "strSchregModResnFg": ""}
 
-_WITHDRAW_FORM_BLANKS = (
-    "accpStFgNm", "schregModResnFg", "schregModResn", "attachNo", "attachNoNm",
-    "cnclAplyDt", "schregModCnclAplyResnFg", "cnclResn",
-)
+
+def _with_edits(row: dict[str, Any], orig: dict[str, Any] | None) -> dict[str, Any]:
+    """A bound server row as the screen sends it: setValue marks it rowStatus "update" once a value changed."""
+    if orig is not None and "rowStatus" not in row and any(row.get(k) != orig.get(k) for k in set(row) | set(orig)):
+        return dict(row, rowStatus="update")
+    return row
 
 
 def _plan_return(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _Plan) -> None:
@@ -736,7 +755,8 @@ def _plan_return(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: 
         reason = _s(a.get("cancel_reason"))
         codes = sf.codes(c, "U0010", pgm)["U0010"]
         rc = sf.pick_code(codes, a.get("cancel_reason_type"), what="취소 사유 구분") if _s(a.get("cancel_reason_type")) else "U001000001"
-        row.update({"cnclAplyDt": sf.today(), "schregModCnclAplyResnFg": rc, "cnclResn": reason})
+        # ReshAply.js binds the server row and setValue()s these, which marks it rowStatus "update".
+        row.update({"cnclAplyDt": sf.today(), "schregModCnclAplyResnFg": rc, "cnclResn": reason, "rowStatus": "update"})
         plan.summary = {"cancel": _RETURN_NAMES.get(_s(row.get("schregModFg")), "복학"), "term": _term_label(schyy, shtm), "cancel_reason": reason}
         plan.url = U + "sreg/modi/saveReshAplyList.action"
         plan.body = {"MSV_SREG404": [row], "SNU": {"accpStFg": CANCELLED, "handTelno": phone}}
@@ -752,8 +772,10 @@ def _plan_return(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: 
     leave_codes = {r["code"] for r in codes["U0303"] if r["def1"] == "U032600002"}
     if cur not in leave_codes:
         plan.blockers.append("휴학 중인 학생만 복학(복귀) 신청을 할 수 있어.")
+    orig: dict[str, Any] | None = None
     if rows:
         row = dict(rows[0])
+        orig = dict(row)
         st = _s(row.get("accpStFg"))
         if st == APPLIED:
             plan.blockers.append("이번 학기 복학 신청이 이미 들어가 있어. 고치려면 action=cancel로 취소한 뒤 다시 신청해.")
@@ -763,16 +785,14 @@ def _plan_return(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: 
         p = sf.first_row(c.call(U + "sreg/modi/findCeastAplytPers.action", {"SNU": base}, pgm))
         if _s(p.get("aplyCnt")) == "Y":
             plan.blockers.append("이미 진행 중인 학적변동 신청이 있어서 복학을 신청할 수 없어.")
-        row = {
+        # ReshAply.js: addRow() on dFrmSreg404 (every enabled field, blank), then setValue()s these.
+        reg = _s(p.get("enroReg"))
+        row = shine_screens.blank_row("ReshAply", "dFrmSreg404", {
             "schyy": schyy, "shtmFg": shtm, "shtmFgNm": _s(term.get("shtmFgNm")), "schregModAplyDt": sf.today(),
             "posiDeptCd": _s(p.get("posiDeptCd")) or u.get("posi_dept", ""), "stuno": _s(p.get("stuno")) or u["user_no"],
-            "thtmShyr": _s(p.get("thtmShyr")), "regFg": _s(p.get("enroReg")), "rowStatus": "insert",
-        }
-        # SHINE's screen builds a new row from every field of its form (empty when unused); the server
-        # answers its "page not found" page when one of them is missing, so send the same blanks.
-        for k in _RETURN_FORM_BLANKS:
-            row.setdefault(k, "")
-        row["schregModFg"] = _return_kind(cur, row["regFg"])
+            "thtmShyr": _s(p.get("thtmShyr")), "schregModFg": _return_kind(cur, reg), "regFg": reg,
+            **_RETURN_LIVE_EXTRAS,
+        })
     kind = _s(row.get("schregModFg")) or _return_kind(cur, _s(row.get("regFg")))
     military = kind in ("U030300016", "U030300018")
     if military:
@@ -815,8 +835,12 @@ def _plan_return(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: 
     if military:
         plan.summary.update({k: _date(row.get(f)) for k, f in (("enlist_date", "enstDt"), ("discharge_date", "dcmiDt"), ("home_return_date", "hmcmDt")) if row.get(f)})
     plan.url = U + "sreg/modi/saveReshAplyList.action"
-    plan.body = {"MSV_SREG404": [row], "SNU": {"accpStFg": APPLIED, "handTelno": phone}}
+    # Built at send time so a file attached by run_plan counts as an edit of a bound draft row.
+    plan.body = lambda: {"MSV_SREG404": [_with_edits(row, orig)], "SNU": {"accpStFg": APPLIED, "handTelno": phone}}
     plan.verify = lambda c2: _verify_find_status(c2, U + "sreg/modi/findReshAply.action", base, pgm)
+    plan.attach_ctnt_key = "attachNoNm"
+    # The new-row request (blank draft, not military) is the one sent live on 2026-12-18 and accepted.
+    plan.request_verified = orig is None and not military
 
 
 # ---------------------------------------------------------------------------
@@ -838,7 +862,8 @@ def _plan_withdraw(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan
             plan.blockers.append("취소할 수 있는 자퇴 신청이 없어.")
             return
         reason = _s(a.get("cancel_reason"))
-        row.update({"cnclAplyDt": sf.today(), "schregModCnclAplyResnFg": "U001000001", "cnclResn": reason, "cnclYn": "Y"})
+        # QuitAply.js binds the server row and setValue()s these, which marks it rowStatus "update".
+        row.update({"cnclAplyDt": sf.today(), "schregModCnclAplyResnFg": "U001000001", "cnclResn": reason, "cnclYn": "Y", "rowStatus": "update"})
         plan.summary = {"cancel": "자퇴 신청", "term": _term_label(schyy, shtm), "cancel_reason": reason}
         plan.url = U + "sreg/modi/saveQuitAplyList.action"
         plan.body = {"MSV_SREG404": [row], "SNU": {"accpStFg": CANCELLED, "handTelno": phone}}
@@ -849,8 +874,10 @@ def _plan_withdraw(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan
     if _flag(c.call(U + "sreg/modi/findCeastAplyChk.action", {"SNU": dict(base, strDetaShtmFg=_s(term.get("detaShtmFg")))}, pgm), "isAplyPsb") != "true":
         plan.blockers.append("이미 진행 중인 학적변동 신청이 있어서 자퇴를 신청할 수 없어.")
     codes = sf.codes(c, "U0304|A0614", pgm)
+    orig: dict[str, Any] | None = None
     if rows:
         row = dict(rows[0])
+        orig = dict(row)
         st = _s(row.get("accpStFg"))
         if st:
             plan.blockers.append("이번 학기 자퇴 신청이 이미 있어." + (" 취소는 action=cancel." if st == APPLIED else ""))
@@ -862,14 +889,13 @@ def _plan_withdraw(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan
         info = sf.first_row(c.call(U + "common/base/findPopUniCommonPopStdInfoList.action", {"SNU": {"strStuno": u["user_no"], "dmndKey": key}}, pgm))
         if _s(info.get("schregFg")) != "U030200001":
             plan.blockers.append("재적 중인 학생만 자퇴를 신청할 수 있어.")
-        row = {
+        # QuitAply.js: addRow() on dFrmSreg404 (every enabled field, blank), then setValue()s these.
+        row = shine_screens.blank_row("QuitAply", "dFrmSreg404", {
             "schyy": schyy, "shtmFg": shtm, "shtmFgNm": _s(term.get("shtmFgNm")), "schregModFg": "U030300026", "schregModAplyDt": sf.today(),
             "posiDeptCd": _s(p.get("posiDeptCd")) or u.get("posi_dept", ""), "stuno": _s(p.get("stuno")) or u["user_no"],
-            "thtmShyr": _s(info.get("shyr")), "bacctNoYn": "N", "bankFg": _s(info.get("bankFg")), "bacctNo": _s(info.get("bacctNo")),
-            "depotrNm": _s(info.get("depotrNm")), "rowStatus": "insert",
-        }
-        for k in _WITHDRAW_FORM_BLANKS:  # same blanks as SHINE's form (see _RETURN_FORM_BLANKS)
-            row.setdefault(k, "")
+            "bacctNoYn": "N", "depotrNm": _s(info.get("depotrNm")), "bacctNo": _s(info.get("bacctNo")), "bankFg": _s(info.get("bankFg")),
+            "thtmShyr": _s(info.get("shyr")),
+        })
     reasons = [r for r in codes["U0304"] if r["up"] == "U030300026"]
     rc = sf.pick_code(reasons, a.get("reason"), what="자퇴 사유") if _s(a.get("reason")) else ""
     if not rc:
@@ -908,13 +934,28 @@ def _plan_withdraw(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan
         "phone": sf.mask_phone(phone),
     }
     plan.url = U + "sreg/modi/saveQuitAplyList.action"
-    plan.body = {"MSV_SREG404": [row], "SNU": {"accpStFg": APPLIED, "handTelno": phone}}
+    plan.body = lambda: {"MSV_SREG404": [_with_edits(row, orig)], "SNU": {"accpStFg": APPLIED, "handTelno": phone}}
+    plan.attach_ctnt_key = "attachNoNm"
     plan.verify = lambda c2: _verify_find_status(c2, U + "sreg/modi/findQuitAplyList.action", dict(base, strSchregModFg="U030300026"), pgm)
 
 
 # ---------------------------------------------------------------------------
 # 학적부 기재사항 정정 (SchregChgAply)
 # ---------------------------------------------------------------------------
+
+
+_RECORD_FIX_PERSON = (("StdKorNm", "korNm"), ("StdEngNm", "engNm"), ("StdChaNm", "chaNm"), ("ResNo", "resNo"), ("NatiFg", "natiFg"), ("GenFg", "genFg"))
+# Keys SchregChgAply.js copies (setValue) from the last request into a fresh addRow() row.
+_RECORD_FIX_COPY = (
+    "aplyDt", "stuno",
+    *("befchg" + x for x, _ in _RECORD_FIX_PERSON), *("aftchg" + x for x, _ in _RECORD_FIX_PERSON),
+    "chgResn", "accpStFg", "accpStFgNm", "schaffAccpDmndNo", "schregEntryChgAplySeq", "attachNoNm", "attachNo",
+    "progCorsFg", "passpoIssuFg",
+)
+
+
+def _record_fix_row_from(last: dict[str, Any]) -> dict[str, Any]:
+    return shine_screens.blank_row("SchregChgAply", "dFrmSreg111", {k: last.get(k) for k in _RECORD_FIX_COPY})
 
 
 def _plan_record_fix(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _Plan) -> None:
@@ -925,14 +966,17 @@ def _plan_record_fix(c: Any, u: dict[str, str], a: dict[str, Any], role: str, pl
     rows = sf.first_list(c.call(U + "sreg/mast/findSchregChgAplyChkList.action", {"SNU": {"strPgmCd": pgm}}, pgm))
     last = dict(rows[-1]) if rows else {}
     st = _s(last.get("accpStFg"))
+    # The screen's save merges its dFrmHurt200 row (findSchregBaseListWeb) under the form row:
+    # $.extend(hurt200Row, formRow). (Its setValue("rpstpersNo") runs before that row is bound, so it never lands.)
     contact = dict(base_row)
-    contact["rpstpersNo"] = u["user_no"]
     if plan.action == "cancel":
         if st != APPLIED:
             plan.blockers.append("취소할 수 있는 학적부 정정 신청이 없어.")
             return
+        # SchregChgAply.js: for an applied request it addRow()s and copies the listed keys of the last
+        # request into the new row; the cancel button sends that row to deleteSchregChgAply.
         params = dict(contact)
-        params.update(last)
+        params.update(_record_fix_row_from(last))
         plan.summary = {"cancel": "학적부 기재사항 정정 신청", "applied": _date(last.get("aplyDt"))}
         plan.url = U + "sreg/mast/deleteSchregChgAply.action"
         plan.body = {"DET_SREG111": params, "SNU": {"strProgCorsFg": _s(base_row.get("progCorsFg"))}}
@@ -944,13 +988,16 @@ def _plan_record_fix(c: Any, u: dict[str, str], a: dict[str, Any], role: str, pl
     if st == APPLIED:
         plan.blockers.append("이미 신청한 학적부 정정이 있어. 고치려면 action=cancel로 취소한 뒤 다시 신청해.")
         return
-    if last and not st:
-        row = last
+    if last and last.get("accpStFg") is None:
+        row = _record_fix_row_from(last)  # an unsent draft: the screen copies it into a new row
     else:
-        row = {"aplyDt": sf.today(), "stuno": u["user_no"], "schregEntryChgAplySeq": 1, "accpStFgNm": ""}
-        for suffix, key in (("StdKorNm", "korNm"), ("StdEngNm", "engNm"), ("StdChaNm", "chaNm"), ("ResNo", "resNo"), ("NatiFg", "natiFg"), ("GenFg", "genFg")):
-            row["befchg" + suffix] = base_row.get(key)
-            row["aftchg" + suffix] = base_row.get(key)
+        vals: dict[str, Any] = {"aplyDt": sf.today(), "stuno": u["user_no"]}
+        for suffix, key in _RECORD_FIX_PERSON:
+            vals["befchg" + suffix] = base_row.get(key)
+        for suffix, key in _RECORD_FIX_PERSON:
+            vals["aftchg" + suffix] = base_row.get(key)
+        vals.update({"accpStFgNm": "", "schregEntryChgAplySeq": 1})
+        row = shine_screens.blank_row("SchregChgAply", "dFrmSreg111", vals)
     codes = sf.codes(c, "C0102", pgm)
     changes: dict[str, str] = {}
     for arg, field in (("new_korean_name", "aftchgStdKorNm"), ("new_english_name", "aftchgStdEngNm"), ("new_hanja_name", "aftchgStdChaNm")):
@@ -992,6 +1039,7 @@ def _plan_record_fix(c: Any, u: dict[str, str], a: dict[str, Any], role: str, pl
             plan.consent_pgm = pgm
             plan.confirm += [{"id": i["id"], "text": i["text"], "required": i["required"], "optional": not i["required"]} for i in form["items"]]
     plan.attach_row = row
+    plan.attach_ctnt_key = "attachNoNm"
     plan.summary = {
         "current": {"korean_name": _s(row.get("befchgStdKorNm")), "english_name": _s(row.get("befchgStdEngNm")), "hanja_name": _s(row.get("befchgStdChaNm"))},
         "changes": changes,
@@ -1039,7 +1087,17 @@ def _plan_transfer(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan
                 "strAplyDeptCd": _s(h.get("aplyDeptCd")), "strParams": "Y"}
         row = sf.first_row(c.call(U + "sreg/chgs/findChgsubAplyBasiRegChkList.action", {"SNU": body}, pgm), "DET_SREG513")
         st, pst = _s(row.get("accpStFg")), _s(row.get("posiAccpStFg"))
-        if not row or st == IN_PROGRESS or "U001600002" in (st, pst) or "U001600001" in (st, pst):
+        # ChgsubAply's 취소 button: on for 신청; off for 진행중; otherwise off when both sides are U001600002,
+        # or (unless the row is at the 학과장 level, U001500002) when either side is U001600001.
+        if st == APPLIED:
+            can_cancel = True
+        elif not row or st == IN_PROGRESS or (st == pst == "U001600002"):
+            can_cancel = False
+        elif _s(row.get("accpStRoleLvlFg")) == "U001500002":
+            can_cancel = True
+        else:
+            can_cancel = "U001600001" not in (st, pst)
+        if not can_cancel:
             plan.blockers.append("이 전과 신청은 이미 심사 단계라 여기서 취소할 수 없어.")
             return
         row = dict(row, rowStatus="delete")
@@ -1086,14 +1144,17 @@ def _plan_transfer(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan
     if not phone:
         plan.missing.append("phone: 연락받을 휴대폰 번호")
     plan.confirm += _confirm_items([TRANSFER_NOTICE])
-    row = {
-        "aplySchyy": schyy, "aplyShtmFg": shtm, "aplyShtmFgNm": _s(t.get("strShtmFgNm") or t.get("shtmFgNm")), "aplyDt": sf.today(),
+    # ChgsubAply: addRow() on dFrmSreg513 (univCd, departmentCd, majorCd, aplyDayngtFg), then these setValue()s;
+    # majorCd/majorNm only when the window names a major; aplyDayngtFg comes from the 주야 select.
+    vals: dict[str, Any] = {
+        "aplySchyy": schyy, "aplyShtmFgNm": _s(t.get("strShtmFgNm") or t.get("shtmFgNm")), "aplyShtmFg": shtm, "aplyDt": sf.today(),
         "strChgsCheck": "true", "strStuno": u["user_no"], "strSchyy": schyy, "strShtmFg": shtm, "strPosiDeptCd": u.get("posi_dept", ""),
         "univCd": univ, "departmentCd": dept, "univNm": _s(w.get("strUnivsKorNm")), "departmentNm": _s(w.get("strDepartmentKorNm")),
-        "majorNm": _s(w.get("strMajorKorNm")), "aplyDayngtFg": day_night, "rowStatus": "insert",
     }
     if major:
-        row["majorCd"] = major
+        vals.update({"majorCd": major, "majorNm": _s(w.get("strMajorKorNm"))})
+    vals["aplyDayngtFg"] = day_night
+    row = shine_screens.blank_row("ChgsubAply", "dFrmSreg513", vals)
     title, fr, to = sf.split_period(_s(w.get("aplyCtnt")))
     plan.summary = {
         "target": _window_target_text({k: w.get(k) for k in ("strUnivsKorNm", "strDepartmentKorNm", "strMajorKorNm")}) or title,
@@ -1245,6 +1306,15 @@ _PLANNERS = {
 }
 
 
+def _file_ctnt(c: Any, attc_no: str, pgm: str) -> str:
+    """What the screens' file popup writes into attachNoNm (SnuCommonController.findFileCtnt → fileCtnt)."""
+    if not attc_no:
+        return ""
+    # The screen puts attcFileNo in the URL (findFileCtnt.action?attcFileNo=...); the body copy is harmless.
+    return _s(sf.first_row(c.call(sf.COM + "sstm/attc/findFileCtnt.action", {"SNU": {"attcFileNo": attc_no}}, pgm,
+                                  query={"attcFileNo": attc_no}), "GRD_SSTM040").get("fileCtnt"))
+
+
 def run_plan(
     c: Any,
     plan: _Plan,
@@ -1272,6 +1342,9 @@ def run_plan(
         "action": plan.action,
         "label": label,
         "summary": plan.summary,
+        # Whether this exact request shape has been sent live and accepted (not the post-send check `verified`).
+        "request_verified": plan.request_verified,
+        "request_note": REQUEST_VERIFIED_NOTE if plan.request_verified else REQUEST_UNVERIFIED_NOTE,
     }
     if plan.warnings:
         out["warnings"] = plan.warnings
@@ -1299,7 +1372,8 @@ def run_plan(
             msg += " 학생 본인이 확인해야 하는 항목이 있어: 학생이 직접 읽고 확인한 항목의 id만 confirmations로 넘겨."
         msg += " \ue000execute=true\ue001로 부르면 실제로 보내."
         out["message"] = msg
-        out["note"] = UNVERIFIED_NOTE
+        if not plan.request_verified:
+            out["note"] = UNVERIFIED_NOTE
         return out
     if lacking:
         out.update(
@@ -1318,10 +1392,14 @@ def run_plan(
             plan.attach_row[k] = group
         if plan.attach_name_key and names:
             plan.attach_row[plan.attach_name_key] = names[0]
+        if plan.attach_ctnt_key:
+            plan.attach_row[plan.attach_ctnt_key] = _file_ctnt(c, group, plan.pgm) or (names[0] if names else "")
         out["attachments"] = names
     elif attach_no and plan.attach_row is not None:
         for k in plan.attach_keys:
             plan.attach_row[k] = attach_no
+        if plan.attach_ctnt_key:
+            plan.attach_row[plan.attach_ctnt_key] = _file_ctnt(c, attach_no, plan.pgm)
     body = plan.body() if callable(plan.body) else plan.body
     resp = c.call(plan.url, body, plan.pgm)
     out["executed"] = True

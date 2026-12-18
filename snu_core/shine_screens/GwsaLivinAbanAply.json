@@ -1,0 +1,50 @@
+{
+ "screen": "/shine/aff/dorm/glpm/GwsaLivinAbanAply.html",
+ "containers": {
+  "resultMain": [
+   [
+    "dormJoinStdFg",
+    ""
+   ],
+   [
+    "leavdormResn",
+    ""
+   ],
+   [
+    "bankFg",
+    ""
+   ],
+   [
+    "bacctNo",
+    ""
+   ],
+   [
+    "depotrNm",
+    ""
+   ],
+   [
+    "chgResn",
+    ""
+   ]
+  ],
+  "bankInfo": [
+   [
+    "bankFg",
+    ""
+   ],
+   [
+    "bacctNo",
+    ""
+   ],
+   [
+    "depotrNm",
+    ""
+   ],
+   [
+    "chgResn",
+    ""
+   ]
+  ]
+ },
+ "disabled": {}
+}

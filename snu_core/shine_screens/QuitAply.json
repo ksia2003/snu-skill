@@ -1,0 +1,78 @@
+{
+ "screen": "/shine/uni/sreg/modi/QuitAply.html",
+ "containers": {
+  "dFrmSreg404": [
+   [
+    "thtmShyr",
+    ""
+   ],
+   [
+    "accpStFgNm",
+    ""
+   ],
+   [
+    "schyy",
+    ""
+   ],
+   [
+    "shtmFgNm",
+    ""
+   ],
+   [
+    "schregModAplyDt",
+    ""
+   ],
+   [
+    "schregModFg",
+    ""
+   ],
+   [
+    "schregModResnFg",
+    ""
+   ],
+   [
+    "schregModResn",
+    ""
+   ],
+   [
+    "attachNoNm",
+    ""
+   ],
+   [
+    "bankFg",
+    ""
+   ],
+   [
+    "bacctNo",
+    ""
+   ],
+   [
+    "depotrNm",
+    ""
+   ],
+   [
+    "cnclAplyDt",
+    ""
+   ],
+   [
+    "schregModCnclAplyResnFg",
+    ""
+   ],
+   [
+    "cnclResn",
+    ""
+   ]
+  ],
+  "dFrmHurt200": [
+   [
+    "handTelno",
+    ""
+   ]
+  ]
+ },
+ "disabled": {
+  "dFrmSreg404": [
+   "schregModFg"
+  ]
+ }
+}

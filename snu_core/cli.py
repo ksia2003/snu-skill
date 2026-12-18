@@ -957,7 +957,6 @@ def _add_dorm_parser(top) -> None:
         s.add_argument(f"--{opt}", default="")
     s.add_argument("--guardian", action="append", default=[],
                    help="보호자: 관계,이름,우편번호,주소,상세주소,전화,휴대전화 (두 번: 부, 모)")
-    s.add_argument("--parent-insurance-total", type=int, default=None)
     s.add_argument("--wheelchair", action="store_true")
     s.add_argument("--next-term-researcher", action="store_true")
     s.add_argument("--integrated-phd", action="store_true")
@@ -973,7 +972,7 @@ def _add_dorm_parser(top) -> None:
         program=a.program, action="cancel" if a.cancel else "apply", building=a.building, phone=a.phone, email=a.email,
         zip_code=a.zip_code, address=a.address, address_detail=a.address_detail, guardians=guardians(a), priority=a.priority,
         disability_type=a.disability_type, disability_grade=a.disability_grade, disability_detail=a.disability_detail,
-        wheelchair=a.wheelchair, parent_insurance_total=a.parent_insurance_total, income_bracket=a.income_bracket,
+        wheelchair=a.wheelchair, income_bracket=a.income_bracket,
         blood_type=a.blood_type, note=a.note, refund_bank=a.refund_bank, refund_account=a.refund_account,
         refund_change_reason=a.refund_change_reason, refund_holder=a.refund_holder, emergency_relation=a.emergency_relation,
         emergency_name=a.emergency_name, emergency_phone=a.emergency_phone, next_term_researcher=a.next_term_researcher,
@@ -2012,7 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_rb.add_argument("--date", default="")
     s_rb.add_argument("--start", required=True)
     s_rb.add_argument("--hours", type=float, default=2)
-    s_rb.add_argument("--purpose", default="과제", choices=list(library_seats.PURPOSES))
+    s_rb.add_argument("--purpose", default="과제", help="강의/과제/동아리활동/연구/취업 또는 '기타: 내용'")
     s_rb.add_argument("--member", action="append", default=[], help="동반 이용자 '이름:학번' (여러 번)")
     s_rb.add_argument("--phone", default="")
     s_rb.add_argument("--email", default="")
@@ -3396,7 +3395,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_ci.add_argument("certs", nargs="+", help="코드[:국문부수[:영문부수]], 예: 03 또는 22:1:1")
     sp_ci.add_argument("--identity", type=int, default=0)
-    sp_ci.add_argument("--purpose", default="", choices=[""] + list(certificates.PURPOSES), help="영문 증명서 사용처 코드")
+    sp_ci.add_argument("--purpose", default="", choices=[""] + list(certificates.PURPOSES), help="무시됨: 학생 신청 화면은 사용처를 묻지 않음 (호환용)")
     sp_ci.add_argument("--opt", action="append", default=[], help="학교 화면 옵션, 예: optVal4=2025 (여러 번)")
     sp_ci.add_argument("--confirm", action="append", default=[], help="학생이 직접 확인한 안내 id (예: paid_doc_notice)")
     sp_ci.add_argument("--execute", action="store_true", help="실제로 신청 (없으면 미리 보기)")

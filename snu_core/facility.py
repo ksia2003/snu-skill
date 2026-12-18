@@ -493,6 +493,24 @@ REJECT_REASONS = {
     "A7_1": "그 시간에 수업이 있어",
     "A8": "예약이 제한된 사용자야",
 }
+# every `fn_ajax` call of the student pages appends these (no `.tab-pane.active` there -> 'adm')
+PGM_IDS = {"INPT_PGM_ID": "adm", "MOD_PGM_ID": "adm"}
+# the booking form's own fields (every id'd input/select/textarea in #bodyContentArea-RESV of resv.do, in page
+# order), read by its 예약신청하기 handler; text as typed, dates digits only, selects '' at the placeholder,
+# checkboxes Y/N
+BOOK_FORM_FIELDS = (
+    "ACCP_RECA_RESN", "DRWUPR_PERS_NO", "APLYT_STTS_FG", "POSI_BREU_CD", "POSI_DEPT_CD", "RESER_INST_CLSF_CD",
+    "SPACE_CD", "APLY_GRP_NO", "APLYT_NM", "POSI_NMS", "APLYT_CNTINFO", "APLYT_EMAIL", "ROOM_NM",
+    "RESER_APLY_TYPE_CD", "SPACE_RESER_GRP_NM", "SPACE_RESER_USE_DT", "SPACE_RESER_FR_T", "SPACE_RESER_FR_M",
+    "SPACE_RESER_TO_T", "SPACE_RESER_TO_M", "SPACE_RESER_TTL", "SPACE_RESER_CTNT", "SPACE_FILE_GRP_NO",
+    "SPACE_FILE_FG", "USE_OUTSID_RCNT", "PERS_INFO_UTILIZ_CONSNT_YN", "ATTNT_CTNT_CONSNT_YN", "INUS_CONSNT_YN",
+    "AMT_AGREE_YN",
+)
+# fn_getUserParam's keys, merged into the save body after the form fields
+USER_PARAM_KEYS = (
+    "S_PERS_NO", "STORG_PERS_GRP_GBN", "STORG_BIZTP_FG", "STORG_PERS_NO", "STORG_POSI_BREU", "STORG_POSI_DEPT",
+    "STORG_GRP_NO", "STORG_GRP_NM", "spaceBiztpFg", "posiBreuCd",
+)
 LECTURE_ROOM_CLSF = "RC01000001"
 STAGE_67_CLSF = "RC04000004"
 CONSENT_ITEMS = (
@@ -510,6 +528,7 @@ class Ssims:
         self.c = client or SiteClient(SSIMS)
         self._ident: dict[str, Any] | None = None
         self._rooms: list[dict[str, Any]] | None = None
+        self.group: dict[str, Any] | None = None  # booking as one of the student's groups
 
     # identity -----------------------------------------------------------------
     def identity(self) -> dict[str, Any]:
@@ -555,12 +574,17 @@ class Ssims:
         return self._ident
 
     def params(self, *, camp: bool = True, group_no: str = "") -> dict[str, Any]:
+        """The page's `fn_getUserParam` keys (its sessionStorage). A booking as a group (`self.group`, chosen
+        like the site's right-hand panel) sends G, the group's number and name and an empty identity code,
+        exactly as `fn_setResvBasiBiztpFg` stores them."""
         ident = self.identity()
         p = dict(ident["params"])
-        if group_no:
-            p.update(STORG_PERS_GRP_GBN="G", STORG_GRP_NO=group_no, STORG_BIZTP_FG="CM10000002", spaceBiztpFg="CM10000002")
+        grp = self.group or ({"group_no": group_no, "name": ""} if group_no else None)
+        if grp:
+            p.update(STORG_PERS_GRP_GBN="G", STORG_BIZTP_FG="", STORG_GRP_NO=grp["group_no"],
+                     STORG_GRP_NM=grp.get("name", ""), spaceBiztpFg="")
         if camp:
-            p.update(CAMPUS, LMT_PSN_NO=group_no or ident["persno"])
+            p.update(CAMPUS, LMT_PSN_NO=(grp or {}).get("group_no") or ident["persno"])
         return p
 
     # rooms ----------------------------------------------------------------------
@@ -634,6 +658,20 @@ class Ssims:
             "spaceBiztpFg": self.identity()["params"]["spaceBiztpFg"], "RM_BREU_CD": keys["RM_BREU_CD"],
             "STORG_GRP_NO": "", "FILE_11": "CM06000001", "S_FR_DT": day.strftime("%Y%m%d"), "S_TO_DT": end.strftime("%Y%m%d"),
         }
+
+    def room_dtl(self, keys: dict[str, str], day: dt.date) -> dict[str, Any]:
+        """The booking page's own first read (`/resvuser/detail/getRmDtl`, its `Dtlmap`), sent with the page's
+        parameters: the room's full name (ROOM_NM), its managing office and the participant-count options."""
+        p: dict[str, Any] = {
+            "RESER_BASI_CD": keys["RESER_BASI_CD"], "SPACE_CD": keys["SPACE_CD"], "BUSS_BASI_SEQ": keys["BUSS_BASI_SEQ"],
+            "SPACE_RESER_NO": "", "reserUseDt": day.strftime("%Y%m%d"), "SPACE_RESER_USE_DT": day.isoformat(),
+            "P_com_rv16_01": "RV16000001", "P_com_rv16_03": "RV16000003", "P_com_rv15_00": "RV15000001", "FILE_11": "CM06000001",
+        }
+        p.update(self.params(camp=False))
+        p.update(PGM_IDS)
+        r = self.c.json("/resvuser/detail/getRmDtl.do", p)
+        dtl = r.get("dtlMap") if isinstance(r, dict) and isinstance(r.get("dtlMap"), dict) else {}
+        return {"dtl": dtl, "outside_options": [o["value"] for o in _options((r or {}).get("rComboStr"))]}
 
     def purposes(self) -> list[dict[str, str]]:
         r = self.c.json("/comboMake/getCmCdCombo.do", {"flag": "false", "up_cd": "RV14"})
@@ -1059,6 +1097,8 @@ def _page_private(page: str) -> dict[str, str]:
         "phone": grab(r"\$\('#APLYT_CNTINFO'\)\.val\(\s*NEW_FLAG\s*\?\s*'([^']*)'"),
         "email": grab(r"\$\('#APLYT_EMAIL'\)\.val\(\s*NEW_FLAG\s*\?\s*'([^']*)'"),
         "self_name": grab(r"PERS_NM\"\]'\)\.val\(\s*LANGUAGE_EN_FLAG\s*\?\s*'[^']*'\s*:\s*'([^']*)'"),
+        # the first user row the page fills with the applicant (`input[name="PERS_NO"]').val('…')`)
+        "self_no": grab(r"CHK_NEW\"\]'\)\.val\(\s*'Y'\s*\);[^;]{0,400}?;\s*[^;]{0,200}?PERS_NO\"\]'\)\.val\(\s*'([^'*]+)'\s*\)"),
     }
     if not out["self_name"]:
         out["self_name"] = out["name"]
@@ -1094,14 +1134,26 @@ def _mask_no(no: str) -> str:
     return no[:4] + "*" * max(0, len(no) - 4) if len(no) > 4 else "*" * len(no)
 
 
+def _person_check_params(key: dict[str, str], name: str, no: str, chk_new: str) -> dict[str, Any]:
+    """The row's 인증 button: every input of the user row (CHK_NEW, PERS_NM, PERS_NO; the phone and department
+    columns are commented out of the page) RSA-encrypted with value + `fn_getTimestamp()` (YYYYMMDDhhmmss, taken
+    per field), the plain name/number as A_PERS_NM / A_PERS_NO right after their field, then fn_ajax's ids."""
+    enc = lambda v: rsa_encrypt_hex(v + _ts(), key["n"], key["e"])  # noqa: E731
+    p: dict[str, Any] = {"CHK_NEW": enc(chk_new), "PERS_NM": enc(name), "A_PERS_NM": name, "PERS_NO": enc(no), "A_PERS_NO": no}
+    p.update(PGM_IDS)
+    return p
+
+
 def _check_person(s: Ssims, key: dict[str, str], name: str, no: str, chk_new: str) -> tuple[bool, str]:
-    ts = _ts()
-    enc = lambda v: rsa_encrypt_hex(v + ts, key["n"], key["e"])  # noqa: E731
-    r = s.c.json("/resvuser/resv/isExistPers.do", {
-        "CHK_NEW": enc(chk_new), "PERS_NM": enc(name), "PERS_NO": enc(no), "A_PERS_NM": name, "A_PERS_NO": no,
-    })
+    r = s.c.json("/resvuser/resv/isExistPers.do", _person_check_params(key, name, no, chk_new))
     ok = bool(r.get("isExistPers")) and bool(_s(r.get("encrypStr")))
     return ok, _s(r.get("encrypStr")) if ok else ""
+
+
+def _phone_dashed(digits: str) -> str:
+    """The applicant phone as the form holds it (placeholder 010-0000-0000, pattern ddd-ddd(d)-dddd)."""
+    m = re.fullmatch(r"(01\d)(\d{3,4})(\d{4})", digits) or re.fullmatch(r"(0\d{1,2})(\d{3,4})(\d{4})", digits)
+    return "-".join(m.groups()) if m else digits
 
 
 def _file_name_36(name: str) -> str:
@@ -1111,6 +1163,62 @@ def _file_name_36(name: str) -> str:
     if not dot or len(ext) > 8:
         return name[:36]
     return stem[: 35 - len(ext)] + "." + ext
+
+
+def _js_json(v: Any) -> str:
+    """`JSON.stringify` output: no spaces, non-ASCII kept."""
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+
+
+def _book_body(
+    s: Ssims, priv: dict[str, str], b: dict[str, Any], keys: dict[str, str], dtl: dict[str, Any], *,
+    day: dt.date, fr: tuple[str, str], to: tuple[str, str], self_no: str, phone: str, email: str, room_nm: str,
+    purpose_code: str, title: str, content: str, outside: str, flags: dict[str, str],
+    people_rows: list[dict[str, str]], keys_list: list[str],
+) -> dict[str, Any]:
+    """The body resv.do's 예약신청하기 handler posts to `/resvuser/resv/insert.do`, key by key in its order:
+    the form's id'd fields, the dates/times it derives, CRUD_GBN, `fn_getUserParam`, the encrypted writer
+    number, the room keys from `Dtlmap`, the user list, the approval/payment states from `Basimap`, then
+    `fn_ajax`'s INPT_PGM_ID/MOD_PGM_ID."""
+    up = s.params(camp=False)
+    grp = s.group or {}
+    ymd = day.strftime("%Y%m%d")
+    form: dict[str, Any] = {
+        "ACCP_RECA_RESN": "", "DRWUPR_PERS_NO": up["S_PERS_NO"], "APLYT_STTS_FG": up["STORG_BIZTP_FG"],
+        "POSI_BREU_CD": up["STORG_POSI_BREU"], "POSI_DEPT_CD": up["STORG_POSI_DEPT"], "RESER_INST_CLSF_CD": "",
+        "SPACE_CD": _s(dtl.get("SPACE_CD")) or keys["SPACE_CD"], "APLY_GRP_NO": grp.get("group_no", ""),
+        "APLYT_NM": priv["name"], "POSI_NMS": priv["dept"], "APLYT_CNTINFO": phone, "APLYT_EMAIL": email,
+        "ROOM_NM": room_nm, "RESER_APLY_TYPE_CD": purpose_code, "SPACE_RESER_GRP_NM": grp.get("name", ""),
+        "SPACE_RESER_USE_DT": ymd, "SPACE_RESER_FR_T": fr[0], "SPACE_RESER_FR_M": fr[1],
+        "SPACE_RESER_TO_T": to[0], "SPACE_RESER_TO_M": to[1], "SPACE_RESER_TTL": title, "SPACE_RESER_CTNT": content,
+        "SPACE_FILE_GRP_NO": _s(dtl.get("UR_SPACE_FILE_GRP_NO")), "SPACE_FILE_FG": "CM06000003",
+        "USE_OUTSID_RCNT": outside,
+        "PERS_INFO_UTILIZ_CONSNT_YN": flags.get("PERS_INFO_UTILIZ_CONSNT_YN", "N"),
+        "ATTNT_CTNT_CONSNT_YN": flags.get("ATTNT_CTNT_CONSNT_YN", "N"),
+        "INUS_CONSNT_YN": flags.get("INUS_CONSNT_YN", "N"), "AMT_AGREE_YN": flags.get("AMT_AGREE_YN", "N"),
+    }
+    assert tuple(form) == BOOK_FORM_FIELDS
+    p = dict(form)
+    p.update(SPACE_RESER_USE_FR_DT=ymd, SPACE_RESER_USE_TO_DT=ymd, SPACE_RESER_FR_TM=fr[0] + fr[1],
+             SPACE_RESER_TO_TM=to[0] + to[1], CRUD_GBN="INSERT")
+    p.update({k: up[k] for k in USER_PARAM_KEYS})
+    p["DRWUPR_PERS_NO"] = rsa_encrypt_hex(up["S_PERS_NO"] + _ts(), priv["n"], priv["e"])
+    exps = _s(b.get("RESER_EXPS_OCCR_YN"))
+    p.update(
+        SPACE_RESER_NO="", RESER_BASI_CD=_s(dtl.get("RESER_BASI_CD")) or keys["RESER_BASI_CD"],
+        BUSS_BASI_SEQ=_s(dtl.get("BUSS_BASI_SEQ")) or keys["BUSS_BASI_SEQ"],
+        RM_BREU_CD=_s(dtl.get("RM_BREU_CD")) or keys["RM_BREU_CD"],
+        SUBST_DRWUP_YN="N" if any(r["PERS_NO"] == up["S_PERS_NO"] for r in people_rows) else "Y",
+        USE_INSD_RCNT=str(len(people_rows)), USER_GRID=_js_json(people_rows), USERKEY_LIST=_js_json(keys_list),
+        FEE_GRID="[]",
+        ACCP_ST_FG="RV16000001" if _s(b.get("RESER_ACCP_ND_YN")) == "Y" else "RV16000002",
+        RESER_EXPS_OCCR_YN=exps, STTL_AMT="0",
+        GV_ST_FG=("RV15000003" if _s(b.get("STTL_MOMENT_FG")) == "RV07000001" else "RV15000001") if exps == "Y" else "RV15000004",
+        RESER_ACCP_ND_YN=_s(b.get("RESER_ACCP_ND_YN")), STTL_MOMENT_FG=_s(b.get("STTL_MOMENT_FG")),
+        RESER_INST_CLSF_CD=_s(b.get("RESER_INST_CLSF_CD")), CallToInstBtn="true",
+    )
+    p.update(PGM_IDS)
+    return p
 
 
 def facility_book(
@@ -1154,24 +1262,45 @@ def facility_book(
     given = sf.norm_confirmations(confirmations)
     files = sf.load_attachments(attachments, allow_arbitrary_local=allow_arbitrary_local)
 
+    blockers: list[str] = []
+    missing: list[str] = []
+    warnings: list[str] = []
+    if grp_s:
+        # 단체 예약: the site books as a group only when the student picks one of their own groups that may book
+        # (the right-hand panel); there is no free-text group name on the form
+        groups = s.identity()["groups"]
+        hit = [g for g in groups if grp_s in (g["group_no"], g["name"])]
+        if not hit:
+            names = ", ".join(f"{g['name']}({g['group_no']})" for g in groups if g["can_book_as_group"]) or "없음"
+            raise security.InputValidationError(
+                f"group_name은 예약하샤에 등록된 내 단체 이름이나 번호로 줘. 단체 자격으로 예약할 수 있는 단체: {names}")
+        if not hit[0]["can_book_as_group"]:
+            raise security.InputValidationError(f"'{hit[0]['name']}' 단체는 단체 자격 예약 권한이 없어 (예약하샤에서 단체 자격 예약 권한이 필요해).")
+        s.group = {"group_no": hit[0]["group_no"], "name": hit[0]["name"]}
+        s._rooms = None
+
     r = s.resolve_room(room, day=day)
     keys = s.room_keys(r)
     b = s.basi(keys, day, fr, to)
     if not b:
         raise SiteError("예약하샤에서 이 공간의 예약 기준을 받지 못했어.")
+    rd = s.room_dtl(keys, day)
+    dtl = rd["dtl"]
     rules = _rules_public(b)
     merged = dict(r)
+    merged.update(dtl)
     merged.update(b)
     room_pub = _room_public(merged)
     label = f"{room_pub.get('building', '')} {room_pub.get('room', '')}".strip()
+    room_nm = _s(dtl.get("SPACE_KOR_NMS")) or label
     summary = {
-        "room": label, "space_cd": keys["SPACE_CD"], "date": day.isoformat(),
+        "room": room_nm, "space_cd": keys["SPACE_CD"], "date": day.isoformat(),
         "time": f"{fr[0]}:{fr[1]}-{to[0]}:{to[1]}",
     }
-    out: dict[str, Any] = {"ok": True, "executed": False, "action": "book", "summary": summary, "rules": rules}
-    blockers: list[str] = []
-    missing: list[str] = []
-    warnings: list[str] = []
+    if s.group:
+        summary["group"] = s.group["name"]
+    out: dict[str, Any] = {"ok": True, "executed": False, "action": "book", "summary": summary, "rules": rules,
+                           "verified": False}
 
     if rules.get("can_apply") is False:
         blockers.append("이 날짜·시간에는 신청할 수 없는 공간이야 (예약 기준상 신청 불가).")
@@ -1189,6 +1318,20 @@ def facility_book(
             blockers.append(f"{day.isoformat()}는 지금 이 공간을 예약할 수 없는 날이야 (이 날짜 신청 가능 기간 {rules.get('apply_window', '?')}).")
     except SiteError:
         pass
+    if "650" in (_s(b.get("BASI_BREU_CD")), _s(b.get("RESER_USE_BREU_CD"))):
+        # 음악대학 rooms: the page refuses a booking that leaves a gap under an hour next to another booking
+        try:
+            gp = s.params(camp=False)
+            gp.update(P_COM, RESER_BASI_CD=keys["RESER_BASI_CD"], SPACE_CD=keys["SPACE_CD"], BUSS_BASI_SEQ=keys["BUSS_BASI_SEQ"],
+                      RM_BREU_CD=keys["RM_BREU_CD"], reserUseDt=day.strftime("%Y%m%d"), SPACE_RESER_USE_DT=day.isoformat(),
+                      SPACE_RESER_FR_T=fr[0], SPACE_RESER_FR_M=fr[1], SPACE_RESER_FR_TM=fr[0] + fr[1],
+                      SPACE_RESER_TO_T=to[0], SPACE_RESER_TO_M=to[1], SPACE_RESER_TO_TM=to[0] + to[1])
+            gp.update(PGM_IDS)
+            gap = s.c.json("/resvuser/resv/getCheckInvalidGapResvMap.do", gp)
+            if (_int((gap.get("chkMap") or {}).get("CNT"), 0) or 0) > 0:
+                blockers.append("예약 사이에 1시간 이내 공백이 생기는 예약은 안 돼. 이전 예약에 바로 이어서 하거나 1시간 이상 띄워 줘.")
+        except SiteError as e:
+            warnings.append(f"연속 예약 공백 확인을 못 했어: {e}")
     hours = int(to[0]) - int(fr[0])
     mn, mx = rules.get("min_hours"), rules.get("max_hours")
     if mn is not None and hours < mn:
@@ -1209,21 +1352,21 @@ def facility_book(
         missing.append("content: 예약 내용(무엇을 하는지)")
     if title_s:
         summary["title"] = title_s
-    if grp_s:
-        summary["group_name"] = grp_s
 
     page = s.c.page("/resvuser/resv.do", dict(
         s.params(), listCall_FR_gbn="", reserCall_FR_gbn="MAIN", SPACE_CD=keys["SPACE_CD"],
         RESER_BASI_CD=keys["RESER_BASI_CD"], BUSS_BASI_SEQ=keys["BUSS_BASI_SEQ"], SPACE_RESER_USE_DT=day.isoformat(),
         SPACE_RESER_FR_T=fr[0], SPACE_RESER_TO_T=to[0], SPACE_RESER_FR_M=fr[1], SPACE_RESER_TO_M=to[1],
-        SPACE_KOR_NMS=_s(merged.get("SPACE_KOR_NMS")) or label, pageindex="0", NOT_EXIST_CAMP_FLAG="true", LANGUAGE_FG="ko",
+        SPACE_KOR_NMS=room_nm, pageindex="0", NOT_EXIST_CAMP_FLAG="true", LANGUAGE_FG="ko",
     ))
     priv = _page_private(page)
     if not priv["n"]:
         raise SiteError("예약 신청서 화면에서 암호화 키를 찾지 못했어. 사이트가 바뀌었을 수 있어.")
-    ph = re.sub(r"[^0-9]", "", _s(phone)) if phone else re.sub(r"[^0-9]", "", priv["phone"])
+    self_no = priv.get("self_no") or s.identity()["persno"]
+    # the phone goes as the form holds it: the site's prefilled value unchanged, or the given number as ddd-dddd-dddd
+    ph = _phone_dashed(re.sub(r"[^0-9]", "", _s(phone))) if phone else priv["phone"]
     em = _s(email) if email else priv["email"]
-    if not re.fullmatch(r"01\d{8,9}|0\d{8,10}", ph or ""):
+    if not re.fullmatch(r"01\d{8,9}|0\d{8,10}", re.sub(r"[^0-9]", "", ph or "")):
         missing.append("phone: 신청자 휴대전화 (사이트에 저장된 번호가 없어)")
     if not _EMAIL_RE.fullmatch(em or ""):
         missing.append("email: 신청자 이메일 (사이트에 저장된 주소가 없어)")
@@ -1234,15 +1377,16 @@ def facility_book(
     keys_list: list[str] = []
     bad: list[str] = []
     if include_self:
-        ok, k = _check_person(s, priv, priv["self_name"], s.identity()["persno"], "Y")
+        # the page's first row: CHK_NEW 'Y', the applicant's name and number, authenticated automatically
+        ok, k = _check_person(s, priv, priv["self_name"], self_no, "Y")
         if ok:
-            people_rows.append({"CHK_NEW": "Y", "PERS_NM": priv["self_name"], "PERS_NO": s.identity()["persno"]})
+            people_rows.append({"CHK_NEW": "Y", "PERS_NM": priv["self_name"], "PERS_NO": self_no})
             keys_list.append(k)
         else:
             blockers.append("예약하샤가 신청자 본인 확인을 통과시키지 않았어.")
     for cp in comps:
-        if cp["no"] == s.identity()["persno"]:
-            continue
+        if any(cp["no"] == row["PERS_NO"] for row in people_rows) or cp["no"] == self_no:
+            continue  # the page refuses a number already in the list ("이미 등록된 사용자입니다")
         ok, k = _check_person(s, priv, cp["name"], cp["no"], "")
         if ok:
             people_rows.append({"CHK_NEW": "Y", "PERS_NM": cp["name"], "PERS_NO": cp["no"]})
@@ -1252,6 +1396,8 @@ def facility_book(
     if bad:
         blockers.append("학교 구성원 확인에 실패한 사람이 있어 (이름·학번이 맞는지 확인해 줘): " + ", ".join(bad))
     n_in = len(people_rows)
+    if not people_rows and not bad and not any(blockers):
+        missing.append("companions: 사용자 정보 목록은 필수야 (본인을 빼면 함께 쓰는 교내 사용자를 한 명 이상 줘)")
     summary["campus_people"] = n_in
     summary["outside_people"] = outside
     if comps:
@@ -1266,6 +1412,10 @@ def facility_book(
         missing.append(f"인원: 전체 최소 {tlo}명이 필요해")
     if thi is not None and n_in + outside > thi:
         blockers.append(f"전체 인원은 최대 {thi}명까지야.")
+    # 참여자 수 is a select of the room's own options ('' 선택, then 1..N): 0 outsiders stays at the placeholder
+    outside_val = str(outside) if outside else ""
+    if outside and rd["outside_options"] and outside_val not in rd["outside_options"]:
+        blockers.append(f"참여자(외부인) 수는 이 공간에서 {rd['outside_options'][0]}~{rd['outside_options'][-1]}명 중에서만 고를 수 있어.")
 
     if rules.get("official_letter_required") and not files:
         missing.append("attachments: 공문(이 공간은 공문 첨부가 필수야)")
@@ -1329,7 +1479,7 @@ def facility_book(
         return out
     lacking = sf.missing_confirmations(confirm, given)
     if not execute:
-        msg = f"{label} {day.isoformat()} {summary['time']} 예약 신청 준비가 됐어. 아직 아무것도 보내지 않았어."
+        msg = f"{room_nm} {day.isoformat()} {summary['time']} 예약 신청 준비가 됐어. 아직 아무것도 보내지 않았어."
         if lacking:
             msg += " 학생 본인이 읽고 확인해야 하는 항목이 있어: 학생이 확인한 항목 id만 confirmations로 넘겨."
         msg += " \ue000execute=true\ue001로 부르면 실제로 신청해."
@@ -1340,36 +1490,15 @@ def facility_book(
                    message="학생 본인이 확인해야 하는 항목이 남아서 보내지 않았어. 문구를 보여 주고 확인한 항목 id를 confirmations로 넘겨.")
         return out
 
+    needed = {x["id"] for x in confirm}
     for cid, field, _flag, _code, _lab in CONSENT_ITEMS:
-        flags[field] = "Y" if cid in given else "N"
-    ident = s.params()
-    persno = s.identity()["persno"]
-    ts = _ts()
-    exps = _s(b.get("RESER_EXPS_OCCR_YN"))
-    params: dict[str, Any] = {
-        "ACCP_RECA_RESN": "",
-        "DRWUPR_PERS_NO": rsa_encrypt_hex(persno + ts, priv["n"], priv["e"]),
-        "APLYT_STTS_FG": ident["STORG_BIZTP_FG"], "POSI_BREU_CD": ident["STORG_POSI_BREU"], "POSI_DEPT_CD": ident["STORG_POSI_DEPT"],
-        "RESER_INST_CLSF_CD": clsf, "SPACE_CD": keys["SPACE_CD"], "APLY_GRP_NO": "",
-        "APLYT_NM": priv["name"], "POSI_NMS": priv["dept"], "APLYT_CNTINFO": ph, "APLYT_EMAIL": em,
-        "ROOM_NM": _s(merged.get("SPACE_KOR_NMS")) or label, "RESER_APLY_TYPE_CD": pmatch[0]["code"],
-        "SPACE_RESER_GRP_NM": grp_s, "SPACE_RESER_USE_DT": day.strftime("%Y%m%d"),
-        "SPACE_RESER_FR_T": fr[0], "SPACE_RESER_FR_M": fr[1], "SPACE_RESER_TO_T": to[0], "SPACE_RESER_TO_M": to[1],
-        "SPACE_RESER_TTL": title_s, "SPACE_RESER_CTNT": content_s, "SPACE_FILE_GRP_NO": "", "SPACE_FILE_FG": "CM06000003",
-        "USE_OUTSID_RCNT": str(outside), **flags, "AMT_AGREE_YN": "Y" if "fee" in given and exps == "Y" else "N",
-    }
-    params.update(ident)
-    params.update(
-        SPACE_RESER_USE_FR_DT=params["SPACE_RESER_USE_DT"], SPACE_RESER_USE_TO_DT=params["SPACE_RESER_USE_DT"],
-        SPACE_RESER_FR_TM=fr[0] + fr[1], SPACE_RESER_TO_TM=to[0] + to[1], CRUD_GBN="INSERT", SPACE_RESER_NO="",
-        RESER_BASI_CD=keys["RESER_BASI_CD"], BUSS_BASI_SEQ=keys["BUSS_BASI_SEQ"], RM_BREU_CD=keys["RM_BREU_CD"],
-        SUBST_DRWUP_YN="N" if include_self else "Y", USE_INSD_RCNT=str(n_in),
-        USER_GRID=json.dumps(people_rows, ensure_ascii=False), USERKEY_LIST=json.dumps(keys_list), FEE_GRID="[]",
-        ACCP_ST_FG="RV16000001" if _s(b.get("RESER_ACCP_ND_YN")) == "Y" else "RV16000002",
-        RESER_EXPS_OCCR_YN=exps, STTL_AMT="0",
-        GV_ST_FG=("RV15000003" if _s(b.get("STTL_MOMENT_FG")) == "RV07000001" else "RV15000001") if exps == "Y" else "RV15000004",
-        RESER_ACCP_ND_YN=_s(b.get("RESER_ACCP_ND_YN")), STTL_MOMENT_FG=_s(b.get("STTL_MOMENT_FG")),
-        CallToInstBtn="true", reserUseDt=day.strftime("%Y%m%d"), INPT_PGM_ID="adm", MOD_PGM_ID="adm",
+        # a box the page hides (not needed for this room) can't be ticked there: it stays N
+        flags[field] = "Y" if cid in given and cid in needed else "N"
+    flags["AMT_AGREE_YN"] = "Y" if "fee" in given and "fee" in needed else "N"
+    params = _book_body(
+        s, priv, b, keys, dtl, day=day, fr=fr, to=to, self_no=self_no, phone=ph, email=em, room_nm=room_nm,
+        purpose_code=pmatch[0]["code"], title=title_s, content=content_s, outside=outside_val, flags=flags,
+        people_rows=people_rows, keys_list=keys_list,
     )
     resp = s.c.json("/resvuser/resv/insert.do", params)
     out["executed"] = True
@@ -1397,11 +1526,23 @@ def facility_book(
         except Exception as e:  # the booking itself already went through
             out.setdefault("problems", []).append(f"첨부파일을 올리지 못했어: {e}. 예약하샤 마이페이지에서 직접 올려 줘.")
     out["message"] = (
-        f"{label} {day.isoformat()} {summary['time']} 예약을 신청했어 (예약번호 {resno}). "
+        f"{room_nm} {day.isoformat()} {summary['time']} 예약을 신청했어 (예약번호 {resno}). "
         + ("담당자 승인을 기다리는 중이야. 결과는 이메일로 와." if rules.get("approval_needed") else "자동 승인 공간이라 바로 확정이야.")
         + (" 결제는 예약하샤에서 직접 해야 해." if rules.get("paid") else "")
     )
     return out
+
+
+def _cancel_body(s: Ssims, no: str, row: dict[str, Any]) -> dict[str, Any]:
+    """mypage.html's 취소 button: `fn_ajax('/resvuser/resv/insertAccp', {...})` with the storage's group number
+    ('' when booking as myself), the row's payment state, the button's REQ text, the list's page (1) and page
+    size (the viewno input, 10), then fn_ajax's INPT_PGM_ID/MOD_PGM_ID."""
+    p: dict[str, Any] = {
+        "SPACE_RESER_NO": no, "ACCP_ST_FG": "RV16000005", "STORG_GRP_NO": _s(s.params(camp=False).get("STORG_GRP_NO")),
+        "GV_ST_FG": _s(row.get("GV_ST_FG")), "REQ": "마이페이지 나의 예약현황 취소버튼", "ACTIVENO": "1", "VIEWNO": "10",
+    }
+    p.update(PGM_IDS)
+    return p
 
 
 def facility_cancel(*, reservation_no: Any, execute: bool = False, client: Any = None) -> dict[str, Any]:
@@ -1415,7 +1556,7 @@ def facility_cancel(*, reservation_no: Any, execute: bool = False, client: Any =
     if row is None:
         raise security.InputValidationError("내 예약 목록에서 그 예약번호를 찾지 못했어.")
     pub = _my_row(row)
-    out: dict[str, Any] = {"ok": True, "executed": False, "action": "cancel", "reservation": pub}
+    out: dict[str, Any] = {"ok": True, "executed": False, "action": "cancel", "reservation": pub, "verified": False}
     can, why = _cancel_rule(row)
     if not can:
         out.update(ok=False, status="blocked", blockers=[why], message=f"이 예약은 여기서 취소할 수 없어: {why}")
@@ -1424,10 +1565,7 @@ def facility_cancel(*, reservation_no: Any, execute: bool = False, client: Any =
         out.update(status="preview", note=UNVERIFIED_NOTE,
                    message=f"{pub.get('room', '')} {pub.get('date', '')} {pub.get('time', '')} 예약을 취소할 준비가 됐어. 아직 보내지 않았어. \ue000execute=true\ue001로 부르면 취소해.")
         return out
-    resp = s.c.json("/resvuser/resv/insertAccp.do", {
-        "SPACE_RESER_NO": no, "ACCP_ST_FG": "RV16000005", "STORG_GRP_NO": "", "GV_ST_FG": _s(row.get("GV_ST_FG")),
-        "REQ": "마이페이지 나의 예약현황 취소버튼", "ACTIVENO": "1", "VIEWNO": "10",
-    })
+    resp = s.c.json("/resvuser/resv/insertAccp.do", _cancel_body(s, no, row))
     out["executed"] = True
     if _s(resp.get("result")) != "success":
         msg = _html_text(resp.get("resultMsg") or resp.get("err_msg"), 300) or "사이트가 취소를 받지 않았어."
@@ -1657,6 +1795,28 @@ def _voc_consents(page: str) -> list[dict[str, Any]]:
     ]
 
 
+VOC_TEL1 = ("010", "011", "02", "031")  # the 국번 picker's only choices (modalTelNo)
+VOC_CTNT_MAX_BYTES = 500  # voc_write.js: the insert cuts TRUST_CTNT at 500 MS949 bytes
+
+
+def _ms949_len(text: str) -> int:
+    """voc_write.js getMs949ByteLength: ASCII 1 byte, anything else 2."""
+    return sum(1 if ord(ch) < 128 else 2 for ch in text)
+
+
+def _voc_phone(phone: Any, priv: dict[str, str]) -> tuple[str, str]:
+    """(tel_no1, tel_no2) as the form sends them. With no phone given, the page's prefilled inputs go unchanged
+    (as the page sends them) if they pass its checks; a given number must start with a 국번 the picker offers."""
+    if not phone:
+        t1, t2 = priv.get("tel1", ""), priv.get("tel2", "")
+        return (t1, t2) if t1 and re.fullmatch(r"\d{7,8}", t2) else ("", "")
+    digits = re.sub(r"[^0-9]", "", _s(phone))
+    for t1 in sorted(VOC_TEL1, key=len, reverse=True):
+        if digits.startswith(t1) and re.fullmatch(r"\d{7,8}", digits[len(t1):]):
+            return t1, digits[len(t1):]
+    return "", ""
+
+
 def facility_repair_submit(
     *,
     campus: Any = "11",
@@ -1692,8 +1852,9 @@ def facility_repair_submit(
     for f in files:
         if not f["content_type"].startswith("image/"):
             raise security.InputValidationError(f"{f['name']}: 사진(이미지 파일)만 올릴 수 있어.")
-        if f["size"] > int(1.5 * 1024 * 1024):
-            raise security.InputValidationError(f"{f['name']}: 사진은 1.5MB 이하로 줄여서 줘 (사이트도 큰 사진은 줄여서 올려).")
+        if f["size"] >= int(1.5 * 1024 * 1024):
+            # voc.js resizeImage sends a photo under 1.5MB as it is and redraws a bigger one at 1024px
+            raise security.InputValidationError(f"{f['name']}: 사진은 1.5MB 미만으로 줄여서 줘 (사이트도 그보다 큰 사진은 긴 변 1024px로 줄여서 올려).")
     camp = _s(campus) or "11"
     camps = {_s(x.get("CODE")): _s(x.get("LABEL")) for x in sf.lookup("camp")}
     if camp not in camps:
@@ -1743,10 +1904,13 @@ def facility_repair_submit(
     if 'id="form_voc"' not in page:
         raise SiteError("시설고장신고 작성 화면을 열지 못했어.")
     priv = _voc_page_private(page)
-    tel = re.sub(r"[^0-9]", "", _s(phone)) if phone else priv["tel1"] + priv["tel2"]
-    m = re.fullmatch(r"(01[016789]|02|0\d{2})(\d{7,8})", tel or "")
-    if not m:
-        missing.append("phone: 연락처 (사이트에 저장된 번호가 없거나 형식이 맞지 않아)")
+    tel1, tel2 = _voc_phone(phone, priv)
+    if not tel1:
+        missing.append("phone: 연락처 (국번은 사이트 선택지 010·011·02·031 중 하나, 뒷자리는 숫자 7~8자리여야 해. "
+                       "사이트에 저장된 번호가 없거나 형식이 맞지 않아)")
+    if _ms949_len(text) > VOC_CTNT_MAX_BYTES:
+        missing.append(f"content: 고장 내용은 {VOC_CTNT_MAX_BYTES}바이트(한글 약 250자) 이내로 줄여 줘. "
+                       f"넘는 부분은 학교 DB에 넣을 때 잘려 (지금 {_ms949_len(text)}바이트)")
     em = _s(email) if email else priv["email"]
     if not re.fullmatch(r"[0-9a-zA-Z]([-_.]?[0-9a-zA-Z])*@[0-9a-zA-Z]([-_.]?[0-9a-zA-Z])*\.[a-zA-Z]{2,3}", em or ""):
         missing.append("email: 이메일 (사이트에 저장된 주소가 없거나 형식이 맞지 않아)")
@@ -1754,7 +1918,8 @@ def facility_repair_submit(
         missing.append("신청인 이름이 사이트에 없어. 사이트에서 직접 신고해 줘.")
     summary["contact"] = "직접 준 연락처" if (phone or email) else "포털에 등록된 내 연락처"
     confirm = _voc_consents(page)
-    out: dict[str, Any] = {"ok": True, "executed": False, "action": "repair_report", "summary": summary, "needs_confirmation": confirm}
+    out: dict[str, Any] = {"ok": True, "executed": False, "action": "repair_report", "summary": summary,
+                           "needs_confirmation": confirm, "verified": False}
     if warnings:
         out["warnings"] = warnings
     if blockers:
@@ -1778,7 +1943,9 @@ def facility_repair_submit(
     file_id = ""
     if files:
         mp = [("file", f["name"], f["data"], f["content_type"]) for f in files]
-        resp = sf.c.upload("/file/upload2.do", {"subdir": "DS", "fileid": ""}, mp, tail={"fileid": ""}, want="text",
+        # voc_write.js photoUpload: FormData(#form_photo) = subdir, fileid, then each added <input type=file name=file>
+        # (the form's second fileid input is inside an HTML comment, so nothing follows the files)
+        resp = sf.c.upload("/file/upload2.do", {"subdir": "DS", "fileid": ""}, mp, want="text",
                            referer=SFIMS["origin"] + "/voc/voc_write.jsp")
         file_id = _s(resp)
         if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", file_id):
@@ -1788,7 +1955,7 @@ def facility_repair_submit(
         ("COMP_CD", priv["comp"]), ("TRUST_PORTAL_ID", priv["portal_id"]), ("DONG_CD", bcode), ("FLR_CD", fcode),
         ("ROOM_CD", rcode), ("FLD_CD", ccode), ("RESER_DT", resv_dt), ("RESER_TM", resv_tm), ("RECV_FG_CD", "05"),
         ("IO_AGREE_YN", "Y" if "absent_entry" in given else "N"), ("PI_AGREE_YN", "Y"), ("FILE_ID_USER", file_id),
-        ("TRUST_PSN_NM", priv["name"]), ("tel_no1", m.group(1)), ("tel_no2", m.group(2)), ("TRUST_PSN_EMAIL", em),
+        ("TRUST_PSN_NM", priv["name"]), ("tel_no1", tel1), ("tel_no2", tel2), ("TRUST_PSN_EMAIL", em),
         ("CAMP_CD", camp), ("TRUST_CTNT", text),
     ]
     resp = sf.c.text("/voc/voc_input.jsp", dict(form), referer=SFIMS["origin"] + "/voc/voc_write.jsp")
@@ -1809,7 +1976,7 @@ def facility_repair_cancel(*, report_id: Any, execute: bool = False, client: Any
     page = sf.c.page("/voc/voc_mylist.jsp")
     rows = _parse_voc_list(page)
     row = next((r for r in rows if r["report_id"] == rid and r["can_cancel"]), None)
-    out: dict[str, Any] = {"ok": True, "executed": False, "action": "repair_cancel"}
+    out: dict[str, Any] = {"ok": True, "executed": False, "action": "repair_cancel", "verified": False}
     if row is None:
         out.update(ok=False, status="blocked", blockers=["취소 가능한 신고 목록에 그 번호가 없어 (이미 접수됐으면 02-880-2000으로 연락해야 해)."],
                    message="그 신고는 여기서 취소할 수 없어.")

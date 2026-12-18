@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from snu_core import cli, mcp_server, mysnu, registry, scholarship as sc, security, shine_forms as sf, student_status as ss
+from snu_core import cli, mcp_server, mysnu, registry, scholarship as sc, security, shine_forms as sf, shine_screens, student_status as ss
 
 FAKE_STUNO = "2099-00000"
 FAKE_ID = "fakeuser"
@@ -84,7 +84,7 @@ class FakeShine:
         self.uploads.append((path, fields, files))
         return "<html>ok</html>"
 
-    def call(self, path: str, body: dict, pgm: str) -> dict:  # noqa: C901 - a router
+    def call(self, path: str, body: dict, pgm: str, **kw) -> dict:  # noqa: C901 - a router
         self.calls.append((path, body))
         n = path.rsplit("/", 1)[1].replace(".action", "")
         snu = body.get("SNU") if isinstance(body.get("SNU"), dict) else {}
@@ -257,8 +257,7 @@ class ReturnTest(unittest.TestCase):
         self.assertEqual(body["MSV_SREG404"][0]["schyy"], "2099")
         self.assertEqual(body["MSV_SREG404"][0]["schregModFg"], "U030300015")
         # The school answers an error page unless every field of its form is sent (blank when unused).
-        for k in ss._RETURN_FORM_BLANKS:
-            self.assertIn(k, body["MSV_SREG404"][0])
+        self.assertEqual(shine_screens.missing_keys("ReshAply", "dFrmSreg404", body["MSV_SREG404"][0]), [])
 
     def test_only_students_on_leave(self):
         c = FakeShine()
@@ -382,25 +381,27 @@ class ScholarshipTest(unittest.TestCase):
 
     def test_consent_and_declaration_handed_to_caller(self):
         c = FakeShine()
-        r = _run(lambda: sc.mysnu_scholarship_apply("main", housing="자취", tuition_source="부모", declaration="basic_livelihood"), c)
+        r = _run(lambda: sc.mysnu_scholarship_apply("main", housing="자취", tuition_source="부모", reason="학비 부담", declaration="basic_livelihood"), c)
         self.assertEqual(r["status"], "preview")
         ids = [x["id"] for x in r["needs_confirmation"]]
         self.assertEqual(ids, ["consent_utilz", "declaration_basic_livelihood"])
         out = _dump(r)
         for secret in (FAKE_ACCOUNT, FAKE_ADDR, FAKE_STUNO):
             self.assertNotIn(secret, out)
-        r = _run(lambda: sc.mysnu_scholarship_apply("main", housing="자취", tuition_source="부모", declaration="basic_livelihood", execute=True, confirmations=["consent_utilz"]), c)
+        r = _run(lambda: sc.mysnu_scholarship_apply("main", housing="자취", tuition_source="부모", reason="학비 부담", declaration="basic_livelihood", execute=True, confirmations=["consent_utilz"]), c)
         self.assertEqual(r["status"], "needs_confirmation")
         self.assertNotIn("saveScalSltAplyWeb.action", c.names())
-        r = _run(lambda: sc.mysnu_scholarship_apply("main", housing="자취", tuition_source="부모", declaration="basic_livelihood", execute=True, confirmations=ids), c)
+        r = _run(lambda: sc.mysnu_scholarship_apply("main", housing="자취", tuition_source="부모", reason="학비 부담", declaration="basic_livelihood", execute=True, confirmations=ids), c)
         self.assertTrue(r["executed"])
         self.assertTrue(r["verified"])
         self.assertTrue(c.consented)
         path, body = [x for x in c.calls if x[0].endswith("saveScalSltAplyWeb.action")][0]
         self.assertTrue(path.startswith("/uni//uni/"))
-        self.assertEqual(body["SNU"]["basic"], "Y")
-        self.assertEqual(body["SNU"]["progStFg"], "U002000002")
-        self.assertEqual(body["SNU"]["hsngTypeFg"], "A011400002")
+        # ScalSltAply: family grid untouched -> Controller.setParams("SUN", params)
+        self.assertEqual(list(body), ["SUN"])
+        self.assertEqual(body["SUN"]["basic"], "Y")
+        self.assertEqual(body["SUN"]["progStFg"], "U002000002")
+        self.assertEqual(body["SUN"]["hsngTypeFg"], "A011400002")
 
     def test_cancel_uses_sun_key(self):
         c = FakeShine()

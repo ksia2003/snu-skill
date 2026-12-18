@@ -1,0 +1,52 @@
+{
+ "screen": "/shine/aff/dorm/gssm/GwsaRoomSelctAply.html",
+ "containers": {
+  "mainLayout": [
+   [
+    "schyy",
+    ""
+   ],
+   [
+    "shtmFg",
+    ""
+   ],
+   [
+    "detaShtmFg",
+    ""
+   ],
+   [
+    "dormJoinPsnNo",
+    ""
+   ],
+   [
+    "roomFixTrmnYn",
+    "N"
+   ],
+   [
+    "roomFixTrmnYnLabel",
+    ""
+   ],
+   [
+    "rmmateStunoYn",
+    "N"
+   ],
+   [
+    "rmmateStuno",
+    ""
+   ],
+   [
+    "femaleDvrsDongYn",
+    "N"
+   ],
+   [
+    "sleepTmMnightBfYn",
+    "N"
+   ]
+  ]
+ },
+ "disabled": {
+  "mainLayout": [
+   "rmmateStuno"
+  ]
+ }
+}

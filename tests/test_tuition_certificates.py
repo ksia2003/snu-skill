@@ -25,6 +25,8 @@ def _bill_data(**over):
             "GRD_COMM000": [{"schyy": "2099", "shtmFg": "U000200001", "detaShtmFg": "U000300001", "bdegrSystemFg": ""}]
         },
         "/uni/uni/port/stup/findMyInfo.action": {"GRD_SREG101": [{"posiDeptCd": "D0001"}]},
+        # 분납 신청 window (A0111) that TuitPartAply checks first
+        "/uni/uni/common/base/findUniCommonSchaffScheList.action": {"L": [{"schaffScheYn": "Y", "schaffScheKorNm": "분납 신청", "frDt": "20990101", "toDt": "20990110"}]},
         E + "findTuitNotiDocPrn01.action": {"SNU": [{"cntrSustYn": "N"}]},
         E + "findTuitNotiDocPrn02.action": {"SNU": [{"stuno": "x"}]},
         E + "findRecherPnfeNotiDocPrn02.action": {"SNU": [{"usrDef2": "P1"}]},
@@ -70,7 +72,7 @@ class FakeClient:
         self.pdf = pdf
         self.fetched: list[tuple[str, dict]] = []
 
-    def call(self, path, body, pgm):
+    def call(self, path, body, pgm, **kw):
         self.calls.append((path, body, pgm))
         if path in self.fail:
             raise RuntimeError("마이스누가 요청을 거절했어: 테스트")
@@ -174,7 +176,7 @@ class TuitionBillTest(unittest.TestCase):
 
     def test_auth_error_propagates(self):
         class Expired(FakeClient):
-            def call(self, path, body, pgm):
+            def call(self, path, body, pgm, **kw):
                 raise auth.AuthRequiredError("다시 로그인해 줘.")
 
         with self.assertRaises(auth.AuthRequiredError):
@@ -458,7 +460,7 @@ class CertIssueTest(unittest.TestCase):
             ([{"code": "19", "english": 1}], {}, "A017800001", "영문으로는 발급되지 않아"),
             ([{"code": "77"}], {}, "", "수수료"),
             ([{"code": "22"}], {}, "", "optVal4"),
-            ([{"code": "03", "english": 1}], {}, "", "사용처"),
+            ([{"code": "03", "english": 1}], {}, "", "영문 이름"),  # no English name on record: the page disables English copies
         ]
         for certs, opts, purpose, word in cases:
             with self.subTest(word=word):
@@ -498,7 +500,9 @@ class CertIssueTest(unittest.TestCase):
             rows = list(old_rows) + ([_hist(1000009, "등록금납부확인서", aply="20990310")] if state["saved"] else [])
             return {"GRD_CERT005": rows}
 
+        dsp = dict(base[SSFC + "findStuInfoGubunDsp.action"]["GRD_CERT004"][0], engNm="HONG GILDONG")
         data = _cert_data(**{
+            SSFC + "findStuInfoGubunDsp.action": {"GRD_CERT004": [dsp]},
             ICAI + "findInetCertAplyIssuElList.action": hist,
             SSFC + "findCerteCdRegTmpList.action": {"dGridCert002": [{"certCd": "22", "korCnt": 1, "engCnt": 1}]},
             SSFC + "saveTsaCerteStuInfo.action": lambda _c: state.update(saved=True) or {},
@@ -512,11 +516,18 @@ class CertIssueTest(unittest.TestCase):
         self.assertEqual(r["new_items"][0]["id"], "1000009")
         seq = [p for p in c.paths() if p in ("findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveTsaCerteStuInfo.action")]
         self.assertEqual(seq, ["findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveTsaCerteStuInfo.action"])
+        del_body = next(b for p, b, _ in c.calls if p.endswith("findCerteCdRegTmpAllDel.action"))
+        self.assertEqual(del_body, {})  # the page empties the basket with no parameters
         tmp_body = next(b for p, b, _ in c.calls if p.endswith("findCerteCdRegTmpList.action"))
-        row = tmp_body["dGridCert002"][0]
-        self.assertEqual((row["certCd"], row["korCnt"], row["engCnt"], row["rowStatus"]), ("22", 1, 1, "update"))
+        # every listed certificate goes (the page marks all rows changed), counts as text
+        rows = {r["certCd"]: r for r in tmp_body["dGridCert002"]}
+        self.assertEqual(set(rows), {"03", "19", "22", "65", "77"})
+        self.assertEqual((rows["22"]["korCnt"], rows["22"]["engCnt"], rows["22"]["rowStatus"]), ("1", "1", "update"))
+        self.assertEqual((rows["03"]["korCnt"], rows["03"]["engCnt"], rows["03"]["watmRemovYn"]), ("0", "0", "N"))
         self.assertEqual(tmp_body["SNU"]["optVal4"], "2098")
-        self.assertEqual(tmp_body["SNU"]["issuUseFg"], "A017800001")
+        self.assertEqual(tmp_body["SNU"]["optVal13"], "U120700004,")
+        self.assertEqual((tmp_body["SNU"]["issuUseFg"], tmp_body["SNU"]["optVal6"]), ("", ""))  # the student page never asks
+        self.assertIn("purpose_note", r)
         save_body = next(b for p, b, _ in c.calls if p.endswith("saveTsaCerteStuInfo.action"))
         self.assertEqual(save_body["SNU"]["certeIssuMthdFg"], certificates.ELECTRONIC)
         self.assertEqual(save_body["dGridCert002"], [{"certCd": "22", "korCnt": 1, "engCnt": 1}])
@@ -729,15 +740,19 @@ class PostalTest(unittest.TestCase):
         seq = [p for p in c.paths() if p in ("findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveCerteStuPstInfo.action")]
         self.assertEqual(seq, ["findCerteCdRegTmpAllDel.action", "findCerteCdRegTmpList.action", "saveCerteStuPstInfo.action"])
         del_body = next(b for p, b, _ in c.calls if p.endswith("findCerteCdRegTmpAllDel.action"))
-        self.assertEqual((del_body["SNU"]["certeIssuMthdFg"], del_body["SNU"]["cdGuLst"]), (certificates.POSTAL, "3"))
+        self.assertEqual(del_body, {})
         save = next(b for p, b, _ in c.calls if p.endswith("saveCerteStuPstInfo.action"))
         self.assertEqual(save["dGridCert004"], [{"certCdTmp": "03", "korCntTmp": 2, "korIssuAmtTmp": 0}])
         tmp = next(b for p, b, _ in c.calls if p.endswith("findCerteCdRegTmpList.action"))["SNU"]
         self.assertEqual((tmp["juMinMarkYn"], tmp["basi40Mrks"]), ("N", "N"))
         snu = save["SNU"]
-        self.assertEqual((snu["zipGubun"], snu["zipSendNm"], snu["certeIssuMthdFg"]), (certificates.DOMESTIC, "익일특급", certificates.POSTAL))
+        self.assertEqual((snu["zipGubun"], snu["certeIssuMthdFg"]), (certificates.DOMESTIC, certificates.POSTAL))
+        self.assertNotIn("zipSendNm", snu)  # the page never fills it for domestic mail
         self.assertEqual((snu["accptPsnNm"], snu["zipNo"], snu["accptPsnAddr"]), ("받는사람", "08826", "가상시 가상구 가상로 1 101호"))
-        self.assertEqual((snu["sealngShts"], snu["sealngAmt"], snu["sealTotAmt"], snu["pstAmt"], snu["zipSendAmt"]), (1, 50, 50, 3990, 4040))
+        # values as the page holds them: sheet count and postage field as text, sums as numbers
+        self.assertEqual((snu["sealngShts"], snu["sealngAmt"], snu["sealTotAmt"], snu["pstAmt"], snu["zipSendAmt"]), ("1", 50, 50, "3990", 4040))
+        self.assertEqual((snu["zipRemk"], snu["frnAddrCounFg"]), ("", ""))
+        self.assertNotIn("fileNm", snu)
         self.assertEqual(snu["remitPsnNm"], "홍길동")  # the page's default payer: the applicant
         self.assertNotIn("홍길동", json.dumps(r, ensure_ascii=False))
         self.assertIn("4,040원", r["message"])
@@ -755,7 +770,8 @@ class PostalTest(unittest.TestCase):
                                            overseas_rate="1000000005", country="US", execute=True, client=c)
         snu = next(b for p, b, _ in c.calls if p.endswith("saveCerteStuPstInfo.action"))["SNU"]
         self.assertEqual((snu["zipGubun"], snu["frnAddrCounFg"], snu["pstAmt"], snu["zipSendNm"]), (certificates.OVERSEAS, "US", 20600, "EMS 특정5지역"))
-        self.assertEqual(snu["accptPsnAddr"], "1 Test St New York 101호")  # line breaks folded
+        # line breaks folded; the page sends one address field (zip folded in) and no overseas zip field
+        self.assertEqual((snu["accptPsnAddr"], snu["zipNo"]), ("1 Test St New York 101호 08826 ", ""))
 
     def test_basket_that_differs_is_cleared_not_saved(self):
         for basket in ([{"certCdTmp": "65", "korCntTmp": 2, "korIssuAmtTmp": 0}], [{"certCdTmp": "03", "korCntTmp": 5, "korIssuAmtTmp": 0}]):
@@ -790,13 +806,15 @@ class PostalTest(unittest.TestCase):
                           **{SSFC + "findStuInfoGubunDsp.action": {"GRD_CERT004": [dsp]}})
         r = certificates.cert_postal_apply(["03"], recipient=self.RCP, client=FakeClient(data))
         self.assertTrue(any("applicant" in x for x in r["problems"]))
-        # the page lets the student type the missing field; it is sent as the form value
+        # the page lets the student type the missing field, but its 완료 button then reads $("#aplytTelno"),
+        # the record's hidden input that comes first in the page, so the record value ("") is what goes
         saved = {}
         data[SSFC + "saveCerteStuPstInfo.action"] = lambda _c: saved.update(done=True) or {}
         c = FakeClient(data)
         r = certificates.cert_postal_apply(["03"], recipient=self.RCP, applicant={"phone": "02-111-1111"}, execute=True, client=c)
         snu = next(b for p, b, _ in c.calls if p.endswith("saveCerteStuPstInfo.action"))["SNU"]
-        self.assertEqual((snu["aplytTelnoVw"], snu["aplytTelno"]), ("02-111-1111", ""))
+        self.assertEqual((snu["aplytTelnoVw"], snu["aplytTelno"]), ("", ""))
+        self.assertIn("applicant_note", r)
 
     def test_postal_options_and_page_defaults(self):
         with self.assertRaises(security.InputValidationError):
@@ -897,7 +915,10 @@ class ToolsAndCliTest(unittest.TestCase):
         self.assertIn("3회차: 200,500원", out.getvalue())
 
         out = io.StringIO()
-        with mock.patch.object(mysnu, "ShineClient", return_value=FakeClient(_cert_data())), redirect_stdout(out):
+        base = _cert_data()
+        dsp = dict(base[SSFC + "findStuInfoGubunDsp.action"]["GRD_CERT004"][0], engNm="HONG GILDONG")
+        named = _cert_data(**{SSFC + "findStuInfoGubunDsp.action": {"GRD_CERT004": [dsp]}})
+        with mock.patch.object(mysnu, "ShineClient", return_value=FakeClient(named)), redirect_stdout(out):
             cli.main(["mysnu", "cert", "list"])
             cli.main(["mysnu", "cert", "history", "--since", "2098-01-01", "--until", "2099-12-31"])
             cli.main(["mysnu", "cert", "issue", "22:1:1", "--purpose", "A017800001", "--opt", "optVal4=2098"])

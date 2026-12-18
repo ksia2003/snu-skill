@@ -98,6 +98,13 @@ _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _STUDENT_NO_RE = re.compile(r"\b(19|20)\d{2}-\d{5}\b")
 
 
+UNVERIFIED_NOTE = (
+    "예약 양식과 내 예약 화면은 사이트 자체 휴대폰(Pass-Ni) 로그인 뒤에만 열려서 아직 한 번도 직접 확인하지 못했어. "
+    "이 도구는 그 화면을 실행할 때 읽어서 사이트 스크립트(zenda-site.js의 ajaxform 전송)대로 보내지만, "
+    "보낸 뒤에는 \ue000sports_my_reservations\ue001로 결과를 꼭 확인해 줘."
+)
+
+
 class SessionExpired(Exception):
     """The site answered with its login page / alert instead of the expected content."""
 
@@ -237,6 +244,14 @@ def _load_cookies(jar: http.cookiejar.CookieJar, cookies: list[dict[str, Any]]) 
         )
 
 
+def _encode(data: Any) -> str:
+    """Form encoding: a list of (name, value) pairs goes in its own order with repeats (as jQuery `serialize`
+    writes a form); a dict goes key by key, a list value repeating its key."""
+    if isinstance(data, list):
+        return urllib.parse.urlencode([(k, _s(v)) for k, v in data])
+    return urllib.parse.urlencode({k: _s(v) if not isinstance(v, list) else v for k, v in data.items()}, doseq=True)
+
+
 class SiteClient:
     """Plain HTTPS client for one SNU sports site, with a cookie jar (empty for public reads)."""
 
@@ -253,11 +268,11 @@ class SiteClient:
     def cookies(self) -> list[dict[str, Any]]:
         return _cookie_dicts(self.jar)
 
-    def _open(self, path: str, params: dict[str, Any] | None, data: dict[str, Any] | None, want: str, referer: str = "") -> Any:
+    def _open(self, path: str, params: Any, data: Any, want: str, referer: str = "") -> Any:
         url = self.origin + path
         if params:
-            url += ("&" if "?" in url else "?") + urllib.parse.urlencode({k: _s(v) for k, v in params.items()})
-        body = urllib.parse.urlencode({k: _s(v) if not isinstance(v, list) else v for k, v in data.items()}, doseq=True).encode("utf-8") if data is not None else None
+            url += ("&" if "?" in url else "?") + _encode(params)
+        body = _encode(data).encode("utf-8") if data is not None else None
         headers = {
             "User-Agent": "Mozilla/5.0 (snu-skill)",
             "Accept": "application/json, text/javascript, */*; q=0.01" if want == "json" else "text/html,*/*;q=0.8",
@@ -291,13 +306,13 @@ class SiteClient:
                 raise RuntimeError(f"{self.host} 응답을 JSON으로 읽지 못했어.") from None
         return text
 
-    def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+    def get_json(self, path: str, params: Any = None) -> Any:
         return self._open(path, params, None, "json")
 
-    def get_html(self, path: str, params: dict[str, Any] | None = None) -> str:
+    def get_html(self, path: str, params: Any = None) -> str:
         return self._open(path, params, None, "html")
 
-    def post(self, path: str, data: dict[str, Any], *, want: str = "json", referer: str = "") -> Any:
+    def post(self, path: str, data: Any, *, want: str = "json", referer: str = "") -> Any:
         return self._open(path, None, data, want, referer)
 
 
@@ -787,29 +802,72 @@ def _attrs(tag: str) -> dict[str, str]:
     return {k.lower(): html_lib.unescape(v if v is not None else (v2 or "")) for k, v, v2 in re.findall(r'([\w:-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag)}
 
 
+_FIELD_RE = re.compile(
+    r"<(input)\b([^>]*)>|<(select)\b([^>]*)>(.*?)</select\s*>|<(textarea)\b([^>]*)>(.*?)</textarea\s*>", re.S | re.I)
+
+
+def _has_attr(attr_text: str, name: str) -> bool:
+    return bool(re.search(r"(?:^|\s)" + re.escape(name) + r"(?:\s*=|\s|/|$)", attr_text, re.I))
+
+
 def parse_forms(html_text: str) -> list[dict[str, Any]]:
-    """Every <form> with its action, method and fields (name, type, value, checked, label)."""
+    """Every <form> with its action, its raw method attribute, its data-precheck/data-callback and its fields
+    in document order (HTML comments skipped), each as the page holds it: name, type, value (a select's
+    selected option, else its first; a textarea's text), checked, disabled, required, title, label and the
+    zFormUtil check attributes (email, number, date, maxbyte)."""
     forms = []
-    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html_text or "", re.S | re.I):
+    src = re.sub(r"<!--.*?-->", "", html_text or "", flags=re.S)
+    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form>", src, re.S | re.I):
         a = _attrs(m.group(1))
         body = m.group(2)
         labels = {}
         for lm in re.finditer(r'<label\b[^>]*for="([^"]+)"[^>]*>(.*?)</label>', body, re.S | re.I):
             labels[lm.group(1)] = _strip_tags(lm.group(2))
         fields = []
-        for im in re.finditer(r"<(input|select|textarea)\b([^>]*)>", body, re.I):
-            fa = _attrs(im.group(2))
+        for im in _FIELD_RE.finditer(body):
+            tag = (im.group(1) or im.group(3) or im.group(6)).lower()
+            raw = im.group(2) if tag == "input" else im.group(4) if tag == "select" else im.group(7)
+            fa = _attrs(raw)
             name = fa.get("name", "")
             if not name:
                 continue
-            ftype = (fa.get("type") or im.group(1)).lower()
-            entry = {"name": name, "type": ftype, "value": fa.get("value", ""), "checked": "checked" in im.group(2).lower().split() or bool(re.search(r"\bchecked\b", im.group(2), re.I))}
+            if tag == "select":
+                opts = []
+                for om in re.finditer(r"<option\b([^>]*)>(.*?)(?=<option\b|</select|$)", im.group(5), re.S | re.I):
+                    oa = _attrs(om.group(1))
+                    val = oa["value"] if "value" in oa else re.sub(r"\s+", " ", _strip_tags(om.group(2))).strip()
+                    opts.append({"value": val, "selected": _has_attr(om.group(1), "selected"),
+                                 "disabled": _has_attr(om.group(1), "disabled")})
+                pick = next((o for o in opts if o["selected"]), opts[0] if opts else None)
+                ftype, value = "select", (pick["value"] if pick else "")
+            elif tag == "textarea":
+                ftype, value = "textarea", html_lib.unescape(im.group(8)).lstrip("\n")
+            else:
+                ftype, value = (fa.get("type") or "text").lower(), fa.get("value", "")
+            entry: dict[str, Any] = {"name": name, "type": ftype, "value": value,
+                                     "checked": ftype in ("checkbox", "radio") and _has_attr(raw, "checked")}
+            if tag == "select":
+                entry["options"] = [o["value"] for o in opts]
+            if _has_attr(raw, "disabled"):
+                entry["disabled"] = True
+            if _has_attr(raw, "required"):
+                entry["required"] = True
+            for k in ("email", "number", "date"):
+                if _has_attr(raw, k):
+                    entry[k] = True
+            if fa.get("maxbyte", "").isdigit():
+                entry["maxbyte"] = int(fa["maxbyte"])
+            if fa.get("title"):
+                entry["title"] = fa["title"]
             if fa.get("id") in labels:
                 entry["label"] = labels[fa["id"]]
-            if "required" in fa or re.search(r"\brequired\b", im.group(2), re.I):
-                entry["required"] = True
             fields.append(entry)
-        forms.append({"name": a.get("name", ""), "id": a.get("id", ""), "action": a.get("action", ""), "method": (a.get("method") or "get").lower(), "fields": fields, "text": _strip_tags(body)[:3000]})
+        forms.append({
+            "name": a.get("name", ""), "id": a.get("id", ""), "action": a.get("action", ""),
+            "method": (a.get("method") or "get").lower(), "method_attr": a.get("method"),
+            "precheck": a.get("data-precheck", ""), "callback": a.get("data-callback", ""),
+            "fields": fields, "text": _strip_tags(body)[:3000],
+        })
     return forms
 
 
@@ -993,6 +1051,144 @@ def _form_public(f: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_UNSENT_TYPES = ("submit", "button", "image", "reset", "file")
+
+
+def _js_bytes(text: str) -> int:
+    """zenda String.getByte: the length plus one per character `escape` writes as %uXXXX."""
+    return sum(1 if ord(ch) <= 0xFF else 2 if ord(ch) <= 0xFFFF else 4 for ch in text)
+
+
+def _js_is_number(text: str) -> bool:
+    """zenda String.isNumber."""
+    v = text.strip()
+    if v.find("+") > 0 or v.find("-") > 0:
+        return False
+    v = v.replace(".", "", 1).replace(",", "").replace("-", "", 1).replace("+", "", 1)
+    return not v or bool(re.fullmatch(r"[0-9]+", v))
+
+
+def _form_check(fields: list[dict[str, Any]], sent: list[tuple[dict[str, Any], str]]) -> list[str]:
+    """zFormUtil.formcheck on the values about to go: required, email, number and maxbyte, for every enabled
+    field (the page stops at the first failure; here every failure is listed)."""
+    probs = []
+    sent_ids = {id(f): v for f, v in sent}
+    checked_radio = {f["name"] for f, _v in sent if f["type"] == "radio"}
+    for f in fields:
+        if f.get("disabled"):
+            continue
+        if f["type"] in ("checkbox", "radio"):
+            val = sent_ids.get(id(f), "")
+        else:
+            val = sent_ids.get(id(f), _s(f.get("value")))
+        title = f.get("title") or f.get("label") or f["name"]
+        if f.get("required"):
+            if f["type"] == "radio":
+                ok = f["name"] in checked_radio
+            elif f["type"] == "checkbox":
+                ok = id(f) in sent_ids
+            else:
+                ok = bool(val.strip())
+            if not ok:
+                probs.append(f"필수 항목 [{title}]이 비어 있어")
+        v = val.strip()
+        if f.get("email") and v and not re.fullmatch(r".+@.+\..{2,3}", v):
+            probs.append(f"[{title}]은 이메일 형식이어야 해")
+        if f.get("number") and not _js_is_number(val):
+            probs.append(f"[{title}]은 숫자만 돼")
+        if f.get("maxbyte") and _js_bytes(val) > f["maxbyte"]:
+            probs.append(f"[{title}]은 {f['maxbyte']}바이트 이하여야 해")
+    return probs
+
+
+def _precheck_body(page: str, name: str) -> str:
+    """The source of the page's `window[name]` precheck function, if the page defines it inline."""
+    if not name or not re.fullmatch(r"[A-Za-z_$][\w$]{0,60}", name):
+        return ""
+    m = re.search(r"function\s+" + re.escape(name) + r"\s*\(|\b" + re.escape(name) + r"\s*=\s*function\s*\(", page or "")
+    if not m:
+        return ""
+    i = page.find("{", m.end())
+    depth = 0
+    for j in range(i, min(len(page), i + 20000)):
+        if page[j] == "{":
+            depth += 1
+        elif page[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return page[m.start(): j + 1]
+    return page[m.start(): i + 2000]
+
+
+_FIELD_WRITE = re.compile(r"""\.val\(\s*[^)\s]|\.prop\(\s*['"](?:checked|value)|\.attr\(\s*['"](?:checked|value)['"]\s*,|\.(?:checked|value)\s*=[^=]""")
+
+
+def _form_request(form: dict[str, Any], plan: dict[str, Any], mem: list[dict[str, str]], given: set[str], *,
+                  idx: int, day: dt.date, page: str) -> dict[str, Any]:
+    """The request the page's form sends, built like the site's own scripts: zenda-site.js submits
+    `form[name='ajaxform']` through `submitAjax` with `$(form).serialize()` (document order; disabled,
+    unchecked and file/button fields left out; line breaks as CRLF) by the form's method, and adds
+    `ajax=y` only when that method is exactly "GET"; any other form is a normal browser submit."""
+    slot_vals = set(plan["slot_values"])
+    fields = form["fields"]
+    name_fields = [x for x in fields if x["type"] in ("text", "input") and _MEMBER_NAME_FIELD.search(x["name"]) and not _MEMBER_ID_FIELD.search(x["name"])]
+    id_fields = [x for x in fields if x["type"] in ("text", "input") and _MEMBER_ID_FIELD.search(x["name"])]
+    sent: list[tuple[dict[str, Any], str]] = []
+    ni = ii = 0
+    for x in fields:
+        n, t, v = x["name"], x["type"], _s(x.get("value"))
+        if x.get("disabled") or t in _UNSENT_TYPES:
+            continue
+        if t in ("checkbox", "radio"):
+            if re.fullmatch(r"\d+(,\d+)*", v) and (_SLOT_FIELD.search(n) or v in slot_vals):
+                if v in slot_vals:
+                    sent.append((x, v))
+                continue
+            if t == "checkbox" and (f"box:{n}" in given or (x.get("checked") and not x.get("required"))):
+                sent.append((x, v or "on"))
+            elif t == "radio" and x.get("checked"):
+                sent.append((x, v or "on"))
+            continue
+        if t == "select" and not x.get("options"):
+            continue  # jQuery: a select without options has no value
+        if any(x is f for f in name_fields):
+            v = mem[ni]["name"] if ni < len(mem) else v
+            ni += 1
+        elif any(x is f for f in id_fields):
+            v = mem[ii]["student_id"] if ii < len(mem) else v
+            ii += 1
+        sent.append((x, v))
+    pairs = [(f["name"], re.sub(r"\r?\n", "\r\n", v)) for f, v in sent]
+    out: dict[str, Any] = {"pairs": pairs, "problems": _form_check(fields, sent), "precheck_note": "", "error": None}
+    if len(mem) > max(len(name_fields), len(id_fields)):
+        out["problems"].append(f"예약 양식의 동반 이용자 칸은 {max(len(name_fields), len(id_fields))}명분인데 members가 {len(mem)}명이야")
+    if not any(v in slot_vals for _n, v in pairs):
+        out["error"] = ("slot_field_unknown", "예약 양식에서 시간 칸 입력을 찾지 못해서 보내지 않았어 (사이트 구조 확인 필요).")
+    action = form.get("action") or RESERVATION_PATH
+    ap = urllib.parse.urlparse(urllib.parse.urljoin(f"{ATHLETICS}{RESERVATION_PATH}?mode=form&facility_idx={idx}&date={day.isoformat()}", action))
+    if (ap.hostname or "").lower() != _ATH_HOST:
+        out["error"] = ("bad_action", "예약 양식이 다른 사이트로 보내게 돼 있어서 보내지 않았어.")
+    ajax = form.get("name") == "ajaxform"
+    raw_method = form.get("method_attr")
+    method = (raw_method or "GET").upper()
+    if ajax and raw_method == "GET":
+        pairs.append(("ajax", "y"))
+    out.update(method=method, path=ap.path + (("?" + ap.query) if ap.query else ""), want="json" if ajax else "html")
+    if ajax and form.get("precheck"):
+        body = _precheck_body(page, form["precheck"])
+        if not body:
+            out["precheck_note"] = f"사이트가 보내기 전에 부르는 검사 함수({form['precheck']})의 내용을 화면에서 찾지 못했어."
+            out["error"] = out["error"] or ("precheck_unknown", out["precheck_note"] + " 그 검사를 재현할 수 없어서 보내지 않았어. 사이트에서 직접 예약해 줘.")
+        elif _FIELD_WRITE.search(body):
+            out["precheck_note"] = f"사이트의 보내기 전 검사 함수({form['precheck']})가 양식 값을 바꿔."
+            out["error"] = out["error"] or ("precheck_unknown", out["precheck_note"] + " 그 값을 재현할 수 없어서 보내지 않았어. 사이트에서 직접 예약해 줘.")
+        else:
+            alerts = re.findall(r"alert\(\s*['\"](.*?)['\"]\s*\)", body)
+            out["precheck_note"] = (f"사이트가 보내기 전에 {form['precheck']} 검사를 해 (양식 값은 바꾸지 않아)."
+                                    + (" 그 검사의 안내: " + _scrub(" / ".join(alerts))[:300] if alerts else ""))
+    return out
+
+
 def sports_book(
     facility: Any,
     *,
@@ -1050,6 +1246,7 @@ def sports_book(
     form = None
     form_note = ""
     ac: Any = None
+    page = ""
     try:
         ac = _authed_client(client)
         page = _authed_html(ac, RESERVATION_PATH, {"mode": "form", "facility_idx": idx, "date": day.isoformat()})
@@ -1059,11 +1256,12 @@ def sports_book(
             pledge = re.search(r"서약[^\n]{0,40}\n?(.{0,1500})", form.get("text") or "", re.S)
             if pledge:
                 out["pledge_text"] = _scrub(pledge.group(0))[:1500]
-            extra = [x for x in form["fields"] if x["type"] == "checkbox" and not re.fullmatch(r"\d+(,\d+)*", x.get("value", ""))]
+            extra = [x for x in form["fields"] if x["type"] == "checkbox" and not x.get("disabled")
+                     and not re.fullmatch(r"\d+(,\d+)*", x.get("value", ""))]
             for x in extra:
                 cid = f"box:{x['name']}"
                 if not any(i["id"] == cid for i in out["needs_confirmation"]):
-                    out["needs_confirmation"] = out["needs_confirmation"] + [{"id": cid, "text": x.get("label") or x["name"], "required": bool(x.get("required"))}]
+                    out["needs_confirmation"] = out["needs_confirmation"] + [{"id": cid, "text": x.get("label") or x.get("title") or x["name"], "required": bool(x.get("required"))}]
         else:
             form_note = "로그인한 예약 화면에서 예약 양식을 찾지 못했어 (사이트 구조 확인 필요)."
     except auth.AuthRequiredError:
@@ -1071,11 +1269,20 @@ def sports_book(
     if form_note:
         out["form_note"] = form_note
 
+    req = _form_request(form, plan, mem, given, idx=idx, day=day, page=page) if form else None
+    if req:
+        out["request"] = {"method": req["method"], "path": req["path"], "fields": [n for n, _v in req["pairs"]]}
+        if req["problems"]:
+            out["form_problems"] = req["problems"]
+        if req["precheck_note"]:
+            out["precheck_note"] = req["precheck_note"]
+
     missing = [i["id"] for i in out["needs_confirmation"] if i.get("required") and i["id"] not in given]
     if problems:
         out["problems"] = problems
     if not execute:
         out["status"] = "preview"
+        out["note"] = UNVERIFIED_NOTE
         out["message"] = (
             "미리 보기야. 아무것도 보내지 않았어. 학생에게 needs_confirmation 문구를 보여 주고, 학생이 확인한 id만 confirm으로 넘긴 뒤 \ue000execute=true\ue001로 불러."
         )
@@ -1087,49 +1294,21 @@ def sports_book(
         out.update(ok=False, status="needs_confirmation", missing_confirmations=missing,
                    message="학생 본인이 확인해야 하는 항목이 남아서 보내지 않았어. 문구를 보여 주고 확인한 id를 confirm으로 넘겨.")
         return out
-    if not form:
+    if not form or not req:
         out.update(ok=False, status="no_form", message=form_note or "예약 양식을 찾지 못해서 보내지 않았어.")
         return out
-
-    data: dict[str, Any] = {}
-    slot_vals = set(plan["slot_values"])
-    name_fields = [x for x in form["fields"] if x["type"] in ("text", "input") and _MEMBER_NAME_FIELD.search(x["name"]) and not _MEMBER_ID_FIELD.search(x["name"])]
-    id_fields = [x for x in form["fields"] if x["type"] in ("text", "input") and _MEMBER_ID_FIELD.search(x["name"])]
-    ni = ii = 0
-    for x in form["fields"]:
-        n, t, v = x["name"], x["type"], x.get("value", "")
-        if t in ("submit", "button", "image", "reset", "file"):
-            continue
-        if t in ("checkbox", "radio"):
-            if re.fullmatch(r"\d+(,\d+)*", v or "") and (_SLOT_FIELD.search(n) or v in slot_vals):
-                if v in slot_vals:
-                    data.setdefault(n, []).append(v)
-                continue
-            if f"box:{n}" in given or (x.get("checked") and t == "radio"):
-                data.setdefault(n, []).append(v or "y")
-            continue
-        if x in name_fields:
-            data.setdefault(n, []).append(mem[ni]["name"] if ni < len(mem) else v)
-            ni += 1
-            continue
-        if x in id_fields:
-            data.setdefault(n, []).append(mem[ii]["student_id"] if ii < len(mem) else v)
-            ii += 1
-            continue
-        data.setdefault(n, []).append(v)
-    if not any(v in slot_vals for vals in data.values() for v in vals):
-        out.update(ok=False, status="slot_field_unknown", message="예약 양식에서 시간 칸 입력을 찾지 못해서 보내지 않았어 (사이트 구조 확인 필요).")
+    if req["error"]:
+        out.update(ok=False, status=req["error"][0], message=req["error"][1])
         return out
-    flat = {k: (vals if len(vals) > 1 else vals[0]) for k, vals in data.items()}
-    action = form.get("action") or RESERVATION_PATH
-    ap = urllib.parse.urlparse(urllib.parse.urljoin(ATHLETICS + RESERVATION_PATH, action))
-    if (ap.hostname or "").lower() != _ATH_HOST:
-        out.update(ok=False, status="bad_action", message="예약 양식이 다른 사이트로 보내게 돼 있어서 보내지 않았어.")
+    if req["problems"]:
+        out.update(ok=False, status="form_check_failed",
+                   message="사이트 화면이 보내기 전에 막는 입력이 있어서 보내지 않았어: " + "; ".join(req["problems"]))
         return out
-    path = ap.path + (("?" + ap.query) if ap.query else "")
-    if form.get("name") == "ajaxform":
-        flat["ajax"] = "y"
-    resp = ac.post(path, flat, want="json" if form.get("name") == "ajaxform" else "html", referer=f"{ATHLETICS}{RESERVATION_PATH}?mode=form&facility_idx={idx}&date={day.isoformat()}")
+    referer = f"{ATHLETICS}{RESERVATION_PATH}?mode=form&facility_idx={idx}&date={day.isoformat()}"
+    if req["method"] == "GET":
+        resp = (ac.get_json if req["want"] == "json" else ac.get_html)(req["path"], req["pairs"])
+    else:
+        resp = ac.post(req["path"], req["pairs"], want=req["want"], referer=referer)
     out["status"] = "sent"
     if isinstance(resp, dict):
         err = _int(resp.get("errcode"))
@@ -1178,7 +1357,7 @@ def sports_cancel(reservation: Any, *, execute: bool = False, client: Any = None
         return out
     out["request"] = {"method": "GET", "path": p.path + ("?" + p.query if p.query else "")}
     if not execute:
-        out.update(status="preview", message="미리 보기야. 아무것도 보내지 않았어. \ue000execute=true\ue001면 사이트의 취소 링크를 그대로 열어.")
+        out.update(status="preview", note=UNVERIFIED_NOTE, message="미리 보기야. 아무것도 보내지 않았어. \ue000execute=true\ue001면 사이트의 취소 링크를 그대로 열어.")
         return out
     resp = c.get_html(out["request"]["path"])
     alerts = re.findall(r"alert\(\s*['\"](.*?)['\"]\s*\)", resp or "")

@@ -1,0 +1,51 @@
+{
+ "screen": "/shine/uni/enro/eweb/TuitPartAply.html",
+ "containers": {
+  "search": [
+   [
+    "strSchyy",
+    ""
+   ],
+   [
+    "strShtmDetaShtmFg",
+    ""
+   ]
+  ],
+  "dFrmEnro220": [
+   [
+    "partAplyDt",
+    ""
+   ],
+   [
+    "partAplyStFgNm",
+    ""
+   ],
+   [
+    "guardPsnNm",
+    ""
+   ],
+   [
+    "fmRelCd",
+    ""
+   ],
+   [
+    "guardPsnTelno",
+    ""
+   ],
+   [
+    "guardConsnt",
+    "N"
+   ],
+   [
+    "partAplyResn",
+    ""
+   ]
+  ]
+ },
+ "disabled": {
+  "search": [
+   "strSchyy",
+   "strShtmDetaShtmFg"
+  ]
+ }
+}

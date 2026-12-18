@@ -1,0 +1,30 @@
+{
+ "screen": "/shine/uni/sreg/chgs/ChgsubAply.html",
+ "containers": {
+  "dFrmSreg513": [
+   [
+    "univCd",
+    ""
+   ],
+   [
+    "departmentCd",
+    ""
+   ],
+   [
+    "majorCd",
+    ""
+   ],
+   [
+    "aplyDayngtFg",
+    ""
+   ]
+  ],
+  "dFrmHurt200": [
+   [
+    "handTelno",
+    ""
+   ]
+  ]
+ },
+ "disabled": {}
+}
