@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Return-from-leave (복학) applications were never sent**: the save left out the fields SHINE's own form always sends (blank when unused: 사유, 입대·제대·귀가일자, 첨부, 취소 칸), and the school answered its "페이지를 찾을 수 없습니다" page. The row now carries the same blanks as the screen. Checked live: a 2027-1 일반복학 application was accepted and shows as 지도교수 승인대기. The withdrawal (자퇴) row gets its form's blanks the same way (not sent live).
+- **mySNU's error page is no longer read as a lost login**: that page (HTTP 200 on shine itself) was taken for an ended session, so the skill signed in again and then reported `[사이트 문제]`. It is now an ordinary school error that says the request was probably not processed.
+
 ## [1.4.1] - 2026-12-18
 
 ### Fixed

@@ -256,6 +256,9 @@ class ReturnTest(unittest.TestCase):
         self.assertEqual(body["SNU"]["accpStFg"], ss.APPLIED)
         self.assertEqual(body["MSV_SREG404"][0]["schyy"], "2099")
         self.assertEqual(body["MSV_SREG404"][0]["schregModFg"], "U030300015")
+        # The school answers an error page unless every field of its form is sent (blank when unused).
+        for k in ss._RETURN_FORM_BLANKS:
+            self.assertIn(k, body["MSV_SREG404"][0])
 
     def test_only_students_on_leave(self):
         c = FakeShine()

@@ -338,6 +338,17 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             c.call("/p.action", {}, "S")
 
+    def test_error_page_is_a_school_error_not_a_lost_login(self):
+        # SHINE's "page not found" page (an unknown action, or a save row missing a field) on shine itself.
+        page = "<html><h1>페이지를 찾을 수 없습니다.</h1></html>"
+        established: list[int] = []
+        c = self._client([_Opener([page])], established)
+        with self.assertRaises(RuntimeError) as cm:
+            c.call("/p.action", {}, "S")
+        self.assertNotIsInstance(cm.exception, sso.SESSION_ERRORS)
+        self.assertIn("오류 페이지", str(cm.exception))
+        self.assertEqual(len(established), 1)  # no second sign-in
+
     def test_redirect_off_shine_counts_as_expired(self):
         class Op(_Opener):
             def open(self, req, timeout=None):

@@ -35,6 +35,13 @@ SHINE_REFERER = f"{SHINE_ORIGIN}/mysnu/subIndex_haksa.html"
 _SESSION_HOSTS = ("my.snu.ac.kr", "shine.snu.ac.kr")
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 SESSION_EXPIRED_MARK = "MSG_R002"
+# SHINE answers this page (HTTP 200) for an unknown action and for a request its handler could not read,
+# e.g. a save whose row lacks fields the screen always sends. It is not a lost login.
+ERROR_PAGE_MARK = "페이지를 찾을 수 없습니다"
+ERROR_PAGE_MESSAGE = (
+    "마이스누가 요청을 처리하지 못하고 오류 페이지를 돌려줬어(보낸 내용이 학교 화면과 다를 수 있어). "
+    "처리되지 않았을 가능성이 크지만, 신청이었다면 내역을 다시 확인해 줘."
+)
 
 # SHINE program codes (menu ids) the calls are made under.
 PGM_MY_INFO = "S010101"
@@ -156,6 +163,8 @@ class ShineClient:
         if len(raw) > MAX_RESPONSE_BYTES:
             raise RuntimeError("마이스누 응답이 너무 커서 읽지 않았어.")
         text = raw.decode("utf-8", "replace")
+        if final_host == "shine.snu.ac.kr" and ERROR_PAGE_MARK in text and SESSION_EXPIRED_MARK not in text:
+            raise RuntimeError(ERROR_PAGE_MESSAGE)
         if SESSION_EXPIRED_MARK in text or final_host != "shine.snu.ac.kr":
             raise SessionExpired()
         try:
@@ -226,6 +235,8 @@ class ShineClient:
         except urllib.error.URLError as e:
             raise RuntimeError(f"마이스누 첨부파일 서버에 연결하지 못했어: {e.reason}") from e
         text = raw[:MAX_RESPONSE_BYTES].decode("utf-8", "replace")
+        if final_host == "shine.snu.ac.kr" and ERROR_PAGE_MARK in text and SESSION_EXPIRED_MARK not in text:
+            raise RuntimeError(ERROR_PAGE_MESSAGE)
         if SESSION_EXPIRED_MARK in text or final_host != "shine.snu.ac.kr":
             raise SessionExpired()
         return text

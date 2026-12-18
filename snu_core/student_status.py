@@ -703,6 +703,17 @@ def _window_term(wins: list[dict[str, Any]]) -> tuple[str, str]:
     return "", ""
 
 
+_RETURN_FORM_BLANKS = (
+    "accpStFgNm", "schregModResnFg", "strSchregModResnFg", "enstDt", "dcmiDt", "hmcmDt",
+    "attachNo", "attachNoNm", "cnclAplyDt", "schregModCnclAplyResnFg", "cnclResn",
+)
+
+_WITHDRAW_FORM_BLANKS = (
+    "accpStFgNm", "schregModResnFg", "schregModResn", "attachNo", "attachNoNm",
+    "cnclAplyDt", "schregModCnclAplyResnFg", "cnclResn",
+)
+
+
 def _plan_return(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _Plan) -> None:
     pgm = plan.pgm
     sys_fg = _sys_fg(u)
@@ -757,6 +768,10 @@ def _plan_return(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: 
             "posiDeptCd": _s(p.get("posiDeptCd")) or u.get("posi_dept", ""), "stuno": _s(p.get("stuno")) or u["user_no"],
             "thtmShyr": _s(p.get("thtmShyr")), "regFg": _s(p.get("enroReg")), "rowStatus": "insert",
         }
+        # SHINE's screen builds a new row from every field of its form (empty when unused); the server
+        # answers its "page not found" page when one of them is missing, so send the same blanks.
+        for k in _RETURN_FORM_BLANKS:
+            row.setdefault(k, "")
         row["schregModFg"] = _return_kind(cur, row["regFg"])
     kind = _s(row.get("schregModFg")) or _return_kind(cur, _s(row.get("regFg")))
     military = kind in ("U030300016", "U030300018")
@@ -853,6 +868,8 @@ def _plan_withdraw(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan
             "thtmShyr": _s(info.get("shyr")), "bacctNoYn": "N", "bankFg": _s(info.get("bankFg")), "bacctNo": _s(info.get("bacctNo")),
             "depotrNm": _s(info.get("depotrNm")), "rowStatus": "insert",
         }
+        for k in _WITHDRAW_FORM_BLANKS:  # same blanks as SHINE's form (see _RETURN_FORM_BLANKS)
+            row.setdefault(k, "")
     reasons = [r for r in codes["U0304"] if r["up"] == "U030300026"]
     rc = sf.pick_code(reasons, a.get("reason"), what="자퇴 사유") if _s(a.get("reason")) else ""
     if not rc:
