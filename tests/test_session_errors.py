@@ -152,12 +152,13 @@ class LibraryDownloadThroughBrowserTest(_Data):
                     return _json.dumps({"pageTitle": "논문", "candidates": [TestCase.LANDED + ".pdf"]})
                 return False
 
+            def page_cookies(self):
+                # what the proxied page sees: its proxy session (and, say, a stray SSO cookie)
+                return [*STATE_A["cookies"],
+                        {"name": "ezp", "value": "proxy", "domain": "pub-example.libproxy.snu.ac.kr", "path": "/"}]
+
             def save_state(self, out):
-                # the browser's whole jar: the SSO login, the proxy session and a publisher cookie
-                paths.write_private_json(out, {"cookies": [*STATE_A["cookies"],
-                    {"name": "ezp", "value": "proxy", "domain": "pub-example.libproxy.snu.ac.kr", "path": "/"},
-                    {"name": "pub", "value": "x", "domain": "pub.example", "path": "/"}]})
-                return True
+                raise AssertionError("a full state dump stalls the server browser for ~30 s")
 
             def wait(self, _s):
                 pass
@@ -621,6 +622,7 @@ class ActionStartTest(_Data):
         browser.get_url.return_value = "https://www.example.org/open-book"
         browser.load_state.return_value = True
         browser.eval_js.return_value = "본문"
+        browser.page_cookies.return_value = []
         with mock.patch.object(library, "get_browser_adapter", return_value=browser), \
                 mock.patch.object(library.sso, "settle_browser", return_value="https://www.example.org/open-book"):
             self.assertTrue(library.library_web_view("current", action="text")["ok"])

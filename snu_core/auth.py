@@ -984,18 +984,39 @@ def commit_login(state: dict[str, Any]) -> dict[str, Any]:
         "browser_state_saved": True,
         "data_dir": str(paths.get_data_dir()),
     }
+    import concurrent.futures as cf
+    import contextvars
+
+    def library() -> str:
+        return str(decode_jwt_payload(refresh_user_jwt()).get("userName") or "")
+
+    def etl() -> str:
+        return str(refresh_etl_session().get("userName") or "")
+
     with sso.Binding.taken_now().active():  # what follows belongs to the login just saved
-        try:
-            out["user_name"] = decode_jwt_payload(refresh_user_jwt()).get("userName")
-            out["library"] = "ok"
-        except Exception as e:  # noqa: BLE001 - reported, the login stays saved
-            out["library"] = "도서관 출입증은 아직 못 받았어: " + security.sanitize_error_text(str(e))[:160]
-        try:
-            etl = refresh_etl_session()
-            out["etl"] = "ok"
-            out.setdefault("user_name", etl.get("userName"))
-        except Exception as e:  # noqa: BLE001
-            out["etl"] = "eTL은 아직 못 열었어: " + security.sanitize_error_text(str(e))[:160]
+        # The library and eTL are different servers, opened side by side. The library stays on this
+        # thread: its renewal takes the browser lock this thread may already hold (`auth save`), which
+        # another thread would wait on. eTL takes no such lock; it runs in a copy of this context so it
+        # belongs to the login just saved too.
+        with cf.ThreadPoolExecutor(max_workers=1) as ex:
+            etl_job = ex.submit(contextvars.copy_context().run, etl)
+            results: dict[str, Any] = {}
+            try:
+                results["library"] = library()
+            except Exception as e:  # noqa: BLE001 - reported, the login stays saved
+                results["library"] = e
+            try:
+                results["etl"] = etl_job.result()
+            except Exception as e:  # noqa: BLE001
+                results["etl"] = e
+        for name, failed_msg in (("library", "도서관 출입증은 아직 못 받았어: "), ("etl", "eTL은 아직 못 열었어: ")):
+            got = results[name]
+            if isinstance(got, Exception):
+                out[name] = failed_msg + security.sanitize_error_text(str(got))[:160]
+            else:
+                out[name] = "ok"
+                if got:
+                    out.setdefault("user_name", got)
     clean = security.deep_sanitize_output(out, redact_error_paths=True)
     assert isinstance(clean, dict)
     return clean

@@ -104,6 +104,7 @@ def _validate_nav_url(url: str) -> str:
     return security.validate_external_url(u)
 
 
+_DUMP_STALL_SEC = 31.0  # how long the server browser stops answering after a state dump
 _LOAD_FAILED = "페이지를 불러오지 못했어(학교나 출판사 서버가 답하지 않았어). 로그인 문제는 아니니 잠시 뒤 다시 해 줘."
 
 
@@ -1141,6 +1142,17 @@ class LocalCDPBrowserAdapter:
                     pass
         self._proc = None
 
+    def page_cookies(self) -> list[dict[str, Any]] | None:
+        """The cookies the current page sees."""
+        try:
+            res = self._cdp_call("Network.getCookies")
+        except security.SecurityPolicyError:
+            raise
+        except Exception:  # noqa: BLE001 - none to hand over: the caller keeps nothing
+            return None
+        items = res.get("cookies") if isinstance(res, dict) else None
+        return [c for c in items if isinstance(c, dict)] if isinstance(items, list) else None
+
     def close_role_tab_and_maybe_browser(self) -> None:
         port = self._port
         tid = self._target_id
@@ -1206,9 +1218,25 @@ class ServerBrowserAdapter:
         self.tab_role = tab_role
         self.require_existing_tab = require_existing_tab
 
+    def _busy_file(self) -> Path:
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in self.profile)[:60]
+        return paths.get_data_dir() / f"server_browser_busy.{safe}.json"
+
+    def _wait_until_free(self) -> None:
+        """A state dump leaves the server browser's daemon unable to answer for ~30 s (measured
+        2026-12-18): a command sent meanwhile would hang or fail, so it waits out the rest first."""
+        try:
+            until = float((paths.read_private_json(self._busy_file()) or {}).get("until") or 0)
+        except (TypeError, ValueError, OSError):
+            return
+        left = until - time.time()
+        if 0 < left <= _DUMP_STALL_SEC + 5:
+            time.sleep(left)
+
     def _run(
         self, args: list[str], timeout: int = 45, stdin_text: str | None = None
     ) -> subprocess.CompletedProcess[str]:
+        self._wait_until_free()
         return subprocess.run(
             ["server-browser", "--profile", self.profile, *args],
             input=stdin_text,
@@ -1325,17 +1353,42 @@ class ServerBrowserAdapter:
             raise _browser_unavailable()
         return proc
 
-    def save_state(self, state_path: Path) -> bool:
-        # A busy server (many browser processes) can take well over 20 s to dump state:
-        # wait longer and try once more instead of failing the whole login-backed call.
-        proc = None
-        for limit in (60, 90):
-            try:
-                proc = self._run(["state", "save", str(state_path)], timeout=limit)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        if proc is not None and proc.returncode == 0 and paths.is_valid_browser_state_file(state_path):
+    def save_state(self, state_path: Path, *, limit_sec: float = 90.0) -> bool:
+        """Dump the browser's cookies into `state_path` (a fresh, empty temp file).
+
+        The server browser writes the file within a second or two, but its command often goes on
+        waiting ~30 s for the daemon's reply and then reports a failure. So the file is watched
+        while the command runs, and taken as soon as it holds a complete state."""
+        # start from an empty file: only what this dump writes can count as complete
+        state_path.write_text("", encoding="utf-8")
+        self._wait_until_free()
+        started = time.time()
+        proc = subprocess.Popen(
+            ["server-browser", "--profile", self.profile, "state", "save", str(state_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + limit_sec
+        try:
+            while time.monotonic() < deadline:
+                done = proc.poll() is not None
+                if paths.is_valid_browser_state_file(state_path):  # parses whole: never a half-written file
+                    break
+                if done:
+                    break
+                time.sleep(0.2)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                # the daemon goes on stalling after its client is stopped: later commands wait it out
+                try:
+                    paths.write_private_json(self._busy_file(), {"until": started + _DUMP_STALL_SEC})
+                except OSError:
+                    pass
+        if paths.is_valid_browser_state_file(state_path):
             try:
                 os.chmod(state_path, 0o600)
             except OSError:
@@ -1395,6 +1448,7 @@ class ServerBrowserAdapter:
     ) -> dict[str, Any]:
         safe_u = _validate_nav_url(login_url)
         _preflight_validate_redirect_chain(safe_u)
+        self._wait_until_free()
         cmd = [
             "server-browser",
             "view",
@@ -1430,6 +1484,7 @@ class ServerBrowserAdapter:
             return {"ok": True, "mode": "remote_card", "raw": proc.stdout.strip()}
 
     def stop_interactive_view(self) -> None:
+        self._wait_until_free()
         subprocess.run(
             ["server-browser", "view-stop", "--profile", self.profile],
             stdin=subprocess.DEVNULL,
@@ -1438,6 +1493,20 @@ class ServerBrowserAdapter:
             encoding="utf-8",
             errors="replace",
         )
+
+    def page_cookies(self) -> list[dict[str, Any]] | None:
+        """The cookies the current page sees (no state dump: answers at once, no stall afterwards)."""
+        proc = self._run(["cookies", "get", "--json"], timeout=20)
+        if proc.returncode != 0:
+            return None
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except ValueError:
+            return None
+        items = data.get("data") if isinstance(data, dict) else None
+        if isinstance(items, dict):
+            items = items.get("cookies")
+        return [c for c in items if isinstance(c, dict)] if isinstance(items, list) else None
 
     def close_role_tab_and_maybe_browser(self) -> None:
         self.stop_interactive_view()

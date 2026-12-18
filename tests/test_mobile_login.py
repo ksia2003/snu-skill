@@ -230,6 +230,24 @@ class CommitLoginTest(_Tmp):
             r = self._commit(sso.ALIVE, library=None, etl=None)
         self.assertEqual((r["library"], r["etl"]), ("ok", "ok"))
 
+    def test_saving_under_the_browser_lock_does_not_wait_on_itself(self):
+        # `auth save` holds the browser lock; the library renewal takes it again (on the same thread,
+        # fine), eTL takes none: nothing may wait on the lock this save already holds
+        import time as _t
+
+        def real_browser_lock():
+            return paths.file_lock(self.dir / "browser.lock", timeout_sec=3.0)
+
+        def library():
+            with real_browser_lock():
+                return None
+
+        start = _t.monotonic()
+        with real_browser_lock():
+            r = self._commit(sso.ALIVE, library=library, etl=None)
+        self.assertLess(_t.monotonic() - start, 2.0)
+        self.assertEqual((r["library"], r["etl"]), ("ok", "ok"))
+
     def test_unfinished_login_is_not_saved(self):
         with self.assertRaises(sso.SignedOut) as ctx:
             self._commit(sso.SIGNED_OUT)

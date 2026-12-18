@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-18
+
+### Fixed
+- **Saving a login takes about 12 s instead of 40 s**: on the server browser, the cookie dump is written within two seconds but its command then waits about 30 s for a reply that doesn't come. The dump is now taken as soon as the file is complete, and the library pass and eTL are opened side by side (the library on the thread that holds the browser lock, so neither waits on the other).
+- **The library viewer and full-text download take about 9 s instead of 30-40 s**: they wrote the browser's whole cookie jar back after every page, which stalls the server browser for about 30 s. They now keep only the proxied page's own cookies, read without that stall.
+- **A browser command right after a cookie dump no longer fails**: the server browser stops answering for about 30 s after a dump even when its command is stopped; later commands wait out the rest instead of reporting "[브라우저 문제]".
+
+### Tests
+- 914 tests. A save under the browser lock is checked not to wait on itself (it hung when the library ran on another thread), and a dump that is taken early, a target file that already held a state, and the wait after a stall are checked.
+
 ## [1.4.0] - 2026-12-18
 
 ### Changed

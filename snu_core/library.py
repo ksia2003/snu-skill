@@ -469,11 +469,16 @@ def _keep_library_cookies(browser: Any, opened_from: str) -> None:
     """Keep the browser's library homepage and off-campus proxy sessions for next time (and for the
     HTTP download right after). Nothing else of the browser is written back, and only into the
     login they were opened with."""
-    with paths.private_temp_json({"cookies": [], "origins": []}) as tmp:
-        if not paths.save_browser_state(browser, tmp):
-            return
-        state = paths.read_private_json(tmp) or {}
-    cookies = [c for c in state.get("cookies") or [] if _library_cookie(c)]
+    # the proxied page's own cookies are the ones the HTTP download right after needs; read without a
+    # full state dump (the server browser stops answering for ~30 s after one)
+    got = browser.page_cookies() if hasattr(browser, "page_cookies") else None
+    if not got:
+        return
+    cookies = [
+        {k: c.get(k) for k in ("name", "value", "domain", "path", "expires", "secure", "httpOnly", "sameSite") if k in c}
+        for c in got if isinstance(c, dict)
+    ]
+    cookies = [c for c in cookies if _library_cookie(c)]
     hosts = {str(c.get("domain") or "").lower().lstrip(".") for c in cookies} | {"lib.snu.ac.kr", "libproxy.snu.ac.kr"}
     try:
         paths.merge_site_cookies(cookies, hosts, opened_from=opened_from)

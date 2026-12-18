@@ -169,6 +169,87 @@ class LocalBrowserLoadStateTest(_StateDir):
             self.assertIs(lb.load_state(self.state_fp), False)
 
 
+class ServerStateSaveTest(unittest.TestCase):
+    """The server browser writes its dump at once but its command hangs ~30 s for a reply: the dump is
+    taken as soon as it is complete, and the hanging command is stopped."""
+
+    def setUp(self):
+        self._data = tempfile.TemporaryDirectory()
+        self.addCleanup(self._data.cleanup)
+        env = mock.patch.dict(os.environ, {"SNU_DATA_DIR": self._data.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_commands_after_a_stopped_dump_wait_out_the_stall(self):
+        import subprocess as sp
+
+        sb = browser_mod.ServerBrowserAdapter(profile="snu_unit")
+        slept = []
+        paths.write_private_json(sb._busy_file(), {"until": __import__("time").time() + 10})
+        with mock.patch.object(browser_mod.time, "sleep", side_effect=slept.append), \
+                mock.patch.object(browser_mod.subprocess, "run", return_value=sp.CompletedProcess([], 0, "", "")):
+            sb._run(["get", "url"])
+        self.assertEqual(len(slept), 1)
+        self.assertGreater(slept[0], 5)
+
+    def _save(self, write_after, ends_on_its_own=False):
+        import time as _t
+
+        sb = browser_mod.ServerBrowserAdapter(profile="snu_unit")
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / ".cand_state.x.json"
+            out.write_text("", encoding="utf-8")
+            start = _t.monotonic()
+
+            class Proc:
+                terminated = False
+
+                def poll(self):
+                    if _t.monotonic() - start > write_after and not out.read_text():
+                        out.write_text(json.dumps(STATE), encoding="utf-8")
+                    return 1 if ends_on_its_own and _t.monotonic() - start > write_after + 0.1 else None
+
+                def terminate(self):
+                    Proc.terminated = True
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch.object(browser_mod.subprocess, "Popen", return_value=Proc()):
+                ok = sb.save_state(out, limit_sec=1.0 if write_after > 10 else 5.0)
+            return ok, _t.monotonic() - start, Proc.terminated
+
+    def test_dump_taken_without_waiting_for_the_reply(self):
+        ok, took, terminated = self._save(write_after=0.3)
+        self.assertTrue(ok)
+        self.assertLess(took, 2.0)
+        self.assertTrue(terminated)
+
+    def test_a_target_file_that_already_holds_a_state_is_not_taken_for_the_dump(self):
+        # callers may hand over a temp file pre-filled with an empty state (the library viewer does)
+        sb = browser_mod.ServerBrowserAdapter(profile="snu_unit")
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / ".tmp_state.x.json"
+            out.write_text(json.dumps({"cookies": [], "origins": []}), encoding="utf-8")
+
+            class Proc:
+                def poll(self):
+                    return 1  # the command ends without writing anything
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch.object(browser_mod.subprocess, "Popen", return_value=Proc()):
+                self.assertFalse(sb.save_state(out, limit_sec=2.0))
+
+    def test_no_dump_within_the_limit_is_no_state(self):
+        ok, took, _ = self._save(write_after=99)
+        self.assertFalse(ok)
+
+
 class PageThatDidNotLoadTest(unittest.TestCase):
     """The browser's own error page after a navigation is a page that did not load, not a blocked
     address; a real off-policy address is still refused as a security matter."""
