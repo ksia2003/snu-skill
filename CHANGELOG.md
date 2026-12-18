@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-18
+
+### Fixed
+- **Medical-campus notice boards (치의학대학원) paired each post with the next row's title and date, and appended the poster's name to the title**: on the dentistry layout the post link sits inside the subject, which the reader didn't expect, so a click opened a different notice. Each subject is now paired with the id inside or just before it and the first date after it; the poster's name is never read. Checked live: 26 posts read correctly where 15 misaligned ones were before.
+- **Course syllabus took about 50 s during winter**: the school's course search answers in anywhere from 0.5 to 25 s, and a winter search that found nothing then searched next year's 1학기, one after the other. The first page of that next semester is now fetched at the same time (in a background thread nothing waits for when the winter term has the course, at most one such look-ahead per process, and reused when it is needed), and requests to the course server are capped at two at a time across the whole process. Checked live: 8-23 s instead of 50 s.
+- **A board whose server trickles one connection no longer fails**: a first try slower than 15 s is given up and made once more on a fresh connection (25 s limit); dentistry.snu.ac.kr answers one connection in a second and trickles the next for half a minute. Checked live: the dentistry board reads in about 16 s instead of failing.
+- **Reading every board** (`--all`) measured live at 112 s for 132 boards (217 s before 1.3.2), without the campus firewall blocking the address.
+
 ## [1.3.2] - 2026-12-18
 
 ### Changed

@@ -151,7 +151,7 @@ class CompressedPageTest(unittest.TestCase):
         with mock.patch.object(dept_notices, "_paced", side_effect=lambda host, call, **kw: call()):
             with mock.patch.object(dept_notices, "_http_get_once", wraps=dept_notices._http_get_once) as once:
                 calls = []
-                once.side_effect = lambda req, url, host: calls.append(dict(req.header_items())) or ("ok", url)
+                once.side_effect = lambda req, url, host, *rest: calls.append(dict(req.header_items())) or ("ok", url)
                 dept_notices._http_get(self.URL)
         self.assertEqual(calls[0].get("Accept-encoding"), "gzip")
         (text, _), _ = self._get(gzip.compress(html.encode()), {"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"})

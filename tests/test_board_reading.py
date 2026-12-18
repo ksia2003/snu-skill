@@ -362,5 +362,40 @@ class PoolLanesTest(unittest.TestCase):
         self.assertLessEqual(busy["peak"], dn.PER_HOST_PARALLEL)
 
 
+
+class SlowFirstTryTest(unittest.TestCase):
+    def test_a_slow_first_connection_is_made_again(self):
+        calls = []
+
+        def once(req, url, host, limit=dn.REQUEST_DEADLINE):
+            calls.append(limit)
+            if len(calls) == 1:
+                raise dn._too_slow()
+            return "ok", url
+
+        with mock.patch.object(dn, "_http_get_once", side_effect=once):
+            self.assertEqual(dn._http_get("https://dentistry.snu.ac.kr/x")[0], "ok")
+        self.assertEqual(calls, [dn.FIRST_TRY_DEADLINE, dn.REQUEST_DEADLINE])
+
+    def test_waiting_for_the_headers_too_long_is_also_retried(self):
+        calls = []
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(1)
+                raise TimeoutError("timed out")
+
+        with mock.patch.object(dn.security, "build_safe_opener", return_value=Opener()):
+            with self.assertRaises(RuntimeError):
+                dn._http_get("https://dentistry.snu.ac.kr/x")
+        self.assertEqual(len(calls), 2)
+
+    def test_two_slow_tries_give_up(self):
+        with mock.patch.object(dn, "_http_get_once", side_effect=lambda *a, **k: (_ for _ in ()).throw(dn._too_slow())):
+            with self.assertRaises(RuntimeError) as cm:
+                dn._http_get("https://dentistry.snu.ac.kr/x")
+        self.assertIn("늦어서", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

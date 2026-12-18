@@ -64,6 +64,140 @@ class SugangWinterDefaultTermTests(unittest.TestCase):
         self.assertEqual((res["year"], res["semester_label"]), (2026, "2학기"))
         self.assertEqual(res["count"], 1)
 
+    def test_winter_and_next_semester_are_searched_at_the_same_time(self):
+        # each search can take 15-25 s on the school's side; two in a row doubled the wait
+        import threading
+
+        site = _winter_site(True)
+        both_in = threading.Barrier(2, timeout=2)
+
+        def fetch(path, *a, **k):
+            if "cc100InterfaceSrch" in path:
+                both_in.wait()  # raises if the second search only starts after the first ends
+            return site(path, *a, **k)
+
+        with mock.patch.object(sugang, "_sugang_fetch", side_effect=fetch):
+            res = sugang.sugang_search("반응공학")
+        self.assertEqual((res["year"], res["semester_label"]), (2027, "1학기"))
+
+    def _site(self, *, winter_has_course, next_fails=False, hold=None, log=None):
+        """`_winter_site`, but the winter term can hold the course, the next 1학기 can be slow or fail,
+        and every search request is logged as (year, term, page)."""
+        base = _winter_site(True)
+
+        def fake(path, *, form=None, is_ajax=False, timeout=15.0):
+            f = form or {}
+            if "cc100InterfaceSrch" in path:
+                term = (f.get("srchOpenSchyy"), f.get("srchOpenShtm"), f.get("pageNo"))
+                if log is not None:
+                    log.append(term)
+                if term[:2] == ("2026", "U000200002U000300002") and winter_has_course:
+                    return _ITEM_HTML.format(year="2026", shtm="U000200002").encode("utf-8")
+                if term[:2] == ("2027", "U000200001U000300001"):
+                    if hold is not None:
+                        hold.wait(5)
+                    if next_fails:
+                        raise RuntimeError("다음 학기 실패")
+            return base(path, form=form, is_ajax=is_ajax, timeout=timeout)
+
+        return fake
+
+    def test_found_in_winter_does_not_wait_for_or_fail_on_the_next_semester(self):
+        import threading
+        import time as real_time
+
+        hold = threading.Event()
+        with mock.patch.object(sugang, "_sugang_fetch", side_effect=self._site(winter_has_course=True, next_fails=True, hold=hold)):
+            start = real_time.monotonic()
+            res = sugang.sugang_search("반응공학")
+            took = real_time.monotonic() - start
+            hold.set()
+            for _ in range(100):  # let the look-ahead finish before the patch is undone
+                if sugang._LOOK_AHEAD.acquire(blocking=False):
+                    sugang._LOOK_AHEAD.release()
+                    break
+                real_time.sleep(0.01)
+        self.assertEqual(res["count"], 1)
+        self.assertNotIn("auto_fallback_from_seasonal", res)
+        self.assertLess(took, 1.0)
+
+    def test_empty_winter_passes_on_the_next_semesters_error(self):
+        with mock.patch.object(sugang, "_sugang_fetch", side_effect=self._site(winter_has_course=False, next_fails=True)):
+            with self.assertRaises(RuntimeError):
+                sugang.sugang_search("반응공학")
+
+    def test_the_looked_ahead_page_is_reused_not_fetched_again(self):
+        log = []
+        base = self._site(winter_has_course=False, log=log)
+        one = _ITEM_HTML.format(year="2027", shtm="U000200001")
+        head, item = one.split('<div class="course-info-list">', 1)
+
+        def fake(path, *, form=None, **kw):
+            f = form or {}
+            got = base(path, form=form, **kw)
+            if "cc100InterfaceSrch" in path and f.get("srchOpenSchyy") == "2027":
+                n = 10 if f.get("pageNo") == "1" else 1  # 11 courses: a full first page and one more
+                body = head.replace(">1</em>", ">11</em>") + ('<div class="course-info-list">' + item) * n
+                return body.encode("utf-8")
+            return got
+
+        with mock.patch.object(sugang, "_sugang_fetch", side_effect=fake):
+            res = sugang.sugang_search("반응공학", limit=20)
+        self.assertEqual(res["year"], 2027)
+        self.assertEqual(log.count(("2027", "U000200001U000300001", "1")), 1)
+        self.assertEqual(log.count(("2027", "U000200001U000300001", "2")), 1)
+
+    def test_no_thread_for_the_look_ahead_falls_back_to_one_after_the_other(self):
+        with mock.patch.object(sugang, "_in_background", side_effect=RuntimeError("can't start new thread")), \
+                mock.patch.object(sugang, "_sugang_fetch", side_effect=self._site(winter_has_course=False)):
+            res = sugang.sugang_search("반응공학")
+        self.assertEqual(res["year"], 2027)
+        self.assertTrue(sugang._LOOK_AHEAD.acquire(blocking=False))  # the slot was given back
+        sugang._LOOK_AHEAD.release()
+
+    def test_only_one_look_ahead_at_a_time(self):
+        self.assertTrue(sugang._LOOK_AHEAD.acquire(blocking=False))  # another search is already looking ahead
+        try:
+            log = []
+            with mock.patch.object(sugang, "_sugang_fetch", side_effect=self._site(winter_has_course=True, log=log)):
+                sugang.sugang_search("반응공학")
+            self.assertEqual([x[:2] for x in log], [("2026", "U000200002U000300002")])
+        finally:
+            sugang._LOOK_AHEAD.release()
+
+    def test_at_most_two_requests_reach_the_course_server_at_once(self):
+        import io
+        import threading
+        import time as real_time
+
+        now = {"n": 0, "peak": 0}
+        lock = threading.Lock()
+
+        class Resp(io.BytesIO):
+            def geturl(self):
+                return "https://sugang.snu.ac.kr/sugang/cc/cc100InterfaceSrch.action"
+
+            def __exit__(self, *a):
+                with lock:
+                    now["n"] -= 1
+                return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                with lock:
+                    now["n"] += 1
+                    now["peak"] = max(now["peak"], now["n"])
+                real_time.sleep(0.05)
+                return Resp(b"{}")
+
+        with mock.patch.object(sugang.security, "build_safe_opener", return_value=Opener()):
+            threads = [threading.Thread(target=sugang._sugang_fetch, args=("/sugang/cc/cc100ajax.action",)) for _ in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(5)
+        self.assertEqual(now["peak"], 2)
+
     def test_explicit_winter_still_has_no_fallback(self):
         with mock.patch.object(sugang, "_sugang_fetch", side_effect=_winter_site(True)):
             res = sugang.sugang_search("반응공학", semester="winter")

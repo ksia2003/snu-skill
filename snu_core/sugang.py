@@ -29,6 +29,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import concurrent.futures as cf
 import hashlib
 import html
 import json
@@ -36,12 +37,13 @@ import math
 import os
 import re
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import clock, etl, library, paths, security, sugang_depts
 from .adapters import delivery, pdf
@@ -52,6 +54,10 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) snu-skill/0.4"
 SUGANG_HOST = "https://sugang.snu.ac.kr"
 SHINE_DOWNLOAD_URL = "https://shine.snu.ac.kr/com/download/noflt/downloadWebFile.action"
 
+# At most two requests to the course server at a time, across every search running in this process
+# (the campus firewall blocks addresses that open many connections at once).
+_SUGANG_SLOTS = threading.BoundedSemaphore(2)
+_LOOK_AHEAD = threading.BoundedSemaphore(1)
 MAX_SUGANG_HTTP_BYTES = 4 * 1024 * 1024        # 4 MiB hard ceiling on HTML/JSON responses
 MAX_SYLLABUS_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25 MiB hard ceiling on syllabus files
 MAX_SEAT_DETAIL_SECTIONS = 10
@@ -194,7 +200,7 @@ def _sugang_fetch(
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
     opener = security.build_safe_opener(require_https=True, allowed_hosts={"sugang.snu.ac.kr"})
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with _SUGANG_SLOTS, opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl() or url
             _assert_sugang_url(final_url, allow_shine=False)
             raw = resp.read(MAX_SUGANG_HTTP_BYTES + 1)
@@ -1017,6 +1023,40 @@ def _professor_matches(filter_prof: str, actual_prof: str) -> bool:
     return bool(ap and fp in ap)
 
 
+def _search_form(
+    *,
+    open_year: int,
+    shtm_fg: str,
+    deta_fg: str,
+    page: int,
+    code_filter: str,
+    name_filter: str,
+    professor: str,
+    course_type_code: str,
+    grade_year: int | None,
+    available_only: bool,
+    extra_form: dict[str, str] | None,
+) -> dict[str, Any]:
+    form: dict[str, Any] = {
+        "workType": "S",
+        "pageNo": str(page),
+        "srchOpenSchyy": str(open_year),
+        "srchOpenShtm": f"{shtm_fg}{deta_fg}",
+        "srchSbjtCd": code_filter,
+        "srchSbjtNm": name_filter,
+        "srchProfNm": professor,
+    }
+    if course_type_code:
+        form["srchOpenSubmattCorsFg"] = course_type_code
+    if grade_year is not None:
+        form["srchOpenShyr"] = str(grade_year)
+    if available_only:
+        form["srchIsAplyAvailable"] = "Y"
+    if extra_form:
+        form.update(extra_form)
+    return form
+
+
 def _execute_sugang_search_once(
     *,
     open_year: int,
@@ -1033,7 +1073,9 @@ def _execute_sugang_search_once(
     limit: int,
     include_blank_professor: bool = False,
     extra_form: dict[str, str] | None = None,
+    first_page: cf.Future | None = None,
 ) -> tuple[int, int, bool, list[dict[str, Any]]]:
+    """Search one term. `first_page`, when given, is the raw answer for `page` fetched ahead of time."""
     pages_needed = max(1, min(3, (limit + 9) // 10))
     collected: list[dict[str, Any]] = []
     total_reported = 0
@@ -1042,25 +1084,17 @@ def _execute_sugang_search_once(
 
     for offset_idx in range(pages_needed):
         cur_page = page + offset_idx
-        form: dict[str, Any] = {
-            "workType": "S",
-            "pageNo": str(cur_page),
-            "srchOpenSchyy": str(open_year),
-            "srchOpenShtm": f"{shtm_fg}{deta_fg}",
-            "srchSbjtCd": code_filter,
-            "srchSbjtNm": name_filter,
-            "srchProfNm": professor,
-        }
-        if course_type_code:
-            form["srchOpenSubmattCorsFg"] = course_type_code
-        if grade_year is not None:
-            form["srchOpenShyr"] = str(grade_year)
-        if available_only:
-            form["srchIsAplyAvailable"] = "Y"
-        if extra_form:
-            form.update(extra_form)
-
-        raw = _sugang_fetch("/sugang/cc/cc100InterfaceSrch.action", form=form)
+        if offset_idx == 0 and first_page is not None:
+            raw = first_page.result()
+        else:
+            raw = _sugang_fetch(
+                "/sugang/cc/cc100InterfaceSrch.action",
+                form=_search_form(
+                    open_year=open_year, shtm_fg=shtm_fg, deta_fg=deta_fg, page=cur_page, code_filter=code_filter,
+                    name_filter=name_filter, professor=professor, course_type_code=course_type_code,
+                    grade_year=grade_year, available_only=available_only, extra_form=extra_form,
+                ),
+            )
         tot, explicit_tot, batch = _parse_sugang_search_html_with_meta(raw.decode("utf-8", "replace"))
         if offset_idx == 0:
             total_reported = tot
@@ -1085,6 +1119,22 @@ def _execute_sugang_search_once(
             break
 
     return total_reported, raw_seen, explicit_zero_confirmed, collected[:limit]
+
+
+def _in_background(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> cf.Future:
+    """Start `fn` in a daemon thread and return its future (a result nobody asks for is dropped)."""
+    fut: cf.Future = cf.Future()
+
+    def run() -> None:
+        if not fut.set_running_or_notify_cancel():
+            return
+        try:
+            fut.set_result(fn(*args, **kwargs))
+        except BaseException as exc:  # noqa: BLE001 - handed to whoever reads the result
+            fut.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return fut
 
 
 def sugang_search(
@@ -1161,10 +1211,7 @@ def sugang_search(
         extra_form.update(major_fields)
     extra_form.update(_classification_form_fields(class_codes))
 
-    total, raw_seen, explicit_zero, courses = _execute_sugang_search_once(
-        open_year=open_year,
-        shtm_fg=shtm_fg,
-        deta_fg=deta_fg,
+    common = dict(
         code_filter=code_filter,
         name_filter=name_filter,
         section_filter=sec_filter,
@@ -1177,43 +1224,58 @@ def sugang_search(
         include_blank_professor=_include_blank_professor,
         extra_form=extra_form,
     )
-
-    auto_fallback_from = ""
-    if (
-        not courses
-        and explicit_zero
-        and total == 0
-        and raw_seen == 0
-        and not available_only
+    # During summer/winter seasonal periods a search that finds nothing falls back to a regular
+    # semester (below). The course search can take 15-25 s, so when that fallback is possible the
+    # first regular semester is searched at the same time instead of after.
+    may_fall_back = (
+        not available_only
         and not explicit_sem
         and deta_fg == "U000300002"
-        and (parsed_q or prof_clean or dept_row or class_codes or major_row)
-    ):
-        # During summer/winter seasonal periods, automatically fall back to a regular semester
-        # ONLY when the seasonal search page explicitly confirmed 0 matching courses (`fc-orange == 0`).
-        # In winter the next year's 1학기 catalog is usually already published (December), and that is
-        # what a student searching then is planning for, so try it before the 2학기 that just ended.
-        auto_fallback_from = sem_label
-        candidates: list[tuple[int, str]] = []
+        and bool(parsed_q or prof_clean or dept_row or class_codes or major_row)
+    )
+    candidates: list[tuple[int, str]] = []
+    if may_fall_back:
+        # In winter the next year's 1학기 catalog is usually already published (December), and that
+        # is what a student searching then is planning for, so try it before the 2학기 that just ended.
         if shtm_fg == SEMESTER_SPECS["winter"][0]:
             candidates.append((open_year + 1, SEMESTER_SPECS["1"][0]))
         candidates.append((open_year, shtm_fg))
+    early: dict[tuple[int, str], cf.Future] = {}
+    if candidates and _LOOK_AHEAD.acquire(blocking=False):
+        # The first page of the first regular semester, fetched in a daemon thread at the same time:
+        # when the seasonal search finds the course nothing waits for it (not even the CLI on exit),
+        # and when it doesn't, that page is reused. One look-ahead at a time per process, so it
+        # never takes both request slots from searches that are needed.
+        cand_year, cand_shtm = candidates[0]
+        form = _search_form(
+            open_year=cand_year, shtm_fg=cand_shtm, deta_fg="U000300001", page=page,
+            code_filter=code_filter, name_filter=name_filter, professor=prof_clean, course_type_code=ct_code,
+            grade_year=grade_year, available_only=bool(available_only), extra_form=extra_form,
+        )
+
+        def look_ahead() -> bytes:
+            try:
+                return _sugang_fetch("/sugang/cc/cc100InterfaceSrch.action", form=form)
+            finally:
+                _LOOK_AHEAD.release()
+
+        try:
+            early[candidates[0]] = _in_background(look_ahead)
+        except RuntimeError:  # no thread to spare: give the slot back and search one after the other
+            _LOOK_AHEAD.release()
+    total, raw_seen, explicit_zero, courses = _execute_sugang_search_once(
+        open_year=open_year, shtm_fg=shtm_fg, deta_fg=deta_fg, **common
+    )
+
+    auto_fallback_from = ""
+    if may_fall_back and not courses and explicit_zero and total == 0 and raw_seen == 0:
+        # Fall back ONLY when the seasonal search page explicitly confirmed 0 matching courses
+        # (`fc-orange == 0`).
+        auto_fallback_from = sem_label
         for cand_year, cand_shtm in candidates:
             res_c = _execute_sugang_search_once(
-                open_year=cand_year,
-                shtm_fg=cand_shtm,
-                deta_fg="U000300001",
-                code_filter=code_filter,
-                name_filter=name_filter,
-                section_filter=sec_filter,
-                professor=prof_clean,
-                course_type_code=ct_code,
-                grade_year=grade_year,
-                available_only=bool(available_only),
-                page=page,
-                limit=limit,
-                include_blank_professor=_include_blank_professor,
-                extra_form=extra_form,
+                open_year=cand_year, shtm_fg=cand_shtm, deta_fg="U000300001",
+                first_page=early.get((cand_year, cand_shtm)), **common,
             )
             open_year, shtm_fg, deta_fg = cand_year, cand_shtm, "U000300001"
             total, raw_seen, explicit_zero, courses = res_c

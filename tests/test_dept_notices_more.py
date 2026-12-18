@@ -73,6 +73,27 @@ class NewParserTests(unittest.TestCase):
         self.assertEqual(rows[0]["url"], "https://medicine.snu.ac.kr/fnt/nac/selectNoticeDetail.do?bbsId=BBSMSTR_000000000001&nttId=1201")
         self.assertNotIn("조회", repr(rows))
 
+    def test_medical_cms_rows_with_the_link_inside_the_subject(self):
+        # dentistry: the id sits inside the subject, then the poster's name, then the date
+        page = """<div class="board_list"><ul>
+        <li class="cont"><span class="subject ellipsis"><a href="#" onclick="goToDetail('14817') ; return false;">특별수강생 선발계획 알림</a></span>
+        <span class="name">가나다</span><span class="date">2026.12.17</span><span class="hit">조회 31</span></li>
+        </ul><ul>
+        <li class="cont"><span class="subject ellipsis"><a href="#" onclick="goToDetail('14814') ; return false;">장학생 선발 안내</a></span>
+        <span class="name">라마바</span><span class="date">2026.12.16</span></li></ul></div>"""
+        with _today():
+            rows = dn.parse_nac(page, "https://dentistry.snu.ac.kr/fnt/nac/selectNoticeList.do?bbsId=BBS_0000000000001")
+        self.assertEqual([(r["url"][-5:], r["title"], r["date"]) for r in rows],
+                         [("14817", "특별수강생 선발계획 알림", "2026-12-17"), ("14814", "장학생 선발 안내", "2026-12-16")])
+        self.assertNotIn("가나다", repr(rows))
+
+    def test_medical_cms_subject_with_a_highlight_inside(self):
+        page = """<ul><li class="cont"><span class="subject"><a onclick="goToDetail('123')">
+        <span class="keyword">장학</span> 신청 안내</a></span><span class="date">2026.12.16</span></li></ul>"""
+        with _today():
+            rows = dn.parse_nac(page, "https://dentistry.snu.ac.kr/fnt/nac/selectNoticeList.do?bbsId=BBS_0000000000001")
+        self.assertEqual([(r["url"][-3:], r["title"]) for r in rows], [("123", "장학 신청 안내")])
+
     def test_medical_cms_needs_board_id(self):
         self.assertEqual(dn.parse_nac(NAC_PAGE, "https://medicine.snu.ac.kr/fnt/nac/selectNoticeList.do"), [])
 

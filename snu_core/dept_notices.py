@@ -51,6 +51,7 @@ TIMEOUT = 12.0
 # A whole request, body included: TIMEOUT only bounds each wait for the next bytes, so a server
 # trickling a page could otherwise hold a read for minutes.
 REQUEST_DEADLINE = 25.0
+FIRST_TRY_DEADLINE = 15.0  # a first try slower than this is given up and made once more
 # Kept low on purpose: the campus firewall blocks an address that opens many connections at once
 # (16 at a time got this project's test server cut off from most SNU sites for a while).
 MAX_WORKERS = 6
@@ -244,9 +245,13 @@ def _http_get(url: str, body: bytes | None = None) -> tuple[str, str]:
     req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
     checked = parts.path.endswith("/feed/") and body is None
     try:
-        return _paced(host, lambda: _http_get_once(req, url, host), checked=checked)
+        return _paced(host, lambda: _http_get_once(req, url, host, FIRST_TRY_DEADLINE), checked=checked)
     except _StaleCopy:
         return _paced(host, lambda: _http_get_once(req, url, host))  # once more, spaced out
+    except _TooSlow:
+        # Some boards answer one connection in a second and trickle the next for half a minute
+        # (measured on dentistry.snu.ac.kr); a fresh connection usually comes back fast.
+        return _paced(host, lambda: _http_get_once(req, url, host), checked=checked)
     except RuntimeError as exc:
         if "reset" not in str(exc).lower() and "timed out" not in str(exc).lower():
             raise
@@ -343,10 +348,10 @@ def _gunzip_capped(raw: bytes) -> bytes:
     return bytes(out)
 
 
-def _http_get_once(req: urllib.request.Request, url: str, host: str) -> tuple[str, str]:
+def _http_get_once(req: urllib.request.Request, url: str, host: str, limit: float = REQUEST_DEADLINE) -> tuple[str, str]:
     opener = security.build_safe_opener(require_https=True, allowed_hosts=frozenset({host}))
     try:
-        deadline = time.monotonic() + REQUEST_DEADLINE
+        deadline = time.monotonic() + limit
         with opener.open(req, timeout=TIMEOUT) as resp:
             final_url = resp.geturl() or url
             fhost = (urllib.parse.urlsplit(final_url).hostname or "").lower()
@@ -371,11 +376,15 @@ def _http_get_once(req: urllib.request.Request, url: str, host: str) -> tuple[st
         reason = security.sanitize_error_text(str(getattr(ue, "reason", ue)))
         raise RuntimeError(f"게시판 서버 연결에 실패했어: {reason}") from None
     except TimeoutError:
-        raise RuntimeError("게시판 서버 응답이 늦어서 건너뛰었어.") from None
+        raise _too_slow() from None  # waiting for the headers counts the same as a slow body
+
+
+class _TooSlow(RuntimeError):
+    """The whole request ran past its deadline."""
 
 
 def _too_slow() -> RuntimeError:
-    return RuntimeError("게시판 서버 응답이 늦어서 건너뛰었어.")
+    return _TooSlow("게시판 서버 응답이 늦어서 건너뛰었어.")
 
 
 def _read_some(resp: Any, n: int, deadline: float) -> bytes:
@@ -737,24 +746,49 @@ def parse_rss(feed: str) -> list[dict[str, str]]:
     return rows
 
 
-_NAC_ROW = re.compile(
-    r"goToDetail\('(\d+)'\).*?<span[^>]*class=\"subject[^\"]*\"[^>]*>(.*?)</span>\s*<span[^>]*class=\"date\"[^>]*>(.*?)</span>",
-    re.S | re.I,
-)
+_NAC_SUBJECT_OPEN = re.compile(r"<span[^>]*class=[\"'][^\"']*\bsubject\b[^\"']*[\"'][^>]*>", re.I)
+_SPAN_TAG = re.compile(r"<(/?)span\b[^>]*>", re.I)
+_NAC_ID = re.compile(r"goToDetail\('(\d+)'\)")
+_NAC_DATE = re.compile(r"<span[^>]*class=[\"']date[\"'][^>]*>(.*?)</span>", re.S | re.I)
 
 
 def parse_nac(page: str, base_url: str) -> list[dict[str, str]]:
-    """Medical campus CMS rows: ``goToDetail('N')`` + subject + date. Detail pages open by GET."""
+    """Medical campus CMS rows: ``goToDetail('N')`` + subject + date. Detail pages open by GET.
+
+    Rows come in two layouts: the link wraps the whole row (medicine) or sits inside the subject,
+    followed by the poster's name and the date (dentistry). Each subject is paired with the post id
+    inside it or just before it (after the previous subject), and with the first date after it
+    (before the next subject), so neighbouring rows never mix. The poster's name is never read.
+    """
     parts = urllib.parse.urlsplit(base_url)
     bbs = dict(urllib.parse.parse_qsl(parts.query)).get("bbsId", "")
     if not re.fullmatch(r"\w{1,40}", bbs):
         return []
+    subjects = []  # (start, end, inner html) of each subject span, nested spans included
+    for m in _NAC_SUBJECT_OPEN.finditer(page):
+        if subjects and m.start() < subjects[-1][1]:
+            continue  # a span inside the previous subject
+        depth, pos = 1, m.end()
+        for tag in _SPAN_TAG.finditer(page, m.end()):
+            depth += -1 if tag.group(1) else 1
+            pos = tag.end()
+            if depth == 0:
+                break
+        if depth:
+            break  # the page ends inside a subject
+        subjects.append((m.start(), pos, page[m.end() : pos - len("</span>")]))
     rows = []
     seen: set[str] = set()
-    for m in _NAC_ROW.finditer(page):
-        title = _clean_title(_text(m.group(2)))
-        date = find_date(_text(m.group(3)))
-        url = f"{parts.scheme}://{parts.netloc}/fnt/nac/selectNoticeDetail.do?bbsId={bbs}&nttId={m.group(1)}"
+    for i, (start, end, inner) in enumerate(subjects):
+        before = page[subjects[i - 1][1] if i else 0 : start]
+        after = page[end : subjects[i + 1][0] if i + 1 < len(subjects) else len(page)]
+        ids = _NAC_ID.findall(inner) or _NAC_ID.findall(before)[-1:]
+        date_m = _NAC_DATE.search(after)
+        if not ids or not date_m:
+            continue  # the header row, or not a post
+        title = _clean_title(_text(inner))
+        date = find_date(_text(date_m.group(1)))
+        url = f"{parts.scheme}://{parts.netloc}/fnt/nac/selectNoticeDetail.do?bbsId={bbs}&nttId={ids[0]}"
         if title and date and url not in seen:
             seen.add(url)
             rows.append({"title": title, "date": date, "url": url})
