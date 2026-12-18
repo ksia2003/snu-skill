@@ -588,9 +588,11 @@ def _check_room_open_status(
     try:
         st = int(open_t.replace(":", ""))
         en = int(close_t.replace(":", ""))
+        if cur_hhmm < st:
+            return "운영 전"  # today's opening is still ahead; last night's late hours were checked above
         if st <= en:
-            return "운영 중" if st <= cur_hhmm <= en else "운영 종료"
-        return "운영 중" if cur_hhmm >= st else "운영 종료"
+            return "운영 중" if cur_hhmm <= en else "운영 종료"
+        return "운영 중"
     except ValueError:
         return "안내확인"
 
@@ -1539,7 +1541,7 @@ def library_download(
                     cur_url = browser.get_url()
                     if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
                         raise auth.AuthRequiredError(
-                            "교외접속/원문 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`를 먼저 해 줘."
+                            "교외접속/원문 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`를 먼저 해 줘."
                         )
                     find_js = r"""
                     (() => {
@@ -1655,7 +1657,7 @@ def library_download(
     if not found_info:
         raise RuntimeError(
             "직접 내려받을 수 있는 PDF 원문 파일을 찾지 못했어. "
-            "웹 전용 열람기 자료라면 `library_web_view`(`snu library web-view`)를 사용해 봐!"
+            "웹 전용 열람기 자료라면 \ue000library_web_view\ue001\ue002(`snu library web-view`)\ue003를 사용해 봐!"
         )
 
     if _should_deliver_discord(discord_channel, allow_auto_webhook=allow_auto_webhook):
@@ -1687,7 +1689,7 @@ def _resolve_local_or_download_pdf(
         if not dl_etl.get("is_pdf") or not dl_etl.get("pdf_path"):
             raise security.InputValidationError(
                 f"해당 강의자료('{dl_etl.get('title')}')는 PDF 문서가 아니야({dl_etl.get('extension')}). "
-                "`etl_download`로 내려받아 확인해 줘."
+                "\ue000etl_download\ue001로 내려받아 확인해 줘."
             )
         p_etl = Path(dl_etl["pdf_path"])
         return p_etl, str(dl_etl["title"]), pdf.get_pdf_info(p_etl)
@@ -1859,7 +1861,7 @@ def library_web_view(
                 )
             if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
                 raise auth.AuthRequiredError(
-                    "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`를 먼저 해 줘."
+                    "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`를 먼저 해 줘."
                 )
             if not title:
                 title = str(browser.eval_js("document.title") or "웹 전자자료")

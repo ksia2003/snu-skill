@@ -343,6 +343,24 @@ class SiteClientTests(unittest.TestCase):
         self.assertLess(body.index(b'name="f"'), body.index(b'name="z"'))
 
 
+class MissingIdentityTests(unittest.TestCase):
+    """A page without the student's number is a new login only when it is the signed-out page."""
+
+    def _ssims(self, page):
+        fake = FakeSsims()
+        fake.page = lambda path, data=None: page
+        return fc.Ssims(fake)
+
+    def test_signed_out_page_asks_for_login(self):
+        with self.assertRaises(fc.auth.AuthRequiredError):
+            self._ssims("<script>if( '' != '' ){ go(); }</script>").identity()
+
+    def test_unreadable_page_is_a_site_change_not_a_login(self):
+        with self.assertRaises(fc.SiteError) as cm:
+            self._ssims("<html><body>새 화면</body></html>").identity()
+        self.assertNotIsInstance(cm.exception, fc.auth.AuthRequiredError)
+
+
 @mock.patch.object(fc, "_now", return_value=NOW)
 class SsimsReads(unittest.TestCase):
     def test_status_hides_number(self, _now):

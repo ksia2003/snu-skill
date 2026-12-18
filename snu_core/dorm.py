@@ -39,15 +39,18 @@ the save, and its answer goes only into the request.
 
 from __future__ import annotations
 
+import base64
 import copy
 import datetime as dt
 import html as html_lib
 import re
+import time
 import urllib.parse
+import zlib
 from html.parser import HTMLParser
 from typing import Any, Callable
 
-from . import clock, dept_notices, mysnu, portal, security
+from . import clock, dept_notices, mysnu, paths, portal, security
 from . import shine_forms as sf
 
 _s, _rows, _first, _int, _date = mysnu._s, mysnu._rows, mysnu._first, mysnu._int, mysnu._date
@@ -513,15 +516,106 @@ def _fetch(url: str, fetcher: Callable[[str], tuple[str, str]] | None) -> tuple[
     return (fetcher or dept_notices._http_get)(url)
 
 
-def dorm_info(*, topic: str = "all", fetcher: Callable[[str], tuple[str, str]] | None = None) -> dict[str, Any]:
-    """관악학생생활관 guide pages (public)."""
+# The guide pages change a few times a year, and the dormitory site lets one page through every
+# ~1.6 s, so a page read once is kept for half a day (compressed, about 35 KB each).
+GUIDE_CACHE_SEC = 12 * 3600
+
+
+def _guide_cache_file():
+    return paths.get_data_dir() / "dorm_guide_cache.json"
+
+
+def _load_guide_cache() -> dict[str, Any]:
+    try:
+        cache = paths.read_private_json(_guide_cache_file())
+    except Exception:  # noqa: BLE001 - no usable data folder just means no cache
+        return {}
+    return cache if isinstance(cache, dict) else {}
+
+
+def _fresh(entry: Any, now: float) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("at"), (int, float))
+        and isinstance(entry.get("final"), str)
+        and isinstance(entry.get("z"), str)
+        and -60 <= now - entry["at"] < GUIDE_CACHE_SEC  # another process's clock may be slightly ahead
+    )
+
+
+def _cached_guide(url: str) -> tuple[str, str] | None:
+    entry = _load_guide_cache().get(url)
+    if not _fresh(entry, time.time()):
+        return None
+    try:
+        d = zlib.decompressobj()
+        raw = d.decompress(base64.b64decode(entry["z"], validate=True), dept_notices.MAX_BYTES + 1)
+        if len(raw) > dept_notices.MAX_BYTES or not d.eof:
+            return None
+        return raw.decode("utf-8"), entry["final"]
+    except (ValueError, zlib.error, UnicodeDecodeError):
+        return None
+
+
+def _remember_guide(url: str, text: str, final: str) -> None:
+    guide_urls = {INFO_BASE + path for _, path in INFO_TOPICS.values()}
+    try:
+        # Read, merge and write under a lock so two reads at once keep each other's pages.
+        with paths.file_lock(paths.get_data_dir() / "dorm_guide_cache.lock", timeout_sec=5):
+            now = time.time()
+            kept = {k: v for k, v in _load_guide_cache().items() if k in guide_urls and _fresh(v, now)}
+            kept[url] = {"at": now, "final": final, "z": base64.b64encode(zlib.compress(text.encode("utf-8"), 6)).decode("ascii")}
+            paths.write_private_json(_guide_cache_file(), kept)
+    except Exception:  # noqa: BLE001 - a cache that can't be written only costs the next read
+        pass
+
+
+def _read_guide(
+    url: str, fetcher: Callable[[str], tuple[str, str]] | None, parse: Callable[[str], Any], usable: Callable[[str, Any], bool]
+) -> tuple[Any, str]:
+    """A guide page, parsed. Only a page that parses into real content is kept (not a maintenance page),
+    and a kept page that no longer parses is read again."""
+    if fetcher is not None:
+        text, final = fetcher(url)
+        return parse(text), final
+    cached = _cached_guide(url)
+    if cached is not None:
+        parsed = parse(cached[0])
+        if usable(cached[0], parsed):
+            return parsed, cached[1]
+    text, final = dept_notices._http_get(url)
+    parsed = parse(text)
+    if usable(text, parsed):
+        _remember_guide(url, text, final)
+    return parsed, final
+
+
+_PAGE_MARK = 'data-elementor-type="wp-page"'  # the guide pages' content block; error pages lack it
+
+
+def _guide_page_ok(text: str, sections: list[dict[str, Any]]) -> bool:
+    return _PAGE_MARK in text and any(s.get("lines") or s.get("tables") for s in sections)
+
+
+def dorm_info(*, topic: str = "", fetcher: Callable[[str], tuple[str, str]] | None = None) -> dict[str, Any]:
+    """관악학생생활관 guide pages (public). No topic: the list of topics, without reading the site."""
+    if not _s(topic).strip():
+        return {
+            "ok": True,
+            "count": 0,
+            "pages": [],
+            "topics": [{"topic": k, "title": title} for k, (title, _) in INFO_TOPICS.items()],
+            "note": "궁금한 주제를 topic으로 골라 다시 불러 줘 (쉼표로 여러 개, 전부는 all). "
+                    "생활관 사이트가 한 쪽씩 천천히만 읽게 해서 all은 처음에 20초쯤 걸려.",
+            "outing_note": OUTING_NOTE,
+        }
     pages = []
     errors = []
     for key in _topic(topic):
         title, path = INFO_TOPICS[key]
         url = INFO_BASE + path
         try:
-            text, final = _fetch(url, fetcher)
+            sections, final = _read_guide(url, fetcher, lambda text, title=title: parse_dorm_page(text, title), _guide_page_ok)
         except Exception as e:  # noqa: BLE001 - one page failing should not hide the others
             errors.append({"topic": key, "title": title, "error": _s(e)[:200]})
             continue
@@ -529,7 +623,7 @@ def dorm_info(*, topic: str = "all", fetcher: Callable[[str], tuple[str, str]] |
             {
                 "topic": key,
                 "title": title,
-                "sections": parse_dorm_page(text, title),
+                "sections": sections,
                 "source_url": security.sanitize_url_for_remote(final or url),
             }
         )
@@ -620,8 +714,7 @@ def parse_fee_page(html_text: str) -> dict[str, Any]:
 def dorm_fees(*, fetcher: Callable[[str], tuple[str, str]] | None = None) -> dict[str, Any]:
     """Fee table per building/room type (public 관리비 page)."""
     url = INFO_BASE + INFO_TOPICS["fees"][1]
-    text, final = _fetch(url, fetcher)
-    data = parse_fee_page(text)
+    data, final = _read_guide(url, fetcher, parse_fee_page, lambda _text, d: bool(d["undergraduate"] or d["graduate"]))
     data.update(
         ok=bool(data["undergraduate"] or data["graduate"]),
         currency="KRW",
@@ -1041,7 +1134,7 @@ def _run(c: Any, plan: _Plan, *, confirmations: Any, execute: bool) -> dict[str,
         msg = f"{plan.label} 준비가 됐어. 아직 아무것도 보내지 않았어."
         if lacking:
             msg += " 학생 본인이 확인해야 하는 항목이 있어: 학생이 직접 읽고 확인한 항목의 id만 confirmations로 넘겨."
-        msg += " `execute=true`로 부르면 실제로 보내."
+        msg += " \ue000execute=true\ue001로 부르면 실제로 보내."
         out.update(status="preview", message=msg, note=UNVERIFIED_NOTE)
         return out
     if lacking:
@@ -1443,7 +1536,7 @@ def dorm_checkout(
         if not rc:
             plan.missing.append("reason: 퇴거 사유(" + ", ".join(LEAVE_REASONS.values()) + ")")
         if not dcode:
-            plan.missing.append("reason_detail: 퇴거 상세 사유(dorm_codes kind=checkout_reason_detail 참고)")
+            plan.missing.append("reason_detail: 퇴거 상세 사유(\ue000dorm_codes kind=checkout_reason_detail\ue001 참고)")
         if dcode == REASON_TEXT_CODE and not rtext:
             plan.missing.append("reason_text: '기타'를 골랐으면 사유를 20자 이내로 적어.")
         edits.update(leaveAplyFg=rc, leaveAplyDetaFg=dcode, leaveAplyDetaResn=rtext if dcode == REASON_TEXT_CODE else "")

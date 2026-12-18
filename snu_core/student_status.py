@@ -194,7 +194,7 @@ def _window_public(cat: str, r: dict[str, Any]) -> dict[str, Any]:
     }
     if form:
         out["form"] = form
-        out["apply_with"] = f"mysnu_status_apply form={form}"
+        out["apply_with"] = f"\ue000mysnu_status_apply form={form}\ue001"
     else:
         out["form"] = ""
         out["unsupported"] = (
@@ -222,7 +222,7 @@ def _history_public(cat: str, r: dict[str, Any]) -> dict[str, Any]:
         "form": form,
     }
     if form and not cancelled and "신청" in status and "완료" not in status:
-        out["cancel_with"] = f"mysnu_status_apply form={form} action=cancel"
+        out["cancel_with"] = f"\ue000mysnu_status_apply form={form} action=cancel\ue001"
     return out
 
 
@@ -263,7 +263,7 @@ def mysnu_status_changes(*, category: str = "all", client: Any = None) -> dict[s
         "history": hist,
         "forms": FORM_LABELS,
         "note": (
-            "신청은 mysnu_status_apply로 해. 기본은 미리 보기고, 서약·동의 항목은 학생이 확인한 id를 confirmations로 넘겨야 보내."
+            "신청은 \ue000mysnu_status_apply\ue001로 해. 기본은 미리 보기고, 서약·동의 항목은 학생이 확인한 id를 confirmations로 넘겨야 보내."
         ),
     }
     if not windows:
@@ -324,8 +324,8 @@ def mysnu_major_programs(*, kind: str = "all", query: str = "", limit: int = 50,
     except Exception as e:  # noqa: BLE001
         out["major_assign_quota_error"] = str(e)[:120]
     out["note"] = (
-        "다전공(복수전공·부전공) 지원서는 학과마다 다른 화면이라 신청 가능 목록(mysnu_status_changes category=major)에 뜬 경우에만 보낼 수 있어. "
-        "전공배정은 mysnu_status_apply form=major_assign으로 보내."
+        "다전공(복수전공·부전공) 지원서는 학과마다 다른 화면이라 신청 가능 목록(\ue000mysnu_status_changes category=major\ue001)에 뜬 경우에만 보낼 수 있어. "
+        "전공배정은 \ue000mysnu_status_apply form=major_assign\ue001으로 보내."
     )
     return out
 
@@ -1280,7 +1280,7 @@ def run_plan(
         msg = f"{label} 준비가 됐어. 아직 아무것도 보내지 않았어."
         if lacking:
             msg += " 학생 본인이 확인해야 하는 항목이 있어: 학생이 직접 읽고 확인한 항목의 id만 confirmations로 넘겨."
-        msg += " `execute=true`로 부르면 실제로 보내."
+        msg += " \ue000execute=true\ue001로 부르면 실제로 보내."
         out["message"] = msg
         out["note"] = UNVERIFIED_NOTE
         return out

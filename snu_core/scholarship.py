@@ -121,7 +121,7 @@ def _window_public(r: dict[str, Any], kind: str) -> dict[str, Any]:
         "notice": _strip_html(r.get("notiCtnt"), 600),
     }
     if kind:
-        out["apply_with"] = f"mysnu_scholarship_apply kind={kind}"
+        out["apply_with"] = f"\ue000mysnu_scholarship_apply kind={kind}\ue001"
     else:
         out["unsupported"] = f"'{out['name']}' 신청서는 아직 이 도구로 보낼 수 없어. 마이스누 장학신청 화면에서 직접 해 줘."
     return out
@@ -196,7 +196,7 @@ def mysnu_scholarships(*, year: str | int = "", client: Any = None) -> dict[str,
         "calendar": calendar,
         "year": yr,
         "national_scholarship": NATIONAL_SCHOLARSHIP_NOTE,
-        "note": "신청은 mysnu_scholarship_apply로 해. 기본은 미리 보기고, 개인정보 동의·신분 확인 항목은 학생이 확인한 id를 confirmations로 넘겨야 보내.",
+        "note": "신청은 \ue000mysnu_scholarship_apply\ue001로 해. 기본은 미리 보기고, 개인정보 동의·신분 확인 항목은 학생이 확인한 id를 confirmations로 넘겨야 보내.",
     }
     if has_treaty:
         out["service_agreement_note"] = BK21_NOTE

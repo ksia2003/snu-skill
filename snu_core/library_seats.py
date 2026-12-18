@@ -49,7 +49,7 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 RELOGIN_MESSAGE = (
     "서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 도서관 좌석 예약 사이트를 열지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
 )
 
 # libno -> (name, floor codes). Floor code = libno*10 + floor number (관정관 12 = 2층, 본관 27 = 1층).
@@ -105,7 +105,7 @@ def _wait_for_site(browser: Any, *, ticks: int = 25) -> str:
         wait_fn(1.0)
     raise auth.AuthRequiredError(
         "도서관 좌석 예약 사이트까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 "
-        "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 저장해 줘."
+        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
     )
 
 
@@ -176,7 +176,7 @@ def _establish_cookies_browser() -> list[dict[str, Any]]:
 
     state_fp = paths.browser_state_file()
     if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
+        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         try:
@@ -625,7 +625,7 @@ def _sector_public(sec: dict[str, Any]) -> dict[str, Any]:
 def _find_sector(c: Any, sector: Any) -> dict[str, Any]:
     raw = _s(sector)
     if not raw:
-        raise security.InputValidationError("구역(sector)을 줘. `library_seat_status`에서 구역 번호를 볼 수 있어.")
+        raise security.InputValidationError("구역(sector)을 줘. \ue000library_seat_status\ue001에서 구역 번호를 볼 수 있어.")
     if len(raw) > 60:
         raise security.InputValidationError("구역 이름이 너무 길어.")
     secs = _sectors(c)
@@ -645,7 +645,7 @@ def _find_sector(c: Any, sector: Any) -> dict[str, Any]:
     if len(hits) == 1:
         return hits[0]
     if not hits:
-        raise security.InputValidationError(f"'{raw}'에 맞는 구역이 없어. `library_seat_status`에서 구역 번호를 골라 줘.")
+        raise security.InputValidationError(f"'{raw}'에 맞는 구역이 없어. \ue000library_seat_status\ue001에서 구역 번호를 골라 줘.")
     names = ", ".join(f"{_int(s.get('SECTORNO'))}({_s(s.get('NAME'))})" for s in hits[:8])
     raise security.InputValidationError(f"'{raw}'에 맞는 구역이 여럿이야: {names}. 구역 번호로 줘.")
 
@@ -740,7 +740,7 @@ def library_seat_status(*, client: Any = None) -> dict[str, Any]:
             "kind: seat=좌석 예약, room=그룹스터디룸 등 방 단위 시간 예약, onsite=현장 배정만, not_online=온라인 예약 불가, closed=이용 제한.",
             "free/used/total은 지금 이 순간의 좌석 수야 (방 단위 구역은 방 개수).",
             "열람실 예약은 당일만, 최대 6시간(연장 가능). 예약 후 30분 안에 키오스크에서 배정 확인을 안 하면 자동 반납되고, 예약 부도·미반납 5회면 10일간 배정이 막혀.",
-            "그룹스터디룸 등은 3일 뒤까지, 최대 3시간, 최소 인원 이상 함께 예약해야 해 (`library_rooms_free`).",
+            "그룹스터디룸 등은 3일 뒤까지, 최대 3시간, 최소 인원 이상 함께 예약해야 해 (\ue000library_rooms_free\ue001).",
         ],
     }
 
@@ -809,8 +809,8 @@ def _require_kind(sec: dict[str, Any], want: str) -> None:
     kind, note = _sector_kind(sec)
     if kind != want:
         hint = {
-            "seat": "열람실 좌석 구역이 아니야. 그룹스터디룸 같은 방 단위 구역은 `library_rooms_free`·`library_room_book`을 써.",
-            "room": "방 단위 예약 구역이 아니야. 열람실 좌석은 `library_seats_free`·`library_seat_book`을 써.",
+            "seat": "열람실 좌석 구역이 아니야. 그룹스터디룸 같은 방 단위 구역은 \ue000library_rooms_free\ue001·\ue000library_room_book\ue001을 써.",
+            "room": "방 단위 예약 구역이 아니야. 열람실 좌석은 \ue000library_seats_free\ue001·\ue000library_seat_book\ue001을 써.",
         }[want]
         raise security.InputValidationError(f"{_s(sec.get('NAME'))}({_int(sec.get('SECTORNO'))}): {note}. " + (hint if kind in ("seat", "room") else "온라인으로는 예약할 수 없어."))
 
@@ -835,7 +835,7 @@ def library_seats_free(sector: Any, *, date: str = "", start: str = "", hours: A
         "free_count": len(free),
         "free_seats": [s["seat"] for s in free if not s.get("accessible_seat")][:limit],
         "free_accessible_seats": [s["seat"] for s in free if s.get("accessible_seat")][:limit],
-        "notes": ["좌석 번호(seat)로 `library_seat_book`을 부르면 예약해. 장애인석(accessible)은 해당 이용자만 쓸 수 있어."],
+        "notes": ["좌석 번호(seat)로 \ue000library_seat_book\ue001을 부르면 예약해. 장애인석(accessible)은 해당 이용자만 쓸 수 있어."],
     }
 
 
@@ -850,7 +850,7 @@ def _pick_seat(rows: list[dict[str, Any]], seat: Any) -> dict[str, Any]:
     hits = [r for r in rows if _norm(_s(r.get("VNAME"))) == key or _norm(_s(r.get("NAME"))).endswith(key)]
     if len(hits) == 1:
         return hits[0]
-    raise security.InputValidationError(f"'{raw}' 좌석을 이 구역에서 찾지 못했어. `library_seats_free`로 좌석 번호를 확인해 줘.")
+    raise security.InputValidationError(f"'{raw}' 좌석을 이 구역에서 찾지 못했어. \ue000library_seats_free\ue001로 좌석 번호를 확인해 줘.")
 
 
 def _booking_result(resp: dict[str, Any]) -> dict[str, Any]:
@@ -901,7 +901,7 @@ def library_seat_book(
         "time": f"{_hm(st)}~{_hm(st + dur)}",
         "rules": [
             "예약 후 30분 안에 열람실 키오스크에서 좌석 배정을 확인해야 해 (안 하면 자동 반납, 예약 부도 1회).",
-            "다 쓰면 예약 시간이 끝나기 전에 반납해 (`library_booking_act` return). 예약 부도·미반납 5회 누적이면 10일간 배정 불가.",
+            "다 쓰면 예약 시간이 끝나기 전에 반납해 (\ue000library_booking_act act=return\ue001). 예약 부도·미반납 5회 누적이면 10일간 배정 불가.",
         ],
     }
     problems = []
@@ -919,7 +919,7 @@ def library_seat_book(
         "bookDate": day.strftime("%Y%m%d"), "bookTime": f"{_hhmm(st)}-{_hhmm(st + dur)}", "seatNo": _int(row.get("SEATNO")), "sMemberJsInfo": "",
     }
     if not execute:
-        result.update(status="preview", message="좌석 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 예약해.")
+        result.update(status="preview", message="좌석 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 예약해.")
         return result
     resp = c.json("setRoomBooking", payload)
     result.update(executed=True, **_booking_result(resp))
@@ -1026,7 +1026,7 @@ def library_rooms_free(*, date: str = "", sector: Any = "", people: int = 0, cli
         "sectors": groups,
         "notes": [
             "free는 그 날 비어 있는 시간대야 (30분 단위). 한 번에 30분~3시간, 연장은 안 돼.",
-            "본인 포함 최소 인원(min_people) 이상의 이름·학번이 있어야 예약돼 (`library_room_book`).",
+            "본인 포함 최소 인원(min_people) 이상의 이름·학번이 있어야 예약돼 (\ue000library_room_book\ue001).",
         ],
     }
 
@@ -1136,7 +1136,7 @@ def library_room_book(
         hits = [r for r in rows if _norm(raw_room) in _norm(_s(r.get("NAME")))]
         row = hits[0] if len(hits) == 1 else None
     if row is None:
-        raise security.InputValidationError(f"'{raw_room}' 방을 이 구역에서 찾지 못했어. `library_rooms_free`로 방 이름을 확인해 줘.")
+        raise security.InputValidationError(f"'{raw_room}' 방을 이 구역에서 찾지 못했어. \ue000library_rooms_free\ue001로 방 이름을 확인해 줘.")
     gmin, gmax = _group_size(c, sec)
     form = _room_form(c, sec, row, day)
     gmin = form["min"] or gmin
@@ -1191,7 +1191,7 @@ def library_room_book(
         "members": [n for n, _ in companions],
         "purpose": purpose,
         "contact": "직접 준 연락처" if phone or email else "학교에 등록된 연락처·이메일 (출력하지 않음)",
-        "rules": ["예약 뒤 연장은 안 돼. 쓰지 않으면 시작 전에 취소해 (`library_booking_act` cancel)."],
+        "rules": ["예약 뒤 연장은 안 돼. 쓰지 않으면 시작 전에 취소해 (\ue000library_booking_act act=cancel\ue001)."],
     }
     if form["pledge"]:
         result["pledge"] = form["pledge"]
@@ -1205,7 +1205,7 @@ def library_room_book(
         "phoneNum": use_phone, "eMail": use_email, "sMemberJsInfo": member_info,
     }
     if not execute:
-        result.update(status="preview", message="스터디룸 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 예약해.")
+        result.update(status="preview", message="스터디룸 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 예약해.")
         return result
     resp = c.json("setRoomBooking", payload)
     result.update(executed=True, **_booking_result(resp))
@@ -1267,7 +1267,7 @@ def library_my_bookings(*, since: str = "", until: str = "", client: Any = None)
 def _find_booking(c: Any, booking_id: Any) -> dict[str, Any]:
     bid = _int(booking_id)
     if not bid or bid <= 0:
-        raise security.InputValidationError("예약 번호(id)를 줘. `library_my_bookings`에서 볼 수 있어.")
+        raise security.InputValidationError("예약 번호(id)를 줘. \ue000library_my_bookings\ue001에서 볼 수 있어.")
     today = _now().date()
     for b in _bookings_raw(c, today - dt.timedelta(days=2), today + dt.timedelta(days=7)):
         if _int(b.get("BSEQNO")) == bid:
@@ -1379,7 +1379,7 @@ def library_booking_act(
         result.update(ok=False, status="not_ready", problems=problems)
         return result
     if not execute:
-        result.update(status="preview", message="보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 보내.")
+        result.update(status="preview", message="보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 보내.")
         return result
     resp = c.json(endpoint, payload, os_kind=os_kind)
     result["executed"] = True

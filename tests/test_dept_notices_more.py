@@ -162,7 +162,7 @@ class RequestTests(unittest.TestCase):
         waits: list[float] = []
         with mock.patch.object(dn.time, "monotonic", side_effect=lambda: clock[0]), \
                 mock.patch.object(dn.time, "sleep", side_effect=lambda s: (waits.append(s), clock.__setitem__(0, clock[0] + s))), \
-                mock.patch.dict(dn._HOST_LAST, {}, clear=True):
+                mock.patch.dict(dn._HOST_GATES, {}, clear=True):
             dn._paced("snudorm.snu.ac.kr", lambda: ("a", "u"))
             dn._paced("snudorm.snu.ac.kr", lambda: ("b", "u"))
             dn._paced("physics.snu.ac.kr", lambda: ("c", "u"))

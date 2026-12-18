@@ -607,7 +607,7 @@ def resolve_major(
     if not hits:
         where = f"{dept_row['name']}의 세부전공이나 " if dept_row else ""
         raise security.InputValidationError(
-            f"'{raw}'에 맞는 {where}연합·연계전공을 못 찾았어. `sugang_majors`(`snu sugang majors`)로 목록을 보고 다시 해 줘."
+            f"'{raw}'에 맞는 {where}연합·연계전공을 못 찾았어. \ue000sugang_majors\ue001\ue002(`snu sugang majors`)\ue003로 목록을 보고 다시 해 줘."
         )
     cand = "; ".join(f"{h['name']}({h['code']})" for h in hits[:12])
     raise security.InputValidationError(f"'{raw}'에 맞는 전공이 여러 개야: {cand}. 이 중 하나로 다시 해 줘.")
@@ -635,7 +635,7 @@ def sugang_majors(
             out["note"] = "단과대학을 줬어. 세부전공은 학과(부) 이름으로 물어봐야 나와."
     union = _union_major_rows(open_year, shtm)
     out["union_majors"] = [{k: u[k] for k in ("code", "name", "name_en")} for u in union]
-    out["how_to_use"] = "강좌 검색(`sugang_search`)의 `major`에 이름이나 코드를 넣으면 그 전공 강좌만 나와. 세부전공은 `department`도 같이 줘."
+    out["how_to_use"] = "강좌 검색(\ue000sugang_search\ue001)의 `major`에 이름이나 코드를 넣으면 그 전공 강좌만 나와. 세부전공은 `department`도 같이 줘."
     return out
 
 
@@ -1532,6 +1532,25 @@ def _extract_textbooks(raw_books: Any) -> list[dict[str, Any]]:
     return books
 
 
+def _not_provided(overview: dict[str, Any], grading: list[Any], weekly: list[Any], books: list[Any]) -> list[str]:
+    """Parts the syllabus leaves empty (in Korean and English), so a missing section reads as "not
+    written" rather than as something the tool failed to show."""
+    def any_of(*keys: str) -> bool:
+        return any(overview.get(k) for k in keys)
+
+    return [
+        label
+        for label, present in (
+            ("수업 개요", any_of("plan_overview", "plan_overview_en", "summary", "summary_en", "purpose", "purpose_en")),
+            ("성적비중", bool(grading)),
+            ("생성형 AI 방침", any_of("ai_policy", "ai_policy_en")),
+            ("주차별 강의계획", bool(weekly)),
+            ("교재·참고문헌", bool(books)),
+        )
+        if not present
+    ]
+
+
 def sugang_syllabus(
     course: str,
     *,
@@ -1711,16 +1730,26 @@ def sugang_syllabus(
     }
 
     attachments = _extract_syllabus_attachments(j103.get("LISTTAB03_LIST_ATTACH"))
+    grading = _extract_grading_breakdown(j103.get("LISTTAB03_LIST_MRKS"))
+    weekly = _extract_weekly_plan(j103.get("LISTTAB03_LIST_WEEK_PLAN"))
+    books = _extract_textbooks(j103.get("LISTTAB03_LIST_TEACHM_BOOK"))
+    not_provided = _not_provided(overview, grading, weekly, books)
 
     return {
         "ok": True,
         "course": course_info,
         "overview": overview,
-        "grading": _extract_grading_breakdown(j103.get("LISTTAB03_LIST_MRKS")),
-        "weekly_plan": _extract_weekly_plan(j103.get("LISTTAB03_LIST_WEEK_PLAN")),
-        "textbooks": _extract_textbooks(j103.get("LISTTAB03_LIST_TEACHM_BOOK")),
+        "grading": grading,
+        "weekly_plan": weekly,
+        "textbooks": books,
         "attachments": attachments,
         "has_attachment": bool(attachments),
+        "not_provided": not_provided,
+        **(
+            {"not_provided_note": "강의계획서에 적혀 있지 않은 항목이야." + (" 첨부 강의계획서 파일에 있을 수 있어." if attachments else "")}
+            if not_provided
+            else {}
+        ),
         "source_url": f"{SUGANG_HOST}/sugang/cc/cc100.action",
     }
 
@@ -1986,7 +2015,7 @@ def sugang_download(
     attachments: list[dict[str, Any]] = syl["attachments"]
     if not attachments:
         raise RuntimeError(
-            f"`{c_info['course_code']}({c_info['section']}) {c_info['title']}` 강좌에는 별도 첨부된 강의계획서 파일이 없어(웹 강의계획서 본문은 `sugang_syllabus`로 바로 조회 가능)."
+            f"`{c_info['course_code']}({c_info['section']}) {c_info['title']}` 강좌에는 별도 첨부된 강의계획서 파일이 없어(웹 강의계획서 본문은 \ue000sugang_syllabus\ue001로 바로 조회 가능)."
         )
 
     chosen = attachments[0]

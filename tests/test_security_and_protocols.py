@@ -9,6 +9,8 @@ import ast
 import base64
 import hashlib
 import http.cookiejar
+import contextlib
+import io
 import json
 import os
 import socket
@@ -69,6 +71,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _start_test_server(self, **kwargs) -> tuple[str, object]:
+        # the server's access log goes to stderr; keep it out of the test output
+        quiet = mock.patch.object(sys, "stderr", io.StringIO())
+        quiet.start()
+        self.addCleanup(quiet.stop)
         srv = mcp_server.create_http_connector_server(host="127.0.0.1", port=0, **kwargs)
         self._servers.append(srv)
         port = int(srv.server_address[1])
@@ -295,7 +301,9 @@ class SecurityAndProtocolTests(unittest.TestCase):
             r_denied = library.library_renew(renew_all=True)
             self.assertFalse(r_denied["ok"])
             self.assertEqual(r_denied["status"], "failed")
-            self.assertEqual(cli.main(["library", "renew", "--all", "--json"]), 1)
+            with contextlib.redirect_stdout(io.StringIO()) as renew_out:
+                self.assertEqual(cli.main(["library", "renew", "--all", "--json"]), 1)
+            self.assertFalse(json.loads(renew_out.getvalue())["ok"])
             mcp_rn = mcp_server.handle_jsonrpc_message(
                 {
                     "jsonrpc": "2.0",
@@ -351,7 +359,9 @@ class SecurityAndProtocolTests(unittest.TestCase):
         with mock.patch.object(auth, "authed_primo_call", return_value={"data": {}}):
             cx_bare = library.library_requests(cancel_id="REQ99")
             self.assertFalse(cx_bare["ok"])
-            self.assertEqual(cli.main(["library", "requests", "--cancel", "REQ99", "--json"]), 1)
+            with contextlib.redirect_stdout(io.StringIO()) as cancel_out:
+                self.assertEqual(cli.main(["library", "requests", "--cancel", "REQ99", "--json"]), 1)
+            self.assertFalse(json.loads(cancel_out.getvalue())["ok"])
             mcp_cx = mcp_server.handle_jsonrpc_message(
                 {
                     "jsonrpc": "2.0",
@@ -805,7 +815,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
             library._check_room_open_status(
                 "07:00", "02:00", 130, prev_open_t="09:00", prev_close_t="21:00"
             ),
-            "운영 종료",
+            "운영 전",  # yesterday ended at 21:00 and today opens at 07:00
         )
 
     def test_r5_m01_m02_m03_l03_renewal_cropbox_and_auto_webhook(self) -> None:
@@ -1407,9 +1417,15 @@ class SecurityAndProtocolTests(unittest.TestCase):
             mock.patch.object(auth, "verify_etl_token", return_value={"id": 101, "name": "테스트학생"}),
             mock.patch.object(sys, "stdin", io.StringIO("stdin_tok_2\n")),
         ):
-            self.assertEqual(cli.main(["auth", "etl-token", "--stdin", "--json"]), 0)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["auth", "etl-token", "--stdin", "--json"]), 0)
+            self.assertNotIn("stdin_tok_2", out.getvalue())
         self.assertEqual(auth.get_configured_etl_token(), ("stdin_tok_2", "file"))
-        self.assertEqual(cli.main(["auth", "etl-token", "--clear", "--json"]), 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["auth", "etl-token", "--clear", "--json"]), 0)
+        self.assertTrue(json.loads(out.getvalue())["cleared"])
         self.assertEqual(auth.get_configured_etl_token(), (None, "none"))
 
         with self.assertRaises(security.SecurityPolicyError):
@@ -3338,6 +3354,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertEqual(syl["course"]["title"], "인공지능")
             self.assertEqual(len(syl["grading"]), 3)
             self.assertEqual(syl["weekly_plan"], [])
+            # an empty section is named, not silently left out
+            self.assertIn("주차별 강의계획", syl["not_provided"])
+            self.assertNotIn("성적비중", syl["not_provided"])
+            self.assertIn("첨부 강의계획서 파일", syl["not_provided_note"])
             self.assertEqual(syl["textbooks"][0]["library_record_id"], "82SNU_INST0000000001")
             self.assertEqual(len(syl["attachments"]), 1)
             self.assertEqual(syl["attachments"][0]["filename"], "2026_CSE_AI.pdf")

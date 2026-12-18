@@ -250,7 +250,7 @@ def cert_list(*, identity: int = 0, client: Any = None) -> dict[str, Any]:
         "certificates": certs,
         "english_purposes": [{"code": k, "name": v} for k, v in PURPOSES.items()],
         "notes": [
-            "전자증명서는 발급 후 30일 동안 유효한 PDF야. 발급 신청은 `mysnu_cert_issue`(기본 미리 보기)로 하고, 받은 PDF는 `mysnu_cert_download`로 저장해.",
+            "전자증명서는 발급 후 30일 동안 유효한 PDF야. 발급 신청은 \ue000mysnu_cert_issue\ue001(기본 미리 보기)로 하고, 받은 PDF는 \ue000mysnu_cert_download\ue001로 저장해.",
             "영문 증명서는 사용처(`purpose`)를 골라야 해.",
         ],
     }
@@ -335,7 +335,7 @@ def cert_download(issue_id: str, *, out_path: str = "", client: Any = None) -> d
     """Save one issued, still-valid electronic certificate PDF (id from `mysnu_cert_history`)."""
     issue_id = _s(issue_id)
     if not re.fullmatch(r"[0-9A-Za-z]{1,30}", issue_id):
-        raise security.InputValidationError("id는 `mysnu_cert_history`가 준 값 그대로 줘.")
+        raise security.InputValidationError("id는 \ue000mysnu_cert_history\ue001가 준 값 그대로 줘.")
     c = _client(client)
     import datetime as _dt
 
@@ -343,7 +343,7 @@ def cert_download(issue_id: str, *, out_path: str = "", client: Any = None) -> d
     rows = _history_rows(c, "electronic", (today - _dt.timedelta(days=400)).strftime("%Y%m%d"), today.strftime("%Y%m%d"))
     row = next((r for r in rows if _issue_id(r) == issue_id), None)
     if row is None:
-        raise RuntimeError("그 id의 전자증명서를 최근 발급 내역에서 찾지 못했어. `mysnu_cert_history`로 다시 확인해.")
+        raise RuntimeError("그 id의 전자증명서를 최근 발급 내역에서 찾지 못했어. \ue000mysnu_cert_history\ue001로 다시 확인해.")
     if _s(row.get("certeIssuTretStFg")) != ISSUED:
         raise RuntimeError("아직 발급이 끝나지 않은 증명서야.")
     if _s(row.get("valdTermChk")).upper() != "Y":
@@ -574,8 +574,8 @@ def cert_issue(
     if not execute:
         result.update(
             status="preview",
-            message="전자증명서 발급 신청을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 신청해 (무료). "
-            "신청이 끝나면 `mysnu_cert_history`에서 발급 상태를 보고 `mysnu_cert_download`로 PDF를 받아."
+            message="전자증명서 발급 신청을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 신청해 (무료). "
+            "신청이 끝나면 \ue000mysnu_cert_history\ue001에서 발급 상태를 보고 \ue000mysnu_cert_download\ue001로 PDF를 받아."
             + (" 보내기 전에 `needs_confirmation`의 안내문을 학생에게 보여 주고, 학생이 확인하면 그 id를 confirmations로 넘겨." if confirm else ""),
         )
         return result
@@ -599,9 +599,9 @@ def cert_issue(
         ok=bool(new),
         status="applied" if new else "unconfirmed",
         new_items=[{"id": _issue_id(r), "certificate": _s(r.get("certKorNm")), "status": _s(r.get("certeIssuTretStFgNm"))} for r in new],
-        message="신청을 보냈고 발급 내역에서 확인했어. `mysnu_cert_download`로 PDF를 받아."
+        message="신청을 보냈고 발급 내역에서 확인했어. \ue000mysnu_cert_download\ue001로 PDF를 받아."
         if new
-        else "신청은 보냈지만 발급 내역에서 새 항목을 아직 못 찾았어. 잠시 뒤 `mysnu_cert_history`로 확인해.",
+        else "신청은 보냈지만 발급 내역에서 새 항목을 아직 못 찾았어. 잠시 뒤 \ue000mysnu_cert_history\ue001로 확인해.",
     )
     return result
 
@@ -670,7 +670,7 @@ def cert_postal_info(*, identity: int = 0, countries: bool = False, client: Any 
         "overseas_rates": _overseas_rates(c),
         "payment": dict(POSTAL_ACCOUNT, method="무통장입금"),
         "blocked_reasons": _blockers(c, pds) or None,
-        "notes": POSTAL_NOTES + ["신청은 `mysnu_cert_postal_apply`(기본 미리 보기)로 해. 해외 배송은 `overseas_rates`의 code와 나라 코드(`countries=true`로 목록)를 줘."],
+        "notes": POSTAL_NOTES + ["신청은 \ue000mysnu_cert_postal_apply\ue001(기본 미리 보기)로 해. 해외 배송은 `overseas_rates`의 code와 나라 코드(`countries=true`로 목록)를 줘."],
     }
     if countries:
         out["country_codes"] = [{"code": x["code"], "name": x["name"]} for x in sf.codes(c, "C0102", PGM_ISSUE).get("C0102", [])]
@@ -778,10 +778,10 @@ def cert_postal_apply(
         rates = {r["code"]: r for r in _overseas_rates(c)}
         rate = rates.get(_s(overseas_rate))
         if rate is None or not rate.get("amount"):
-            problems.append("해외 배송은 `overseas_rate`에 `mysnu_cert_postal_info`의 overseas_rates code를 줘.")
+            problems.append("해외 배송은 `overseas_rate`에 \ue000mysnu_cert_postal_info\ue001의 overseas_rates code를 줘.")
         countries = {x["code"] for x in sf.codes(c, "C0102", PGM_ISSUE).get("C0102", [])}
         if _s(country) not in countries:
-            problems.append("해외 배송은 `country`에 나라 코드를 줘 (`mysnu_cert_postal_info countries=true`로 목록).")
+            problems.append("해외 배송은 `country`에 나라 코드를 줘 (\ue000mysnu_cert_postal_info countries=true\ue001로 목록).")
     cer_tot = sum((_int(row.get("korIssuAmt")) or 0) * req["korean"] + (_int(row.get("engIssuAmt")) or 0) * req["english"] for req, row, _n in selected)
     issu_tot = sum(req["korean"] + req["english"] for req, _r, _n in selected)
     post, seal_each = _postal_fees(c, cer_tot, max(issu_tot, 1))
@@ -810,7 +810,7 @@ def cert_postal_apply(
         result.update(
             status="preview",
             message=f"우편 증명서 신청을 보낼 준비가 됐어 (아직 안 보냄). 신청한 뒤 {POSTAL_ACCOUNT['bank']} {POSTAL_ACCOUNT['account']}"
-            f" ({POSTAL_ACCOUNT['holder']})로 {total:,}원을 입금해야 발송돼. `execute=true`로 부르면 신청해.",
+            f" ({POSTAL_ACCOUNT['holder']})로 {total:,}원을 입금해야 발송돼. \ue000execute=true\ue001로 부르면 신청해.",
         )
         return result
 
@@ -886,7 +886,7 @@ def cert_postal_apply(
         new_items=[{"id": _issue_id(r), "certificate": _s(r.get("certKorNm")), "status": _s(r.get("certeIssuTretStFgNm"))} for r in new],
         message=(f"우편 신청을 보냈어. {POSTAL_ACCOUNT['bank']} {POSTAL_ACCOUNT['account']} ({POSTAL_ACCOUNT['holder']})로 "
                  f"{total:,}원을 {repr(payer) if payer else '신청자 이름'}으로 입금해야 발송돼.")
-        if new else "신청은 보냈지만 우편 신청 내역에서 새 항목을 아직 못 찾았어. 잠시 뒤 `mysnu_cert_history kind=postal`로 확인해.",
+        if new else "신청은 보냈지만 우편 신청 내역에서 새 항목을 아직 못 찾았어. 잠시 뒤 \ue000mysnu_cert_history kind=postal\ue001로 확인해.",
     )
     return result
 
@@ -981,7 +981,7 @@ def cert_print_handoff(
     if pdf_instead:
         result["pdf_alternative"] = (
             "이 증명서는 종이 출력 대신 전자증명서 PDF로도 받을 수 있어 (무료, 진본 확인 가능): "
-            + ", ".join(pdf_instead) + ". `mysnu_cert_issue` → `mysnu_cert_download`."
+            + ", ".join(pdf_instead) + ". \ue000mysnu_cert_issue\ue001 → \ue000mysnu_cert_download\ue001."
         )
     if blockers or problems:
         result["problems"] = blockers + problems

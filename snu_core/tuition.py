@@ -284,7 +284,7 @@ def tuition_bill(
     result["notes"] = [
         PAYMENT_NOTE,
         "금액 단위는 원. `to_pay`가 실제로 낼 돈이고, 학생회비(`student_union_fee_optional`)는 선택 납부야.",
-        "고지서 PDF는 `mysnu_tuition_bill_pdf`(snu mysnu bill-pdf)로 학교 화면과 같은 PDF를 저장할 수 있어 (출력 기간에만, 저장 사유가 학교에 기록됨).",
+        "고지서 PDF는 \ue000mysnu_tuition_bill_pdf\ue001\ue002(snu mysnu bill-pdf)\ue003로 학교 화면과 같은 PDF를 저장할 수 있어 (출력 기간에만, 저장 사유가 학교에 기록됨).",
     ]
     if partial_errors:
         result["partial_errors"] = partial_errors
@@ -440,7 +440,7 @@ def tuition_installment(
     if not execute:
         result.update(
             status="preview",
-            message=("분납 신청을" if action == "apply" else "분납 신청 취소를") + " 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 보내.",
+            message=("분납 신청을" if action == "apply" else "분납 신청 취소를") + " 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 보내.",
         )
         return result
     c.call(_ENRO + "saveTuitPartAplyList.action", payload, PGM_INSTALLMENT)

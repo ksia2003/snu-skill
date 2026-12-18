@@ -390,6 +390,35 @@ def next_departure(slot: dict[str, Any] | None, now_min: int) -> dict[str, Any]:
     }
 
 
+def _first_after(
+    route: dict[str, Any], service_day: dt.date, today: dt.date, period_on: Callable[[dt.date], str]
+) -> dict[str, Any] | None:
+    """The first run on a later service day (within a week), for "today's buses are over"."""
+    for ahead in range(1, 8):
+        day = service_day + dt.timedelta(days=ahead)
+        if route.get("weekdays_only") and day.weekday() >= 5:
+            continue
+        nxt = next_departure(route["schedule"].get(period_on(day)), 0)
+        start = nxt.get("starts") or nxt.get("next")
+        if nxt["status"] not in ("later", "next") or not start:
+            continue
+        # a late-night run written as 24:30 leaves at 00:30 the next calendar day
+        minutes = _minutes(start)
+        if minutes >= 1440:
+            minutes -= 1440
+            day = day + dt.timedelta(days=1)
+        clock_s = f"{minutes // 60:02d}:{minutes % 60:02d}"
+        wd = WEEKDAYS_KO[day.weekday()]
+        if day == today:
+            label = "오늘"
+        elif day == today + dt.timedelta(days=1):
+            label = f"내일({wd})"
+        else:
+            label = f"{day.month}월 {day.day}일({wd})"
+        return {"date": day.isoformat(), "weekday": wd, "time": clock_s, "text": f"{label} 첫차는 {clock_s}."}
+    return None
+
+
 def _wait_text(minutes: int) -> str:
     if minutes <= 0:
         return "지금 출발"
@@ -418,6 +447,26 @@ def _find(events: list[dict[str, Any]], *words: str) -> dt.date | None:
             except (KeyError, ValueError):
                 continue
     return None
+
+
+def _calendar_per_year(calendar: Callable[[dt.date], list[dict[str, Any]]] | None) -> Callable[[dt.date], list[dict[str, Any]]]:
+    """`calendar`, asked at most once per academic year (March to February), failures included."""
+    fetch = calendar or _calendar_events
+    seen: dict[int, Any] = {}
+
+    def get(day: dt.date) -> list[dict[str, Any]]:
+        acad = day.year if day.month >= 3 else day.year - 1
+        if acad not in seen:
+            try:
+                seen[acad] = fetch(day)
+            except Exception as exc:  # noqa: BLE001 - remembered so the same failure isn't waited for again
+                seen[acad] = exc
+        got = seen[acad]
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    return get
 
 
 def detect_period(day: dt.date, calendar: Callable[[dt.date], list[dict[str, Any]]] | None = None) -> dict[str, Any]:
@@ -802,6 +851,7 @@ def campus_shuttle(
     if when.hour < 3:  # 00:00~02:59 belongs to the previous service day (심야셔틀 24:00~02:00)
         service_day -= dt.timedelta(days=1)
         now_min += 1440
+    calendar = _calendar_per_year(calendar)  # the next-first-bus search looks at several days
     if period:
         per = {"period": period, "estimated": False, "basis": "직접 지정한 기간이야."}
     else:
@@ -847,12 +897,25 @@ def campus_shuttle(
 
     weekday = WEEKDAYS_KO[service_day.weekday()]
     is_weekend = service_day.weekday() >= 5
+    periods: dict[dt.date, str] = {service_day: per["period"]}
+
+    def period_on(day: dt.date) -> str:
+        if day not in periods:
+            periods[day] = period if period else detect_period(day, calendar)["period"]
+        return periods[day]
+
     for r in picked:
         slot = r["schedule"].get(per["period"])
         if r.get("weekdays_only") and is_weekend:
             nxt = {"status": "not_running", "text": "월~금에만 다녀. 주말엔 운행 안 해."}
         else:
             nxt = next_departure(slot, now_min)
+        if nxt["status"] == "done" and service_day != when.date():
+            nxt = {**nxt, "text": f"{weekday}요일 운행은 끝났어."}  # past midnight "today" would mean the new day
+        if nxt["status"] in ("done", "not_running"):
+            first = _first_after(r, service_day, when.date(), period_on)
+            if first:
+                nxt = {**nxt, "first_next": first, "text": f"{nxt['text']} {first['text']}"}
         r["today"] = slot or {"windows": [], "times": [], "notes": []}
         r["next"] = nxt
 
@@ -875,7 +938,7 @@ def campus_shuttle(
         "배차 간격은 학교가 안내한 계획이야. 실제 도착 시각은 교통 상황에 따라 달라져.",
     ]
     if is_weekend:
-        notes.insert(0, f"{service_day}은 {weekday}요일이야. 위 시간은 평일 기준 안내라서 오늘은 다르게 다닐 수 있어.")
+        notes.insert(0, f"{service_day}은 {weekday}요일이야. 위 시간은 평일 기준 안내라서 그날은 다르게 다닐 수 있어.")
     if per["estimated"]:
         notes.insert(0, per["basis"])
     sources = [{"page": PAGE_LABELS[k], "url": PAGES[k]} for k in ("stops", "loops", "siheung", "public", "disabled") if k in pages]
@@ -884,7 +947,9 @@ def campus_shuttle(
         "query": query,
         "at": when.strftime("%Y-%m-%d %H:%M"),
         "service_day": service_day.isoformat(),
-        "weekday": weekday,
+        # the weekday of the date shown; before 03:00 the service day is the night before
+        "weekday": WEEKDAYS_KO[when.weekday()],
+        "service_weekday": weekday,
         "period": per["period"],
         "period_basis": per["basis"],
         "period_estimated": per["estimated"],

@@ -201,6 +201,47 @@ class ShuttleLookupTests(unittest.TestCase):
         self.assertEqual(late["service_day"], "2026-12-14")
         self.assertEqual(route(late, "late-night")["next"]["status"], "running")
 
+    def test_dawn_shows_the_real_weekday_and_the_morning_first_bus(self):
+        r = shuttle("", at="2026-12-18 01:30")  # Friday 01:30: still Thursday night's service
+        self.assertEqual((r["weekday"], r["service_weekday"]), ("금", "목"))
+        nxt = route(r, "admin-snu-station")["next"]
+        self.assertEqual(nxt["status"], "done")
+        self.assertEqual(nxt["first_next"]["date"], "2026-12-18")
+        self.assertIn("오늘 첫차는 " + nxt["first_next"]["time"], nxt["text"])
+        self.assertTrue(nxt["text"].startswith("목요일 운행은 끝났어."))
+
+    def test_evening_after_the_last_bus_names_tomorrow(self):
+        r = shuttle("", at="2026-12-14 23:30")  # Monday night
+        nxt = route(r, "campus-loop")["next"]
+        self.assertEqual(nxt["status"], "done")
+        self.assertEqual(nxt["first_next"]["date"], "2026-12-15")
+        self.assertIn("내일(화) 첫차는", nxt["text"])
+
+    def test_weekday_only_route_skips_the_weekend(self):
+        r = shuttle("시흥", at="2026-12-18 23:30")  # Friday night
+        firsts = {x["next"].get("first_next", {}).get("date") for x in r["routes"] if x["next"]["status"] == "done"}
+        self.assertEqual(firsts, {"2026-12-21"})
+        self.assertTrue(any("12월 21일(월) 첫차는" in x["next"]["text"] for x in r["routes"]))
+
+    def test_night_routes_name_the_real_day_and_time(self):
+        r = shuttle("", at="2026-12-11 02:30")  # Friday 02:30, Thursday night's service
+        texts = {x["id"]: x["next"]["text"] for x in r["routes"]}
+        self.assertNotIn("아침", " ".join(texts.values()))
+        self.assertNotIn("24:", " ".join(texts.values()))
+        late = route(r, "late-night")["next"]
+        if late.get("first_next"):
+            self.assertEqual(late["first_next"]["time"][:2] != "24", True)
+
+    def test_calendar_is_read_once_per_academic_year(self):
+        calls = []
+
+        def counting(day):
+            calls.append(day)
+            return fake_calendar(day)
+
+        campus.campus_shuttle("", at="2026-08-18 02:30", fetch=fake_fetch, calendar=counting)
+        self.assertEqual(len({(d.year if d.month >= 3 else d.year - 1) for d in calls}), len(calls))
+
     def test_vacation_and_season(self):
         r = shuttle("", at="2026-12-18 09:00")
         self.assertEqual(r["period"], "방학")

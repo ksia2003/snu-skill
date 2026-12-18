@@ -1075,7 +1075,7 @@ class LocalCDPBrowserAdapter:
                 "mode": "local_window",
                 "opened": True,
                 "authenticated": False,
-                "message": "로컬 브라우저 창을 열었어. 서울대 통합 로그인을 마친 뒤 `auth_save`(`snu auth save`)를 호출해 줘.",
+                "message": "로컬 브라우저 창을 열었어. 서울대 통합 로그인을 마친 뒤 \ue000auth_save\ue001\ue002(`snu auth save`)\ue003를 호출해 줘.",
             }
 
         deadline = time.monotonic() + max(1, min(minutes, 30)) * 60

@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, career, certificates, dept_notices, dorm, etl, etl_acts, extracurricular, facility, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, scholarship, security, sports, student_status, sugang, sugang_account, sugang_plan, tuition
+from . import auth, campus, career, certificates, dept_notices, dorm, etl, etl_acts, extracurricular, facility, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, scholarship, security, sports, student_status, sugang, sugang_account, sugang_plan, toolref, tuition
 
 
 def _ensure_utf8_streams() -> None:
@@ -28,10 +28,26 @@ def _ensure_utf8_streams() -> None:
                 pass
 
 
+class _CliRefStream:
+    """Shows any tool reference still marked in printed text as its `snu` command (see `toolref`).
+
+    `_emit` and the error handlers already do this; this catches text a command prints directly.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def write(self, s: Any) -> Any:
+        return self._inner.write(toolref.for_cli(s) if isinstance(s, str) else s)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 def _emit(
     data: dict[str, Any], as_json: bool, formatter, exit_code: int | None = None
 ) -> int:
-    clean_data = security.deep_sanitize_output(data, redact_error_paths=True)
+    clean_data = security.deep_sanitize_output(toolref.render_data(data, "cli"), redact_error_paths=True)
     assert isinstance(clean_data, dict)
     if as_json:
         print(json.dumps(clean_data, ensure_ascii=False, allow_nan=False, indent=2))
@@ -765,6 +781,12 @@ def _dorm_split(v: str) -> list[str]:
 
 
 def _fmt_dorm_info(d: dict[str, Any]) -> None:
+    if d.get("topics"):
+        print("[관악학생생활관 안내 주제] `snu dorm info <주제>`로 봐 (쉼표로 여러 개, 전부는 all)")
+        for tp in d["topics"]:
+            print(f"- {tp['topic']}: {tp['title']}")
+        if d.get("note"):
+            print(f"참고: {d['note']}")
     for pg in d.get("pages") or []:
         print(f"[{pg.get('title', '')}] {pg.get('source_url', '')}")
         for s in pg.get("sections") or []:
@@ -892,7 +914,7 @@ def _add_dorm_parser(top) -> None:
         return [x for c in a.confirm for x in _dorm_split(c)]
 
     s = ds.add_parser("info", help="입주·퇴거 안내 페이지")
-    s.add_argument("topic", nargs="?", default="all", help="all, eligibility, apply, selection, registration, fees, move_in, abandon, move_out, checkout_how, refund (쉼표로 여러 개)")
+    s.add_argument("topic", nargs="?", default="", help="eligibility, apply, selection, registration, fees, move_in, abandon, move_out, checkout_how, refund 또는 all (쉼표로 여러 개). 비우면 주제 목록")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=lambda a: _emit(dorm.dorm_info(topic=a.topic), a.json, _fmt_dorm_info))
 
@@ -1700,7 +1722,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
-    sp_aref = auth_sub.add_parser("refresh", help="저장된 브라우저 세션으로 토큰 갱신")
+    sp_aref = auth_sub.add_parser("refresh", help="도서관 로그인 토큰을 지금 새로 받기 (보통은 자동 갱신)")
     sp_aref.add_argument("--json", action="store_true")
     sp_aref.set_defaults(
         func=lambda a: _emit(
@@ -2923,15 +2945,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="식사 구분 (all / breakfast·아침 / lunch·점심 / dinner·저녁)",
     )
+    sp_pdin.add_argument("--days", type=int, default=1, help="며칠치 (1~7, 기본 1; --date부터)")
     sp_pdin.add_argument("--json", action="store_true")
 
-    def _fmt_pdin(d: dict[str, Any]) -> None:
-        q_s = f" — 필터 '{d['query']}'" if d.get("query") else ""
+    def _fmt_pdin_day(d: dict[str, Any], q_s: str) -> None:
         print(
             f"[서울대 학식 메뉴] {d['date']} ({d['day_name']}){q_s} "
             f"(조회 식당 {d['count']}곳 / 운영 {d['open_count']}곳)"
         )
         meal_labels = (("breakfast", "아침"), ("lunch", "점심"), ("dinner", "저녁"))
+        names = dict(meal_labels)
         for c in d["cafeterias"]:
             ph = f" ({c['phone']})" if c.get("phone") else ""
             print(f"\n■ {c['name']}{ph}")
@@ -2940,22 +2963,37 @@ def build_parser() -> argparse.ArgumentParser:
                 if mk not in c:
                     continue
                 mobj = c[mk]
-                if not mobj["menus"] and not mobj["notes"]:
+                if mobj.get("closed"):
+                    print(f"  [{ml}] 휴무 ({mobj['closed_reason']})")
+                    for nt in mobj["notes"]:
+                        print(f"    ※ {nt}")
+                    shown_any = True
+                    continue
+                if not mobj["menus"] and not mobj["notes"] and not mobj.get("same_as"):
                     continue
                 shown_any = True
                 hr = f" [운영 {mobj['hours']}]" if mobj.get("hours") else ""
                 pk = f" [혼잡 {mobj['peak_hours']}]" if mobj.get("peak_hours") else ""
-                print(f"  [{ml}]{hr}{pk}")
+                same = f" {names[mobj['same_as']]}과 같은 메뉴" if mobj.get("same_as") else ""
+                print(f"  [{ml}]{hr}{pk}{same}")
                 for dish in mobj["menus"]:
-                    print(f"    · {dish}")
+                    # "<BURGER>" style lines are the shop's own section titles
+                    print(f"    {dish}" if dish.startswith("<") and dish.endswith(">") else f"    · {dish}")
                 for nt in mobj["notes"]:
                     print(f"    ※ {nt}")
             if not shown_any:
-                print("  (등록된 메뉴 없음 / 휴무)")
+                print("  (등록된 메뉴 없음)")
+
+    def _fmt_pdin(d: dict[str, Any]) -> None:
+        q_s = f" — 필터 '{d['query']}'" if d.get("query") else ""
+        for i, day in enumerate(d.get("days") or [d]):
+            if i:
+                print()
+            _fmt_pdin_day(day, q_s)
 
     sp_pdin.set_defaults(
         func=lambda a: _emit(
-            portal.portal_dining(date=a.date, query=a.query, meal=a.meal),
+            portal.portal_dining(date=a.date, query=a.query, meal=a.meal, days=a.days),
             a.json,
             _fmt_pdin,
         )
@@ -2979,7 +3017,8 @@ def build_parser() -> argparse.ArgumentParser:
                 print(f"- {f['page']}: {f['error']}")
             return
         q_s = f" '{d['query']}'" if d.get("query") else ""
-        print(f"[셔틀{q_s}] {d['at']} ({d['weekday']}) 기준, {d['period']} 시간표 ({d['period_basis']})")
+        night = f", {d['service_weekday']}요일 밤 운행 기준" if d.get("service_weekday") and d["service_weekday"] != d["weekday"] else ""
+        print(f"[셔틀{q_s}] {d['at']} ({d['weekday']}{night}) 기준, {d['period']} 시간표 ({d['period_basis']})")
         for r in d["routes"]:
             tags = []
             if r.get("nonstop"):
@@ -3913,10 +3952,12 @@ def build_parser() -> argparse.ArgumentParser:
                 for g in d["grading"]
             )
             print(f"- 성적비중: {g_str}")
-        if ov.get("ai_policy"):
-            print(f"- 생성형 AI 방침: {ov['ai_policy']}")
-        if ov.get("summary") or ov.get("plan_overview"):
-            body = ov.get("plan_overview") or ov.get("summary")
+        ai = ov.get("ai_policy") or ov.get("ai_policy_en")
+        if ai:
+            print(f"- 생성형 AI 방침: {ai}")
+        # the same order the "not written" check uses: Korean first, then the English-only syllabus
+        body = next((ov.get(k) for k in ("plan_overview", "summary", "purpose", "plan_overview_en", "summary_en", "purpose_en") if ov.get(k)), "")
+        if body:
             print(f"\n■ 수업 개요\n{body}")
         if d["weekly_plan"]:
             print(f"\n■ 주차별 강의계획 ({len(d['weekly_plan'])}주)")
@@ -3927,6 +3968,10 @@ def build_parser() -> argparse.ArgumentParser:
             for bk in d["textbooks"]:
                 lib_tag = f" [중앙도서관 record_id: {bk['library_record_id']}]" if bk.get("library_record_id") else ""
                 print(f"  - [{bk['role']}] {bk['title']}{lib_tag}")
+        if d.get("not_provided"):
+            print(f"\n■ 강의계획서에 적혀 있지 않음: {', '.join(d['not_provided'])}")
+            if d.get("attachments"):
+                print("  (첨부 강의계획서 파일에 있을 수 있어)")
         if d["attachments"]:
             print("\n■ 첨부 강의계획서 파일 (`snu sugang download` 또는 `snu sugang view`로 열람 가능)")
             for att in d["attachments"]:
@@ -4250,31 +4295,42 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "module", "") in ("mcp", "serve"):
+        return _run(args)  # MCP servers render references for MCP clients themselves
+    saved = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = _CliRefStream(sys.stdout), _CliRefStream(sys.stderr)
+    try:
+        return _run(args)
+    finally:
+        sys.stdout, sys.stderr = saved
+
+
+def _run(args: argparse.Namespace) -> int:
     try:
         return int(args.func(args))
     except auth.BrowserUnavailableError as e:
-        msg_b = security.sanitize_error_text(str(e))
+        msg_b = security.sanitize_error_text(toolref.for_cli(str(e)))
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "browser_unavailable": True, "error": msg_b}, ensure_ascii=False))
         else:
             print(f"[브라우저 문제] {msg_b}", file=sys.stderr)
         return 1
     except auth.AuthRequiredError as e:
-        msg_e = security.sanitize_error_text(str(e))
+        msg_e = security.sanitize_error_text(toolref.for_cli(str(e)))
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "auth_required": True, "error": msg_e}, ensure_ascii=False))
         else:
             print(f"[재로그인 필요] {msg_e}", file=sys.stderr)
         return 3
     except (security.SecurityPolicyError, security.InputValidationError) as se:
-        msg_se = security.sanitize_error_text(str(se))
+        msg_se = security.sanitize_error_text(toolref.for_cli(str(se)))
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": msg_se}, ensure_ascii=False))
         else:
             print(f"[입력/보안 오류] {msg_se}", file=sys.stderr)
         return 2
     except Exception as e:
-        msg_ex = security.sanitize_error_text(str(e))
+        msg_ex = security.sanitize_error_text(toolref.for_cli(security.error_text(e)))
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": msg_ex}, ensure_ascii=False))
         else:

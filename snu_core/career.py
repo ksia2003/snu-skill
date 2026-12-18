@@ -48,7 +48,7 @@ SESSION_MAX_AGE_SEC = 23 * 3600  # `user_data` lives ~24 h
 
 RELOGIN_MESSAGE = (
     "서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 경력개발센터 사이트에 로그인하지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
 )
 
 
@@ -94,7 +94,7 @@ def _wait_for_site(browser: Any, *, ticks: int = 30) -> str:
             return cur
         wait_fn(1.0)
     raise auth.AuthRequiredError(
-        "경력개발센터 사이트까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 저장해 줘."
+        "경력개발센터 사이트까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
     )
 
 
@@ -103,7 +103,7 @@ def _establish_cookies() -> list[dict[str, Any]]:
 
     state_fp = paths.browser_state_file()
     if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
+        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         try:
@@ -1178,7 +1178,7 @@ def career_programs(group: str = "", *, include_text: bool = False, client: Any 
             entry["status"] = "closed"
         entry["status_text"] = _STATUS_KO.get(entry["status"], entry["status"])
         if g in SLOT_CALENDARS:
-            entry["calendar"] = f"career_slots group={g}"
+            entry["calendar"] = f"\ue000career_slots group={g}\ue001"
         if include_text or len(groups) == 1:
             entry["description"] = "\n\n".join(texts)[:8000]
         out.append(entry)
@@ -1188,7 +1188,7 @@ def career_programs(group: str = "", *, include_text: bool = False, client: Any 
         "open_now": [e["group"] for e in out if e["status"] == "open"],
         "programs": out,
         "notes": [
-            "신청은 career_program_apply로 해. 먼저 미리 보기로 부르면 그 프로그램 신청서의 모든 문항과 필수 항목을 보여 줘.",
+            "신청은 \ue000career_program_apply\ue001로 해. 먼저 미리 보기로 부르면 그 프로그램 신청서의 모든 문항과 필수 항목을 보여 줘.",
             "취업컨설팅(G05)과 진로설계 프로그램(G04) 등은 SNU 비교과 사이트(extra.snu.ac.kr)에서 신청받아.",
         ],
     }
@@ -1272,7 +1272,7 @@ def career_slots(group: str = "G02", *, month: str = "", date: str = "", only_fr
         "full_count": sum(1 for s in slots if s["status"] == "full"),
         "days": [{"date": d, "slots": v} for d, v in sorted(by_day.items())],
         "status_meaning": {"available": "가능(예약 가능)", "full": "마감(다른 사람이 예약함)", "unavailable": "불가(운영 안 함)"},
-        "notes": ["예약은 career_program_apply에 group·date·time_code(·VR은 room)를 줘서 해."],
+        "notes": ["예약은 \ue000career_program_apply\ue001에 group·date·time_code(·VR은 room)를 줘서 해."],
     }
 
 
@@ -1353,7 +1353,7 @@ def career_my(kind: str = "program", *, year: Any = "", term: Any = "", program_
     if k == "program":
         out["program_filter"] = [o for o in parse_select_options(page).get("selprogramcode", []) if o["code"]]
     if any(r.get("cancel") for r in data["rows"]):
-        out["notes"] = ["취소는 career_program_cancel에 application_id를 줘서 해."]
+        out["notes"] = ["취소는 \ue000career_program_cancel\ue001에 application_id를 줘서 해."]
     return out
 
 
@@ -1425,7 +1425,7 @@ def career_mentors(
         "last_page": _last_page(sec),
         "count": len(cards),
         "mentors": cards,
-        "notes": ["질문은 career_mentoring_ask에 mentor_no를 줘서 해. 답은 career_my kind=mentoring_questions에서 봐."],
+        "notes": ["질문은 \ue000career_mentoring_ask\ue001에 mentor_no를 줘서 해. 답은 \ue000career_my kind=mentoring_questions\ue001에서 봐."],
     }
 
 
@@ -2109,7 +2109,7 @@ def career_program_apply(
     if g in SLOT_GROUPS or wants_g01_slot or (g == "G01" and _s(date)):
         if not _s(date) or not _s(time_code):
             need = "VR 면접 날짜와 시간(·방)" if g == "G11" else "상담 날짜와 시간"
-            raise security.InputValidationError(f"{need}이 필요해. career_slots group={g}로 빈 시간을 보고 date·time_code를 줘.")
+            raise security.InputValidationError(f"{need}이 필요해. \ue000career_slots group={g}\ue001로 빈 시간을 보고 date·time_code를 줘.")
         slot, sp = _check_slot(c, g if g != "G01" else "G01", date, time_code, room)
         problems += sp
         if g == "G02":
@@ -2183,7 +2183,7 @@ def career_program_apply(
                       message="학생 본인이 needs_confirmation의 문구를 읽고 동의해야 해. 동의한 id만 confirm으로 넘겨 줘.")
         return result
     if not execute:
-        result.update(status="preview", message="신청할 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 신청해.")
+        result.update(status="preview", message="신청할 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 신청해.")
         return result
     c.page(path, params)  # fresh CSRF token from the form page right before sending
     resp = c.post(api, pairs, files=[("file[]", f) for f in files], multipart=True, referer=referer)
@@ -2205,7 +2205,7 @@ def career_program_apply(
 def _my_row(c: Any, kind: str, app_id: Any) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     aid = _int(app_id)
     if not aid or aid < 1:
-        raise security.InputValidationError("application_id를 숫자로 줘 (career_my 결과의 application_id).")
+        raise security.InputValidationError("application_id를 숫자로 줘 (\ue000career_my\ue001 결과의 application_id).")
     mine = career_my(kind, client=c)
     rows = mine.get("rows", [])
     row = next((r for r in rows if r.get("application_id") == aid or r.get("id") == aid), None)
@@ -2231,7 +2231,7 @@ def career_program_cancel(application_id: Any, *, kind: str = "program", execute
         "notes": [UNVERIFIED_NOTE],
     }
     if row is None:
-        result.update(ok=False, status="not_found", message=f"내 {'VR 예약' if k == 'vr' else '프로그램 신청'} 내역에 {aid}번이 없어. career_my로 번호를 확인해 줘.",
+        result.update(ok=False, status="not_found", message=f"내 {'VR 예약' if k == 'vr' else '프로그램 신청'} 내역에 {aid}번이 없어. \ue000career_my\ue001로 번호를 확인해 줘.",
                       my_rows=rows[:10])
         return result
     result["application"] = row
@@ -2239,7 +2239,7 @@ def career_program_cancel(application_id: Any, *, kind: str = "program", execute
         result.update(ok=False, status="not_cancellable", message="이 신청은 사이트에 취소 버튼이 없어 (이미 처리됐거나 취소 기한이 지났을 수 있어).")
         return result
     if not execute:
-        result.update(status="preview", message="취소할 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 취소해.")
+        result.update(status="preview", message="취소할 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 취소해.")
         return result
     resp = c.post(api, [("program_apply_index", str(aid))], multipart=False, referer=ORIGIN + MY_PAGES[k][0])
     result["executed"] = True
@@ -2308,7 +2308,7 @@ def career_program_edit(
         result.update(ok=False, status="not_ready", missing=missing, problems=problems, message="빠졌거나 맞지 않는 항목이 있어.")
         return result
     if not execute:
-        result.update(status="preview", message="수정할 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 바꿔.")
+        result.update(status="preview", message="수정할 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 바꿔.")
         return result
     c.page(u.path, params or None)
     resp = c.post("/api/program/programUpdate", pairs, files=[("file[]", f) for f in files], multipart=True, referer=referer)
@@ -2346,7 +2346,7 @@ def career_mentoring_ask(
     """Post a question to an alumni mentor. Preview unless `execute=True`."""
     no = _int(mentor_no)
     if not no or no < 1:
-        raise security.InputValidationError("mentor_no를 숫자로 줘 (career_mentors 결과).")
+        raise security.InputValidationError("mentor_no를 숫자로 줘 (\ue000career_mentors\ue001 결과).")
     title, content = _s(title), _s(content)
     if len(title) > 200 or len(content) > 20000:
         raise security.InputValidationError("제목은 200자, 내용은 20000자까지야.")
@@ -2386,7 +2386,7 @@ def career_mentoring_ask(
                       message="빠졌거나 맞지 않는 항목이 있어. title, content, interests(관심분야), business_type(업종), job_type(직종)이 필요해.")
         return result
     if not execute:
-        result.update(status="preview", message="질문을 올릴 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 올려.")
+        result.update(status="preview", message="질문을 올릴 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 올려.")
         return result
     c.page("/student/mentoring/mentoring/registqu", {"no": no})
     resp = c.post("/api/mentorings/mentoquInsert", pairs, files=[("file[]", f) for f in files], multipart=True,
@@ -2408,7 +2408,7 @@ def career_mentoring_delete(question_no: Any, *, execute: bool = False, client: 
     c = _client(client)
     qno = _int(question_no)
     if not qno or qno < 1:
-        raise security.InputValidationError("question_no를 숫자로 줘 (career_my kind=mentoring_questions 결과).")
+        raise security.InputValidationError("question_no를 숫자로 줘 (\ue000career_my kind=mentoring_questions\ue001 결과).")
     mine = career_my("mentoring_questions", client=c)
     rows = mine.get("rows", [])
     row = next((r for r in rows if r.get("id") == qno or _int(r.get("번호")) == qno), None)
@@ -2437,7 +2437,7 @@ def career_mentoring_delete(question_no: Any, *, execute: bool = False, client: 
         "notes": [UNVERIFIED_NOTE],
     }
     if not execute:
-        result.update(status="preview", message="질문을 지울 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 지워.")
+        result.update(status="preview", message="질문을 지울 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 지워.")
         return result
     resp = c.post("/api/mentorings/mentoringDelete", fields, multipart=True, referer=referer)
     result["executed"] = True

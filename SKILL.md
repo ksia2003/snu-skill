@@ -50,6 +50,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
                             # 원격 서버 환경: --for <사용자ID> 지정 시 원격 로그인 화면 호출
 "$SNU" auth save            # 비차단(--no-wait) 또는 원격 로그인 완료 후 서버 검증 및 세션 저장
 "$SNU" auth etl-token       # 선택: eTL(Canvas) 개인 액세스 토큰 보안 등록(2FA 만료 없이 상시 eTL 조회)
+"$SNU" auth refresh         # 도서관 로그인 토큰(24시간)을 지금 새로 받기. 보통은 도서관 명령이 알아서 갱신하므로 필요 없음
 ```
 
 - 로그인이 필요한 명령이 종료 코드 `3`(`AuthRequiredError`)을 반환할 때만 로그인을 시작한다.
@@ -133,7 +134,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 | 학과·단과대·학생처·경력개발센터·국제협력본부 공지 최신 글 (예: "화생공 공지 뭐 올라왔어?") | `"$SNU" portal dept-notices --dept <학과·단과대·기관 이름> [--query 검색어] [--limit N]` |
 | 여러 학과·단과대 게시판에서 제목 검색 (예: "복학 공지 어디 올라왔어?") | `"$SNU" portal dept-notices --query <검색어> [--dept 좁힐 이름]` |
 | 공지 모아 보기에 등록된 게시판 목록 | `"$SNU" portal dept-boards [--dept 이름]` |
-| 캠퍼스 학식(전체 식당 아침·점심·저녁) 조회 | `"$SNU" portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|breakfast\|lunch\|dinner]` |
+| 캠퍼스 학식(전체 식당 아침·점심·저녁) 조회. 휴무 끼니는 "휴무 (사유)", 하루 종일 같은 메뉴는 한 번만 | `"$SNU" portal dining [식당/메뉴] [--date YYYY-MM-DD\|today\|tomorrow] [--meal all\|breakfast\|lunch\|dinner] [--days 1~7]` (한 주 메뉴는 식당을 정해서 `--days 7`) |
 
 ### 캠퍼스 셔틀 & 건물 찾기 (`snu campus`, 비로그인)
 
@@ -232,7 +233,7 @@ python "<이_SKILL.md가_있는_폴더>\scripts\snu" <하위명령>
 
 | 작업 | 실행 명령 |
 |---|---|
-| 기숙사 입주·퇴거 안내 (신청자격·선발·입실·퇴거·환불) | `"$SNU" dorm info [eligibility\|apply\|selection\|registration\|fees\|move_in\|abandon\|move_out\|checkout_how\|refund]` |
+| 기숙사 입주·퇴거 안내 (신청자격·선발·입실·퇴거·환불) | `"$SNU" dorm info <eligibility\|apply\|selection\|registration\|fees\|move_in\|abandon\|move_out\|checkout_how\|refund>` (질문에 맞는 주제만. 비우면 주제 목록, `all`은 처음에 20초쯤) |
 | 기숙사 관리비·보증금·환불 기준 | `"$SNU" dorm fees` |
 | 기숙사 식당 식단 (901동 아워홈·919동 생협) | `"$SNU" dorm menu [YYYY-MM-DD\|내일] [--meal 점심]` |
 | 내 기숙사 신청·합격·배정·거주·관리비·퇴거 현황 | `"$SNU" dorm status` |

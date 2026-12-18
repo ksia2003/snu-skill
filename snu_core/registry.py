@@ -1049,7 +1049,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="portal_dining",
         summary="서울대 캠퍼스 학식(생활협동조합 식당) 메뉴·가격·운영시간 조회 (비로그인)",
-        description="학생회관·자하연·기숙사·두레미담·301동·302동·동원관·예술계 등 캠퍼스 전체 식당의 날짜별(`YYYY-MM-DD`, `today`, `tomorrow`) 아침·점심·저녁 메뉴, 가격, 운영시간, 혼잡시간을 조회합니다.",
+        description="학생회관·자하연·기숙사·두레미담·301동·302동·동원관·예술계 등 캠퍼스 전체 식당의 날짜별(`YYYY-MM-DD`, `today`, `tomorrow`) 아침·점심·저녁 메뉴, 가격, 운영시간, 혼잡시간을 조회합니다. 휴무인 끼니는 `closed`·`closed_reason`으로, 하루 종일 같은 메뉴는 `same_as`(앞 끼니와 같음)로 표시합니다.",
         schema={
             "type": "object",
             "properties": {
@@ -1071,6 +1071,13 @@ TOOLS: list[ToolSpec] = [
                     "default": "all",
                     "description": "식사 시간대 필터",
                 },
+                "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 7,
+                    "default": 1,
+                    "description": "`date`부터 며칠치 (1~7). 2 이상이면 결과가 날짜별 `days` 목록으로 옵니다. 한 주 메뉴는 식당(`query`)을 정해서 보는 게 짧습니다.",
+                },
             },
             "additionalProperties": False,
         },
@@ -1078,6 +1085,7 @@ TOOLS: list[ToolSpec] = [
             date=a.get("date", ""),
             query=a.get("query", ""),
             meal=a.get("meal", "all"),
+            days=a.get("days", 1),
         ),
         read_only=True,
         access_tier="public",
@@ -2738,16 +2746,16 @@ TOOLS += [
     ToolSpec(
         name="dorm_info",
         summary="관악학생생활관 입주·퇴거 안내 페이지",
-        description="생활관 홈페이지의 신청자격, 입주신청, 선발, 등록, 관리비, 입실절차, 입주포기, 퇴거절차, 퇴거신청방법, 환불안내를 제목·항목·표로 정리해 보여줍니다. 로그인 없이 조회됩니다." + _DORM_OUTING,
+        description="생활관 홈페이지의 신청자격, 입주신청, 선발, 등록, 관리비, 입실절차, 입주포기, 퇴거절차, 퇴거신청방법, 환불안내를 제목·항목·표로 정리해 보여줍니다. 질문에 맞는 `topic`만 고르세요(한 쪽에 1~2초, 읽은 쪽은 반나절 저장). `topic`이 없으면 사이트를 읽지 않고 주제 목록만 돌려주고, `all`은 사이트가 한 쪽씩만 읽게 해서 처음에 20초쯤 걸립니다. 로그인 없이 조회됩니다." + _DORM_OUTING,
         schema={
             "type": "object",
             "properties": {
-                "topic": {"type": "string", "maxLength": 120, "default": "all",
-                          "description": "all 또는 eligibility, apply, selection, registration, fees, move_in, abandon, move_out, checkout_how, refund (한국어 이름, 쉼표로 여러 개 가능)"},
+                "topic": {"type": "string", "maxLength": 120, "default": "",
+                          "description": "eligibility, apply, selection, registration, fees, move_in, abandon, move_out, checkout_how, refund 또는 all (한국어 이름, 쉼표로 여러 개 가능). 비우면 주제 목록"},
             },
             "additionalProperties": False,
         },
-        handler=lambda a: dorm.dorm_info(topic=a.get("topic", "all")),
+        handler=lambda a: dorm.dorm_info(topic=a.get("topic", "")),
         access_tier="public",
     ),
     ToolSpec(

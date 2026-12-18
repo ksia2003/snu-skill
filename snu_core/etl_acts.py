@@ -164,7 +164,7 @@ class CanvasClient:
                 auth.refresh_etl_session()
                 continue
             raise auth.AuthRequiredError(
-                "서울대 eTL 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 로그인하거나 "
+                "서울대 eTL 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 "
                 "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
             )
         raise auth.AuthRequiredError("서울대 eTL 인증 세션을 확인하지 못했어.")
@@ -579,7 +579,7 @@ def etl_submit(
         raise security.InputValidationError("한 번 제출에는 파일, 텍스트, 주소 중 하나만 줄 수 있어.")
     if not chosen:
         raise security.InputValidationError(
-            "제출할 내용(files, text, url 중 하나)을 줘. 댓글만 남기려면 `etl_submission_comment`를 써."
+            "제출할 내용(files, text, url 중 하나)을 줘. 댓글만 남기려면 \ue000etl_submission_comment\ue001를 써."
         )
     stype = chosen[0]
     problems: list[str] = []
@@ -634,7 +634,7 @@ def etl_submit(
         result.update(ok=False, status="not_allowed", message="이대로는 제출할 수 없어. 아무것도 보내지 않았어.")
         return result
     if not execute:
-        result.update(status="preview", message="제출할 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 제출해.")
+        result.update(status="preview", message="제출할 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 제출해.")
         return result
 
     fields: list[tuple[str, str]] = [("submission[submission_type]", stype)]
@@ -689,7 +689,7 @@ def etl_submission_comment(course: str, assignment: str, text: str, *, execute: 
         "comment": body,
     }
     if not execute:
-        result.update(status="preview", message="댓글을 남길 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 남겨.")
+        result.update(status="preview", message="댓글을 남길 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 남겨.")
         return result
     resp = c.send("PUT", f"api/v1/courses/{cid}/assignments/{a['id']}/submissions/self", fields=[("comment[text_comment]", body)])
     n = len((resp or {}).get("submission_comments") or []) if isinstance(resp, dict) else None
@@ -808,7 +808,7 @@ def etl_discussion_post(
         raise security.InputValidationError("글이 너무 길어.")
     eid = _s(entry_id)
     if act in ("reply", "edit", "delete") and not _ID_RE.fullmatch(eid):
-        raise security.InputValidationError("답글·수정·삭제할 글 번호(entry_id)를 줘. `etl_discussions`로 볼 수 있어.")
+        raise security.InputValidationError("답글·수정·삭제할 글 번호(entry_id)를 줘. \ue000etl_discussions\ue001로 볼 수 있어.")
     c = _client(client)
     crs = _course(c, course)
     cid = crs["course_id"]
@@ -832,7 +832,7 @@ def etl_discussion_post(
         return result
     if not execute:
         what = {"post": "글을 올릴", "reply": "답글을 달", "edit": "글을 고칠", "delete": "글을 지울"}[act]
-        result.update(status="preview", note=f"{what} 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 보내.")
+        result.update(status="preview", note=f"{what} 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 보내.")
         return result
     base = f"api/v1/courses/{cid}/discussion_topics/{t['id']}/entries"
     if act == "post":
@@ -1024,7 +1024,7 @@ def etl_quiz_act(
             return result
         if not execute:
             tl = f"시작하면 {qp['time_limit_min']}분 시간 제한이 바로 흘러." if qp["time_limit_min"] else "시간 제한은 없어."
-            result.update(status="preview", message=f"응시를 시작할 준비가 됐어 (응시 횟수 1회 사용). {tl} 아직 아무것도 보내지 않았어. `execute=true`로 부르면 시작해.")
+            result.update(status="preview", message=f"응시를 시작할 준비가 됐어 (응시 횟수 1회 사용). {tl} 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 시작해.")
             return result
         resp = c.send("POST", f"api/v1/courses/{cid}/quizzes/{q['id']}/submissions", fields=[("access_code", code)] if code else [])
         started = ((resp or {}).get("quiz_submissions") or [{}])[0] if isinstance(resp, dict) else {}
@@ -1055,7 +1055,7 @@ def etl_quiz_act(
         ans = _validate_answers(answers)
         result["answers"] = ans
         if not execute:
-            result.update(status="preview", message=f"답 {len(ans)}개를 저장할 준비가 됐어 (제출은 아니야). 아직 아무것도 보내지 않았어. `execute=true`로 부르면 저장해.")
+            result.update(status="preview", message=f"답 {len(ans)}개를 저장할 준비가 됐어 (제출은 아니야). 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 저장해.")
             return result
         if not token:
             raise RuntimeError("응시 확인값(validation_token)을 받지 못해 답을 저장하지 못했어.")
@@ -1067,7 +1067,7 @@ def etl_quiz_act(
         return result
     # submit
     if not execute:
-        result.update(status="preview", message="응시를 제출(종료)할 준비가 됐어. 제출하면 이 응시는 더 못 고쳐. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 제출해.")
+        result.update(status="preview", message="응시를 제출(종료)할 준비가 됐어. 제출하면 이 응시는 더 못 고쳐. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 제출해.")
         return result
     if not token:
         raise RuntimeError("응시 확인값(validation_token)을 받지 못해 제출하지 못했어.")
@@ -1180,7 +1180,7 @@ def etl_message(
         cv = c.get(f"api/v1/conversations/{conv}")
         result.update(mode="reply", conversation=_conv_public(cv if isinstance(cv, dict) else {}))
         if not execute:
-            result.update(status="preview", message="답장을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 보내.")
+            result.update(status="preview", message="답장을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 보내.")
             return result
         c.send("POST", f"api/v1/conversations/{conv}/add_message", fields=[("body", text)])
         result.update(executed=True, status="sent", message="답장을 보냈어.")
@@ -1196,7 +1196,7 @@ def etl_message(
         result.update(ok=False, status="not_ready", message="제목(subject)을 줘.")
         return result
     if not execute:
-        result.update(status="preview", message="메시지를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 보내 (받는 사람마다 따로 보내져).")
+        result.update(status="preview", message="메시지를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 보내 (받는 사람마다 따로 보내져).")
         return result
     fields = [("recipients[]", r) for r, _ in rec] + [
         ("subject", subj),

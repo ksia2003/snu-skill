@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import __version__, auth, paths, security
+from . import __version__, auth, paths, security, toolref
 from .registry import ACCESS_MODES, TOOL_MAP, TOOLS, ToolSpec, is_tool_allowed_in_mode
 
 SUPPORTED_STDIO_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -165,7 +165,7 @@ def sanitize_remote_result(
     raw_images = list(result.get("images")) if isinstance(result.get("images"), list) else None
 
     out = security.deep_sanitize_output(
-        dict(result),
+        toolref.render_data(dict(result), "mcp"),
         strip_data_dir=bool(base_url),
         redact_error_paths=bool(base_url),
     )
@@ -379,7 +379,7 @@ def handle_jsonrpc_message(
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32602, "message": security.sanitize_error_text(str(ve))},
+                    "error": {"code": -32602, "message": security.sanitize_error_text(toolref.for_mcp(str(ve)))},
                 }
 
             try:
@@ -408,7 +408,7 @@ def handle_jsonrpc_message(
                     "result": {"isError": is_tool_error, "content": content_blocks},
                 }
             except auth.BrowserUnavailableError as be:
-                err_txt = security.sanitize_error_text(str(be))
+                err_txt = security.sanitize_error_text(toolref.for_mcp(str(be)))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -418,7 +418,7 @@ def handle_jsonrpc_message(
                     },
                 }
             except auth.AuthRequiredError as ae:
-                err_txt = security.sanitize_error_text(str(ae))
+                err_txt = security.sanitize_error_text(toolref.for_mcp(str(ae)))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -428,7 +428,7 @@ def handle_jsonrpc_message(
                     },
                 }
             except (security.SecurityPolicyError, security.InputValidationError) as se:
-                err_txt = security.sanitize_error_text(str(se))
+                err_txt = security.sanitize_error_text(toolref.for_mcp(str(se)))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -438,7 +438,7 @@ def handle_jsonrpc_message(
                     },
                 }
             except Exception as te:
-                err_txt = security.sanitize_error_text(str(te))
+                err_txt = security.sanitize_error_text(toolref.for_mcp(security.error_text(te)))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -476,7 +476,8 @@ def run_stdio_mcp(*, access_mode: str = "full", read_only_mode: bool = False) ->
     negotiated_version = ""
 
     def _write_obj(obj: Any) -> None:
-        safe_obj = security.replace_nonfinite_floats(obj)
+        # last stop before the wire: no tool-reference marks may leave the server unrendered
+        safe_obj = security.replace_nonfinite_floats(toolref.render_data(obj, "mcp", skip_keys=toolref.PROTOCOL_KEYS))
         out_buf.write((json.dumps(safe_obj, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8", "replace"))
         out_buf.flush()
 
@@ -868,7 +869,8 @@ def create_http_connector_server(
             allowed_origin: str = "",
             extra_headers: dict[str, str] | None = None,
         ) -> None:
-            safe_payload = security.replace_nonfinite_floats(payload)
+            # last stop before the wire: no tool-reference marks may leave the server unrendered
+            safe_payload = security.replace_nonfinite_floats(toolref.render_data(payload, "mcp", skip_keys=toolref.PROTOCOL_KEYS))
             raw = json.dumps(safe_payload, ensure_ascii=False, allow_nan=False).encode("utf-8", "replace")
             self.send_response(status)
             self._set_cors(allowed_origin)
@@ -1095,25 +1097,25 @@ def create_http_connector_server(
                     )
                     self._send_json(200, enriched, allowed_origin=origin)
                 except security.InputValidationError as ve:
-                    self._send_json(400, {"ok": False, "error": security.sanitize_error_text(str(ve))}, allowed_origin=origin)
+                    self._send_json(400, {"ok": False, "error": security.sanitize_error_text(toolref.for_mcp(str(ve)))}, allowed_origin=origin)
                 except security.SecurityPolicyError as se:
-                    self._send_json(403, {"ok": False, "error": security.sanitize_error_text(str(se))}, allowed_origin=origin)
+                    self._send_json(403, {"ok": False, "error": security.sanitize_error_text(toolref.for_mcp(str(se)))}, allowed_origin=origin)
                 except auth.BrowserUnavailableError as be:
                     self._send_json(
                         200,
-                        {"ok": False, "browser_unavailable": True, "error": security.sanitize_error_text(str(be))},
+                        {"ok": False, "browser_unavailable": True, "error": security.sanitize_error_text(toolref.for_mcp(str(be)))},
                         allowed_origin=origin,
                     )
                 except auth.AuthRequiredError as ae:
                     self._send_json(
                         200,
-                        {"ok": False, "auth_required": True, "error": security.sanitize_error_text(str(ae))},
+                        {"ok": False, "auth_required": True, "error": security.sanitize_error_text(toolref.for_mcp(str(ae)))},
                         allowed_origin=origin,
                     )
                 except Exception as te:
                     self._send_json(
                         500,
-                        {"ok": False, "error": f"{type(te).__name__}: {security.sanitize_error_text(str(te))}"},
+                        {"ok": False, "error": f"{type(te).__name__}: {security.sanitize_error_text(toolref.for_mcp(security.error_text(te)))}"},
                         allowed_origin=origin,
                     )
                 return

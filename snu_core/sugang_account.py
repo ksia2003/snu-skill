@@ -50,7 +50,7 @@ MAX_IMAGE_BYTES = 512 * 1024
 
 RELOGIN_MESSAGE = (
     "로그인이 필요해. 서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 수강신청 사이트에 들어가지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
 )
 DUP_LOGIN_NOTE = (
     "수강신청 사이트는 한 계정에 한 세션만 허용해서, 이 도구가 로그인하면 브라우저에 열려 있던 수강신청 사이트는 로그아웃돼."
@@ -557,7 +557,7 @@ def sugang_act(
             "status": "preview",
             "sent": False,
             "would_send": {"url": f"{SUGANG_ORIGIN}{spec['path']}", "form": form},
-            "next": "실제로 보내려면 같은 값에 `execute=true`(명령어는 `--execute`)를 더해 다시 불러."
+            "next": "실제로 보내려면 같은 값에 \ue000execute=true\ue001(명령어는 `--execute`)를 더해 다시 불러."
             + (" 수강신청·예비수강신청은 먼저 보안숫자 그림을 받아 숫자를 `security_code`로 넘겨야 해." if spec.get("code") else ""),
             "notes": [DUP_LOGIN_NOTE, "수강신청 기간이 아니거나 취소여석 시간 직전 10분에는 사이트가 신청·취소를 막아."],
         })

@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from typing import Any, Callable
 
 from . import clock, security
@@ -47,7 +48,13 @@ MAX_BYTES = 4 * 1024 * 1024
 # posts), but only title, link and date are read, so a feed may be larger on the wire.
 FEED_MAX_BYTES = 24 * 1024 * 1024
 TIMEOUT = 12.0
+# A whole request, body included: TIMEOUT only bounds each wait for the next bytes, so a server
+# trickling a page could otherwise hold a read for minutes.
+REQUEST_DEADLINE = 25.0
+# Kept low on purpose: the campus firewall blocks an address that opens many connections at once
+# (16 at a time got this project's test server cut off from most SNU sites for a while).
 MAX_WORKERS = 6
+PER_HOST_PARALLEL = 2
 MAX_PAGES = 5
 
 
@@ -98,9 +105,9 @@ ENGINES: dict[str, dict[str, Any]] = {
 # Hosts that hand back a stale copy of another page when asked twice within a second.
 # Requests to them are spaced out (and run one at a time).
 PACED_HOSTS: dict[str, float] = {"snudorm.snu.ac.kr": 1.6}
-_HOST_LOCKS: dict[str, threading.Lock] = {}
-_HOST_LAST: dict[str, float] = {}
 _HOST_LOCKS_GUARD = threading.Lock()
+_HOST_SLOTS: dict[str, threading.BoundedSemaphore] = {}
+_HOST_GATES: dict[str, "_PacedGate"] = {}
 
 
 def _board_dicts() -> list[dict[str, Any]]:
@@ -231,9 +238,15 @@ def _http_get(url: str, body: bytes | None = None) -> tuple[str, str]:
     }
     if body is not None:
         headers["Content-Type"] = "application/json;charset=UTF-8"
+    # Pages and feeds are mostly markup and shrink about 6x (the dormitory's 215 KB pages arrive as
+    # 34 KB, in about 1 s instead of 1.4-17 s; its 600 KB feeds carry whole posts).
+    headers["Accept-Encoding"] = "gzip"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
+    checked = parts.path.endswith("/feed/") and body is None
     try:
-        return _paced(host, lambda: _http_get_once(req, url, host))
+        return _paced(host, lambda: _http_get_once(req, url, host), checked=checked)
+    except _StaleCopy:
+        return _paced(host, lambda: _http_get_once(req, url, host))  # once more, spaced out
     except RuntimeError as exc:
         if "reset" not in str(exc).lower() and "timed out" not in str(exc).lower():
             raise
@@ -241,34 +254,114 @@ def _http_get(url: str, body: bytes | None = None) -> tuple[str, str]:
         return _paced(host, lambda: _http_get_once(req, url, host))
 
 
-def _paced(host: str, call: Callable[[], tuple[str, str]]) -> tuple[str, str]:
-    gap = PACED_HOSTS.get(host)
-    if not gap:
-        return call()
+def _host_slot(host: str) -> threading.BoundedSemaphore:
     with _HOST_LOCKS_GUARD:
-        lock = _HOST_LOCKS.setdefault(host, threading.Lock())
-    with lock:
-        wait = _HOST_LAST.get(host, 0.0) + gap - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
+        sem = _HOST_SLOTS.get(host)
+        if sem is None:
+            sem = _HOST_SLOTS[host] = threading.BoundedSemaphore(PER_HOST_PARALLEL)
+        return sem
+
+
+class _PacedGate:
+    """Requests to a paced host. Checked requests (feeds that name their own board) share up to
+    PER_HOST_PARALLEL places; an unchecked one runs alone, at least `gap` seconds after the last
+    request to the host ended, since only then can its answer be trusted."""
+
+    def __init__(self, gap: float) -> None:
+        self.gap = gap
+        self.cond = threading.Condition()
+        self.active = 0
+        self.alone = False
+        self.waiting_alone = 0
+        self.last = 0.0
+
+    def run(self, call: Callable[[], tuple[str, str]], checked: bool) -> tuple[str, str]:
+        with self.cond:
+            if checked:
+                # a request waiting to run alone goes first, or a stream of feeds could keep it out
+                self.cond.wait_for(lambda: not self.alone and not self.waiting_alone and self.active < PER_HOST_PARALLEL)
+                self.active += 1
+            else:
+                self.waiting_alone += 1
+                try:
+                    self.cond.wait_for(lambda: not self.alone and self.active == 0)
+                finally:
+                    self.waiting_alone -= 1
+                self.alone = True
         try:
+            if not checked:
+                wait = self.last + self.gap - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
             return call()
         finally:
-            _HOST_LAST[host] = time.monotonic()
+            with self.cond:
+                if checked:
+                    self.active -= 1
+                else:
+                    self.alone = False
+                self.last = time.monotonic()
+                self.cond.notify_all()
+
+
+def _paced(host: str, call: Callable[[], tuple[str, str]], *, checked: bool = False) -> tuple[str, str]:
+    """Run one request to `host`: a few at a time, and on a paced host as `_PacedGate` says."""
+    gap = PACED_HOSTS.get(host)
+    if not gap:
+        with _host_slot(host):  # a department server gets a few requests at a time, not all of them
+            return call()
+    with _HOST_LOCKS_GUARD:
+        gate = _HOST_GATES.setdefault(host, _PacedGate(gap))
+    return gate.run(call, checked)
+
+
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _gunzip_capped(raw: bytes) -> bytes:
+    """Unpack a gzip body (one or more members) without unpacking more than one byte past the size cap.
+
+    A body cut short raises instead of passing half a page on as a whole one.
+    """
+    out = bytearray()
+    data = raw
+    while data:
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            out += d.decompress(data, MAX_BYTES + 1 - len(out))
+        except zlib.error:
+            raise RuntimeError("게시판 응답의 압축을 풀지 못했어.") from None
+        if len(out) > MAX_BYTES:
+            return bytes(out)  # the caller reports it as too big
+        if not d.eof:
+            raise RuntimeError("게시판 응답이 중간에 끊겼어.")
+        data = d.unused_data
+        if data and not data.startswith(_GZIP_MAGIC):
+            if data.strip(b"\x00"):
+                raise RuntimeError("게시판 응답의 압축 뒤에 알 수 없는 내용이 붙어 있어.")
+            break
+    return bytes(out)
 
 
 def _http_get_once(req: urllib.request.Request, url: str, host: str) -> tuple[str, str]:
     opener = security.build_safe_opener(require_https=True, allowed_hosts=frozenset({host}))
     try:
+        deadline = time.monotonic() + REQUEST_DEADLINE
         with opener.open(req, timeout=TIMEOUT) as resp:
             final_url = resp.geturl() or url
             fhost = (urllib.parse.urlsplit(final_url).hostname or "").lower()
             if fhost != host:
                 raise RuntimeError("게시판이 다른 사이트로 넘겨서 읽지 않았어.")
             if urllib.parse.urlsplit(url).path.endswith("/feed/"):
-                raw = _read_feed(resp)
+                raw = _read_feed(resp, deadline=deadline)
+                if host in PACED_HOSTS:
+                    _check_feed_is_ours(raw, url)
             else:
-                raw = resp.read(MAX_BYTES + 1)
+                raw = _read_capped(resp, MAX_BYTES + 1, deadline)
+                # Decided by the body, not the header: some servers say "x-gzip", leave the header out,
+                # or label a plain page as gzip. Pages never start with these two bytes.
+                if len(raw) <= MAX_BYTES and raw.startswith(_GZIP_MAGIC):
+                    raw = _gunzip_capped(raw)
             if len(raw) > MAX_BYTES:
                 raise RuntimeError("게시판 응답이 너무 커(4 MiB 초과).")
             return _decode(raw, resp.headers.get("Content-Type", "")), final_url
@@ -281,39 +374,171 @@ def _http_get_once(req: urllib.request.Request, url: str, host: str) -> tuple[st
         raise RuntimeError("게시판 서버 응답이 늦어서 건너뛰었어.") from None
 
 
+def _too_slow() -> RuntimeError:
+    return RuntimeError("게시판 서버 응답이 늦어서 건너뛰었어.")
+
+
+def _read_some(resp: Any, n: int, deadline: float) -> bytes:
+    """Whatever part of the body has arrived (up to `n` bytes), never waiting past `deadline`.
+
+    `read1` returns as soon as some bytes are there (`read` would keep waiting to fill `n`), and the
+    socket's own wait is cut to the time left, so a server trickling bytes can't stretch a request.
+    """
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _too_slow()
+    try:
+        resp.fp.raw._sock.settimeout(min(TIMEOUT, left))
+    except AttributeError:
+        pass  # not a socket-backed response (tests); the checks around the read still apply
+    read1 = getattr(resp, "read1", None)
+    try:
+        chunk = read1(n) if read1 is not None else resp.read(n)
+    except TimeoutError:
+        raise _too_slow() from None
+    if time.monotonic() > deadline:
+        raise _too_slow()
+    if not chunk and isinstance(getattr(resp, "length", None), int) and resp.length > 0:
+        raise RuntimeError("게시판 응답이 중간에 끊겼어.")  # fewer bytes than the server announced
+    return chunk
+
+
+def _read_capped(resp: Any, cap: int, deadline: float, chunk_size: int = 65536) -> bytes:
+    """Up to `cap` bytes of the body, giving up once the whole request passes `deadline`."""
+    out = bytearray()
+    while len(out) < cap:
+        chunk = _read_some(resp, min(chunk_size, cap - len(out)), deadline)
+        if not chunk:
+            break
+        out += chunk
+    return bytes(out)
+
+
+def _body_stream(resp: Any, chunk_size: int, deadline: float | None) -> Any:
+    """The body as it arrives, unpacked when it is gzip (one or more members, told apart by the
+    body's first bytes). A member cut short, or bytes after the last member that aren't padding,
+    raise instead of passing for a shorter body."""
+    limit = deadline if deadline is not None else time.monotonic() + 3600
+
+    def raw_chunks() -> Any:
+        while True:
+            chunk = _read_some(resp, chunk_size, limit)
+            if not chunk:
+                return
+            yield chunk
+
+    chunks = raw_chunks()
+    head = b""
+    for chunk in chunks:  # enough bytes to tell gzip from plain
+        head += chunk
+        if len(head) >= 2:
+            break
+    if not head.startswith(_GZIP_MAGIC):
+        if head:
+            yield head
+        yield from chunks
+        return
+
+    unzip: Any = None
+    carry = b""
+
+    def inputs() -> Any:
+        yield head
+        yield from chunks
+
+    for raw in inputs():
+        data = carry + raw
+        carry = b""
+        while data:
+            if unzip is None:  # between members: the next one must start here
+                if len(data) < 2:
+                    carry = data
+                    break
+                if not data.startswith(_GZIP_MAGIC):
+                    if data.strip(b"\x00"):
+                        raise RuntimeError("게시판 피드의 압축 뒤에 알 수 없는 내용이 붙어 있어.")
+                    break
+                unzip = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                out = unzip.decompress(data, chunk_size)  # bounded: a small chunk can't unpack into gigabytes
+            except zlib.error:
+                raise RuntimeError("게시판 피드의 압축을 풀지 못했어.") from None
+            if out:
+                yield out
+            if unzip.eof:
+                # the member is complete: what follows it is unused_data (unconsumed_tail may still
+                # hold a copy of those same bytes, so it is not added again)
+                data = unzip.unused_data
+                unzip = None
+            else:
+                data = unzip.unconsumed_tail
+                if not data:
+                    break  # this member needs more input
+    if unzip is not None:
+        raise RuntimeError("게시판 피드가 중간에 끊겼어.")
+    if carry.strip(b"\x00"):
+        raise RuntimeError("게시판 피드의 압축 뒤에 알 수 없는 내용이 붙어 있어.")
+
+
 _FEED_ITEM_END = b"</item>"
+_FEED_CHANNEL_LINK = re.compile(rb"<link>\s*([^<]{1,500}?)\s*</link>")
+
+
+class _StaleCopy(RuntimeError):
+    """The server answered with another page's list (see PACED_HOSTS)."""
+
+
+def _check_feed_is_ours(raw: bytes, url: str) -> None:
+    m = re.search(rb"<channel-link>(.*?)</channel-link>", raw[:2000])
+    if not m:
+        raise _StaleCopy("게시판 서버가 어느 게시판 목록인지 알 수 없는 답을 줬어.")
+    want = urllib.parse.unquote(urllib.parse.urlsplit(url).path).removesuffix("feed/").rstrip("/")
+    got = urllib.parse.unquote(urllib.parse.urlsplit(m.group(1).decode("utf-8", "replace")).path).rstrip("/")
+    if got != want:
+        raise _StaleCopy("게시판 서버가 다른 게시판 목록을 돌려줬어.")
 _FEED_KEEP = re.compile(rb"<(title|link|pubDate)\b[^>]*>.*?</\1>", re.S | re.I)
 
 
-def _read_feed(resp: Any, chunk_size: int = 65536) -> bytes:
-    """Read an RSS feed, keeping only each post's title, link and date as it streams in.
+def _read_feed(resp: Any, chunk_size: int = 65536, deadline: float | None = None) -> bytes:
+    """Read an RSS feed, keeping only the feed's own link and each post's title, link and date.
 
     Post bodies (some carry inlined photos, megabytes each) are dropped item by item, so at most
-    one post is held at a time; the download itself is capped at FEED_MAX_BYTES. A feed that ends
-    before ``</channel>`` is reported as an error rather than read as a shorter list.
+    one post is held at a time; the feed is capped at FEED_MAX_BYTES (unpacked, when it comes
+    gzip-compressed). A feed that ends before ``</channel>`` is reported as an error rather than
+    read as a shorter list.
     """
     kept = bytearray(b"<rss><channel>")
     buf = bytearray()
     total = 0
-    while True:
-        chunk = resp.read(min(chunk_size, FEED_MAX_BYTES - total + 1))
-        if not chunk:
-            break
-        total += len(chunk)
+    own_link_done = False
+
+    def keep_own_link(region: bytes) -> None:
+        nonlocal own_link_done
+        own_link_done = True
+        own = _FEED_CHANNEL_LINK.search(region)
+        if own:
+            kept.extend(b"<channel-link>" + own.group(1) + b"</channel-link>")
+
+    for data in _body_stream(resp, chunk_size, deadline):
+        total += len(data)
         if total > FEED_MAX_BYTES:
             raise RuntimeError("게시판 피드가 너무 커(24 MiB 초과).")
-        buf += chunk
+        buf += data
         while True:
             end = buf.find(_FEED_ITEM_END)
             if end < 0:
                 break
             # the feed's own title and link come before the first post; start at the post's tag
             start = buf.find(b"<item", 0, end)
+            if not own_link_done:
+                keep_own_link(bytes(buf[: max(start, 0)]))
             item = bytes(buf[max(start, 0) : end + len(_FEED_ITEM_END)])
             del buf[: end + len(_FEED_ITEM_END)]
-            kept += b"<item>" + b"".join(m.group(0) for m in _FEED_KEEP.finditer(item)) + b"</item>"
+            kept.extend(b"<item>" + b"".join(m.group(0) for m in _FEED_KEEP.finditer(item)) + b"</item>")
             if len(kept) > MAX_BYTES:
                 return bytes(kept)
+    if not own_link_done:  # a feed with no posts still names its board
+        keep_own_link(bytes(buf[:20000]))
     if b"</channel>" not in buf and b"</rss>" not in buf:
         raise RuntimeError("게시판 피드가 중간에 끊겼어.")
     return bytes(kept + b"</channel></rss>")
@@ -707,20 +932,42 @@ def dept_notices(
         }
     items: list[dict[str, Any]] = []
     failed: list[dict[str, str]] = []
-    with cf.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(boards))) as ex:
-        futs = {ex.submit(read_board, b, query, pages, fetch): b for b in boards}
-        for fut in cf.as_completed(futs):
-            b = futs[fut]
+    def fail(b: dict[str, Any], exc: Exception) -> None:
+        failed.append(
+            {
+                "board_id": b["board_id"],
+                "board": f"{b['org']} {b['label']}",
+                "error": security.sanitize_error_text(str(exc))[:160],
+            }
+        )
+
+    def read_in_turn(group: list[dict[str, Any]]) -> list[tuple[dict[str, Any], Any]]:
+        out = []
+        for b in group:
             try:
-                items.extend(fut.result())
-            except Exception as exc:  # one board failing must not sink the rest
-                failed.append(
-                    {
-                        "board_id": b["board_id"],
-                        "board": f"{b['org']} {b['label']}",
-                        "error": security.sanitize_error_text(str(exc))[:160],
-                    }
-                )
+                out.append((b, read_board(b, query, pages, fetch)))
+            except Exception as exc:  # noqa: BLE001 - one board failing must not sink the rest
+                out.append((b, exc))
+        return out
+
+    # A paced host's boards are split into at most PER_HOST_PARALLEL queues, each read in turn by
+    # one worker, so boards waiting for that host never hold more workers than it would serve anyway.
+    paced: dict[str, list[dict[str, Any]]] = {}
+    free: list[dict[str, Any]] = []
+    for b in boards:
+        host = (urllib.parse.urlsplit(b["url"]).hostname or "").lower()
+        (paced.setdefault(host, []) if host in PACED_HOSTS and fetch is None else free).append(b)
+    groups = [[b] for b in free]
+    for host_boards in paced.values():
+        lanes = PER_HOST_PARALLEL if all(ENGINES[b["engine"]].get("rss") for b in host_boards) else 1
+        groups += [g for g in (host_boards[i::lanes] for i in range(lanes)) if g]
+    with cf.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(groups))) as ex:
+        for fut in cf.as_completed([ex.submit(read_in_turn, g) for g in groups]):
+            for b, got in fut.result():
+                if isinstance(got, Exception):
+                    fail(b, got)
+                else:
+                    items.extend(got)
     # Same post on two boards (or a shared college board) is shown once.
     uniq: dict[str, dict[str, Any]] = {}
     for it in items:

@@ -57,7 +57,7 @@ CATEGORIES: dict[int, str] = {
 
 RELOGIN_MESSAGE = (
     "스포츠진흥원 체육시설 예약 사이트에 로그인돼 있지 않거나 로그인이 풀렸어. "
-    "`sports_login`(user_id = 서울대 통합 아이디)으로 휴대폰 인증을 시작하고, 휴대폰에서 승인한 뒤 `sports_login_check`를 불러 줘."
+    "\ue000sports_login\ue001(user_id = 서울대 통합 아이디)으로 휴대폰 인증을 시작하고, 휴대폰에서 승인한 뒤 \ue000sports_login_check\ue001를 불러 줘."
 )
 
 # Statements the student makes themselves before a booking is sent.
@@ -78,11 +78,11 @@ LOGIN_ERRORS = {
     "EAU025": "아직 휴대폰에서 승인하지 않았어 (대기 중).",
     "EAU026": "휴대폰에서 인증 요청을 취소했어.",
     "EAU002": "모바일 인증에 실패했어.",
-    "E004": "인증 시간(3분)이 지났어. `sports_login`을 다시 불러 줘.",
-    "E005": "앱에서 화면의 번호를 고르지 않았거나 다른 번호를 골랐어. `sports_login`을 다시 불러 줘.",
+    "E004": "인증 시간(3분)이 지났어. \ue000sports_login\ue001을 다시 불러 줘.",
+    "E005": "앱에서 화면의 번호를 고르지 않았거나 다른 번호를 골랐어. \ue000sports_login\ue001을 다시 불러 줘.",
     "EZ07": "스포츠진흥원 사이트가 '회원가입 후 이용가능'이라고 답했어. 사이트 회원가입은 학생이 직접 해야 해.",
     "EZ03": "스포츠진흥원 사이트가 '서비스 이용 대상이 아님'이라고 답했어.",
-    "EZ05": "사이트가 잘못된 접근(CSRF)이라고 답했어. `sports_login`부터 다시 해 줘.",
+    "EZ05": "사이트가 잘못된 접근(CSRF)이라고 답했어. \ue000sports_login\ue001부터 다시 해 줘.",
     "ESY007": "이 아이디는 모바일 인증(Pass-Ni Smart Login)에 등록돼 있지 않아.",
 }
 
@@ -444,7 +444,7 @@ def sports_facilities(category: Any = "", query: str = "", *, client: Any = None
         "facilities": items,
         "notes": [
             "모든 시설은 최소 예약 인원 이상의 사용자 정보(재학생·재직 교직원)를 넣고 인증받아야 하고, 체육시설 사용수칙 준수 서약이 필요해.",
-            "날짜별 예약 가능 여부는 `sports_calendar`, 시간대별 빈 시간은 `sports_slots`로 봐. 예약은 `sports_login` 후 `sports_book`.",
+            "날짜별 예약 가능 여부는 \ue000sports_calendar\ue001, 시간대별 빈 시간은 \ue000sports_slots\ue001로 봐. 예약은 \ue000sports_login\ue001 후 \ue000sports_book\ue001.",
         ],
     }
 
@@ -452,7 +452,7 @@ def sports_facilities(category: Any = "", query: str = "", *, client: Any = None
 def _resolve_facility(c: Any, facility: Any) -> tuple[int, dict[str, Any] | None]:
     raw = _s(facility)
     if not raw:
-        raise security.InputValidationError("시설(facility)을 줘. 번호나 이름 (`sports_facilities`에서 확인).")
+        raise security.InputValidationError("시설(facility)을 줘. 번호나 이름 (\ue000sports_facilities\ue001에서 확인).")
     if len(raw) > 60:
         raise security.InputValidationError("시설 이름이 너무 길어.")
     if raw.isdigit():
@@ -466,7 +466,7 @@ def _resolve_facility(c: Any, facility: Any) -> tuple[int, dict[str, Any] | None
     if len(hits) == 1:
         return int(hits[0]["c_facility_idx"]), hits[0]
     if not hits:
-        raise security.InputValidationError(f"'{raw}'에 맞는 시설이 없어. `sports_facilities`에서 번호를 골라 줘.")
+        raise security.InputValidationError(f"'{raw}'에 맞는 시설이 없어. \ue000sports_facilities\ue001에서 번호를 골라 줘.")
     names = ", ".join(f"{f.get('c_facility_idx')}({_s(f.get('c_name'))})" for f in hits[:10])
     raise security.InputValidationError(f"'{raw}'에 맞는 시설이 여럿이야: {names}. 번호로 줘.")
 
@@ -579,7 +579,7 @@ def sports_slots(facility: Any, *, date: str = "", free_only: bool = False, clie
     idx, f = _resolve_facility(c, facility)
     slots, fac = _timelist(c, idx, day)
     if not slots and not fac:
-        raise security.InputValidationError(f"{idx}번 시설의 시간표가 없어. 시설 번호를 `sports_facilities`에서 확인해 줘.")
+        raise security.InputValidationError(f"{idx}번 시설의 시간표가 없어. 시설 번호를 \ue000sports_facilities\ue001에서 확인해 줘.")
     info = _facility_public(fac or f or {}, "") if (fac or f) else {}
     bookable = _day_bookable(c, idx, day)
     shown = [s for s in slots if s["free"]] if free_only else slots
@@ -596,7 +596,7 @@ def sports_slots(facility: Any, *, date: str = "", free_only: bool = False, clie
     notes = []
     if bookable is False:
         notes.append("이 날짜는 지금 예약할 수 없는 날이야 (예약 기간 밖이거나 막힌 날). 빈 시간이 있어도 예약이 안 돼.")
-    notes.append("예약은 `sports_book`(로그인 필요)으로 해. 최소 인원 이상 함께 쓰는 사람 정보와 사용수칙 서약이 필요해.")
+    notes.append("예약은 \ue000sports_book\ue001(로그인 필요)으로 해. 최소 인원 이상 함께 쓰는 사람 정보와 사용수칙 서약이 필요해.")
     out["notes"] = notes
     return out
 
@@ -681,7 +681,7 @@ def sports_login(user_id: str, *, client: Any = None) -> dict[str, Any]:
         "expires_in_sec": PUSH_TIMEOUT_SEC,
         "message": (
             f"학생 휴대폰의 Pass-Ni Smart Login 앱에 알림을 보냈어. 앱을 열고 화면에 나온 번호 중 {number}을(를) 고른 뒤 "
-            "생체·패턴·PIN으로 승인해 달라고 해. 3분 안에 해야 하고, 승인했으면 `sports_login_check`를 불러."
+            "생체·패턴·PIN으로 승인해 달라고 해. 3분 안에 해야 하고, 승인했으면 \ue000sports_login_check\ue001를 불러."
         ),
         "verified": False,
     }
@@ -691,7 +691,7 @@ def sports_login_check(*, wait_sec: int = 0, client: Any = None, sleep: Callable
     """Check whether the student approved the phone login; on success keep the site cookies (0600)."""
     st = _read_state()
     if not st:
-        return {"ok": False, "status": "not_started", "message": "진행 중인 로그인이 없어. `sports_login`부터 불러 줘."}
+        return {"ok": False, "status": "not_started", "message": "진행 중인 로그인이 없어. \ue000sports_login\ue001부터 불러 줘."}
     if st.get("stage") == "logged_in":
         return {"ok": True, "status": "logged_in", "message": "이미 스포츠진흥원 사이트에 로그인돼 있어."}
     if int(time.time()) > int(st.get("expires_at") or 0) + 30:
@@ -711,12 +711,12 @@ def sports_login_check(*, wait_sec: int = 0, client: Any = None, sleep: Callable
             if time.time() + 3 <= deadline:
                 sleep(3.0)
                 continue
-            return {"ok": True, "status": "waiting_for_phone", "message": LOGIN_ERRORS[code] + " 승인한 뒤 다시 `sports_login_check`를 불러 줘."}
+            return {"ok": True, "status": "waiting_for_phone", "message": LOGIN_ERRORS[code] + " 승인한 뒤 다시 \ue000sports_login_check\ue001를 불러 줘."}
         _drop_state()
         out = {"ok": False, "status": "failed", "error_code": code, "message": LOGIN_ERRORS.get(code, f"로그인에 실패했어 [{code or '이유 없음'}].")}
         if code == "EZ07":
             out["status"] = "needs_site_membership"
-            out["message"] += " 학생이 사이트에서 직접 진행한 뒤 다시 `sports_login`을 불러 줘."
+            out["message"] += " 학생이 사이트에서 직접 진행한 뒤 다시 \ue000sports_login\ue001을 불러 줘."
         return out
     confirmed: bool | None = None
     try:
@@ -725,13 +725,13 @@ def sports_login_check(*, wait_sec: int = 0, client: Any = None, sleep: Callable
         confirmed = None
     if confirmed is False:
         _drop_state()
-        return {"ok": False, "status": "failed", "message": "승인은 됐다고 했는데 사이트 첫 화면이 여전히 로그아웃 상태야. `sports_login`부터 다시 해 줘."}
+        return {"ok": False, "status": "failed", "message": "승인은 됐다고 했는데 사이트 첫 화면이 여전히 로그아웃 상태야. \ue000sports_login\ue001부터 다시 해 줘."}
     _write_state({"stage": "logged_in", "cookies": c.cookies(), "saved_at": int(time.time())})
     return {
         "ok": True,
         "status": "logged_in",
         "logged_in_confirmed": bool(confirmed),
-        "message": "스포츠진흥원 체육시설 예약 사이트에 로그인했어. 이제 `sports_book`, `sports_my_reservations`를 쓸 수 있어.",
+        "message": "스포츠진흥원 체육시설 예약 사이트에 로그인했어. 이제 \ue000sports_book\ue001, \ue000sports_my_reservations\ue001를 쓸 수 있어.",
         "verified": False,
     }
 
@@ -881,7 +881,7 @@ def sports_my_reservations(*, client: Any = None) -> dict[str, Any]:
         "verified": False,
         "notes": [
             "내 예약 화면의 구조는 로그인 없이는 확인할 수 없어서, 사이트 표를 그대로 읽고 이름·학번·연락처 같은 칸은 뺐어 (확인 안 된 형식).",
-            "취소는 `sports_cancel`로 해. 사이트 화면에 있는 취소 버튼을 그대로 따라 보내.",
+            "취소는 \ue000sports_cancel\ue001로 해. 사이트 화면에 있는 취소 버튼을 그대로 따라 보내.",
         ],
     }
 
@@ -930,7 +930,7 @@ def _pick_slots(slots: list[dict[str, Any]], start_min: int, minutes: int) -> li
     chosen = [s for s in slots if _clock_min(s["start"]) >= start_min and _clock_min(s["end"] if s["end"] != "00:00" else "24:00") <= want_end]
     covered = sum(_clock_min(s["end"] if s["end"] != "00:00" else "24:00") - _clock_min(s["start"]) for s in chosen)
     if not chosen or _clock_min(chosen[0]["start"]) != start_min or covered != minutes:
-        raise security.InputValidationError("그 시각·시간에 맞는 시간 칸이 없어. `sports_slots`에서 시작 시각을 확인해 줘.")
+        raise security.InputValidationError("그 시각·시간에 맞는 시간 칸이 없어. \ue000sports_slots\ue001에서 시작 시각을 확인해 줘.")
     for a, b in zip(chosen, chosen[1:]):
         if a["end"] != b["start"]:
             raise security.InputValidationError("고른 시간이 이어지지 않아.")
@@ -1049,7 +1049,7 @@ def sports_book(
         else:
             form_note = "로그인한 예약 화면에서 예약 양식을 찾지 못했어 (사이트 구조 확인 필요)."
     except auth.AuthRequiredError:
-        form_note = "아직 스포츠진흥원 사이트에 로그인하지 않아서 예약 양식은 못 읽었어. 실제로 보내려면 `sports_login` → `sports_login_check` 먼저."
+        form_note = "아직 스포츠진흥원 사이트에 로그인하지 않아서 예약 양식은 못 읽었어. 실제로 보내려면 \ue000sports_login\ue001 → \ue000sports_login_check\ue001 먼저."
     if form_note:
         out["form_note"] = form_note
 
@@ -1059,7 +1059,7 @@ def sports_book(
     if not execute:
         out["status"] = "preview"
         out["message"] = (
-            "미리 보기야. 아무것도 보내지 않았어. 학생에게 needs_confirmation 문구를 보여 주고, 학생이 확인한 id만 confirm으로 넘긴 뒤 execute=true로 불러."
+            "미리 보기야. 아무것도 보내지 않았어. 학생에게 needs_confirmation 문구를 보여 주고, 학생이 확인한 id만 confirm으로 넘긴 뒤 \ue000execute=true\ue001로 불러."
         )
         return out
     if problems:
@@ -1121,7 +1121,7 @@ def sports_book(
         alerts = re.findall(r"alert\(\s*['\"](.*?)['\"]\s*\)", resp or "")
         out["site_message"] = _scrub(" / ".join(alerts))[:300]
         out["ok"] = not re.search(r"실패|오류|불가|없습니다|초과|인증", out["site_message"] or "")
-    out["message"] = "예약 요청을 보냈어. `sports_my_reservations`로 예약이 들어갔는지 꼭 확인해 줘." if out["ok"] else "사이트가 예약을 받지 않았어: " + (out.get("site_message") or "이유 없음")
+    out["message"] = "예약 요청을 보냈어. \ue000sports_my_reservations\ue001로 예약이 들어갔는지 꼭 확인해 줘." if out["ok"] else "사이트가 예약을 받지 않았어: " + (out.get("site_message") or "이유 없음")
     return out
 
 
@@ -1129,7 +1129,7 @@ def sports_cancel(reservation: Any, *, execute: bool = False, client: Any = None
     """Cancel one of my reservations by following the cancel control on my page (unverified shape)."""
     rid = _s(reservation)
     if not re.fullmatch(r"\d{1,12}", rid):
-        raise security.InputValidationError("예약 번호(reservation)는 `sports_my_reservations`의 cancel_candidates 번호로 줘.")
+        raise security.InputValidationError("예약 번호(reservation)는 \ue000sports_my_reservations\ue001의 cancel_candidates 번호로 줘.")
     c = _authed_client(client)
     text = _authed_html(c, "/mypage")
     target = None
@@ -1160,13 +1160,13 @@ def sports_cancel(reservation: Any, *, execute: bool = False, client: Any = None
         return out
     out["request"] = {"method": "GET", "path": p.path + ("?" + p.query if p.query else "")}
     if not execute:
-        out.update(status="preview", message="미리 보기야. 아무것도 보내지 않았어. execute=true면 사이트의 취소 링크를 그대로 열어.")
+        out.update(status="preview", message="미리 보기야. 아무것도 보내지 않았어. \ue000execute=true\ue001면 사이트의 취소 링크를 그대로 열어.")
         return out
     resp = c.get_html(out["request"]["path"])
     alerts = re.findall(r"alert\(\s*['\"](.*?)['\"]\s*\)", resp or "")
     out["status"] = "sent"
     out["site_message"] = _scrub(" / ".join(alerts))[:300]
-    out["message"] = "취소 요청을 보냈어. `sports_my_reservations`로 취소됐는지 확인해 줘."
+    out["message"] = "취소 요청을 보냈어. \ue000sports_my_reservations\ue001로 취소됐는지 확인해 줘."
     return out
 
 

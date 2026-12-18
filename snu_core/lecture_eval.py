@@ -511,7 +511,7 @@ def mysnu_lecture_eval_submit(
         extra = " 그리고 확정해 (확정하면 더는 못 고쳐)" if confirm else ""
         result.update(
             status="preview",
-            message=f"평가를 저장할 준비가 됐어{extra}. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 보내.",
+            message=f"평가를 저장할 준비가 됐어{extra}. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 보내.",
         )
         return result
 
@@ -696,7 +696,7 @@ def mysnu_survey_submit(survey: str, *, answers: dict[str, Any] | None = None, e
         result.update(ok=False, status="not_allowed", message="이대로는 낼 수 없어. 아무것도 보내지 않았어.")
         return result
     if not execute:
-        result.update(status="preview", message="설문 답을 낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 내.")
+        result.update(status="preview", message="설문 답을 낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 내.")
         return result
     body = [{**row, "rowStatus": "insert", "surveySeq": sp["survey_id"]} for row in rows]
     c.call(_SRVY + "saveSrvyRsch.action", {"MSV_COMM404": body}, PGM_SURVEY)

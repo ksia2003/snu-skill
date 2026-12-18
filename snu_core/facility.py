@@ -82,7 +82,7 @@ SFIMS_URL = "https://sfims.snu.ac.kr/voc/voc_mylist.jsp"
 def _relogin(site: dict[str, Any]) -> str:
     return (
         f"서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 {site['name']} 사이트를 열지 못했어. "
-        "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
     )
 
 
@@ -133,7 +133,7 @@ def _wait_for_site(browser: Any, site: dict[str, Any], *, ticks: int = 30) -> st
         wait_fn(1.0)
     raise auth.AuthRequiredError(
         f"{site['name']} 사이트까지 로그인된 상태로 들어가지 못했어. 로그인이 풀렸을 수 있으니 "
-        "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 저장해 줘."
+        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
     )
 
 
@@ -180,7 +180,7 @@ def _establish_cookies_http(site: dict[str, Any], *, opener: Any = None) -> list
     ]
     if opener is None:
         if not sso_cookies:
-            raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
+            raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
         opener = auth.build_cookie_opener_from_cookies(sso_cookies, require_https=True)
 
     def go(url: str, data: dict[str, str] | None, referer: str) -> tuple[str, str]:
@@ -257,7 +257,7 @@ def _establish_cookies(site: dict[str, Any]) -> list[dict[str, Any]]:
 
     state_fp = paths.browser_state_file()
     if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
+        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         try:
@@ -661,7 +661,10 @@ class Ssims:
         m = re.search(r"if\(\s*'([^']*)'\s*!=\s*''\s*\)", page)
         persno = m.group(1) if m else ""
         if not persno:
-            raise auth.AuthRequiredError(_relogin(SSIMS))
+            # Only a signed-out page means a new login; a page we can't read is a site change.
+            if _looks_logged_out(SSIMS, page):
+                raise auth.AuthRequiredError(_relogin(SSIMS))
+            raise SiteError("예약하샤 내 정보 화면에서 본인 번호를 찾지 못했어. 사이트 화면이 바뀐 것 같아.")
         opts = _data(self.c.json("/resvuser/main/getBiztpFgList.do", {"S_PERS_NO": persno}))
         if not opts:
             raise SiteError("예약하샤에서 예약 자격(신분) 정보를 받지 못했어.")
@@ -737,7 +740,7 @@ class Ssims:
         if len(hits) == 1:
             return hits[0]
         if not hits:
-            raise security.InputValidationError(f"'{q}'에 맞는 예약 가능 공간을 찾지 못했어. facility_rooms로 space_cd를 먼저 확인해 줘.")
+            raise security.InputValidationError(f"'{q}'에 맞는 예약 가능 공간을 찾지 못했어. \ue000facility_rooms\ue001로 space_cd를 먼저 확인해 줘.")
         names = ", ".join(f"{_s(r.get('BD_NM'))} {_s(r.get('ROOM_NM'))}({_s(r.get('SPACE_CD'))})" for r in hits[:8])
         raise security.InputValidationError(f"'{q}'에 맞는 공간이 여러 개야: {names}. space_cd로 골라 줘.")
 
@@ -1471,7 +1474,7 @@ def facility_book(
         msg = f"{label} {day.isoformat()} {summary['time']} 예약 신청 준비가 됐어. 아직 아무것도 보내지 않았어."
         if lacking:
             msg += " 학생 본인이 읽고 확인해야 하는 항목이 있어: 학생이 확인한 항목 id만 confirmations로 넘겨."
-        msg += " `execute=true`로 부르면 실제로 신청해."
+        msg += " \ue000execute=true\ue001로 부르면 실제로 신청해."
         out.update(status="preview", message=msg, note=UNVERIFIED_NOTE)
         return out
     if lacking:
@@ -1546,7 +1549,7 @@ def facility_cancel(*, reservation_no: Any, execute: bool = False, client: Any =
     s = client if isinstance(client, Ssims) else Ssims(client)
     no = _s(reservation_no)
     if not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", no):
-        raise security.InputValidationError("reservation_no는 facility_my_reservations의 예약번호로 줘.")
+        raise security.InputValidationError("reservation_no는 \ue000facility_my_reservations\ue001의 예약번호로 줘.")
     rows = s.my_list(rows=100)
     row = next((x for x in rows if _s(x.get("SPACE_RESER_NO")) == no), None)
     if row is None:
@@ -1559,7 +1562,7 @@ def facility_cancel(*, reservation_no: Any, execute: bool = False, client: Any =
         return out
     if not execute:
         out.update(status="preview", note=UNVERIFIED_NOTE,
-                   message=f"{pub.get('room', '')} {pub.get('date', '')} {pub.get('time', '')} 예약을 취소할 준비가 됐어. 아직 보내지 않았어. `execute=true`로 부르면 취소해.")
+                   message=f"{pub.get('room', '')} {pub.get('date', '')} {pub.get('time', '')} 예약을 취소할 준비가 됐어. 아직 보내지 않았어. \ue000execute=true\ue001로 부르면 취소해.")
         return out
     resp = s.c.json("/resvuser/resv/insertAccp.do", {
         "SPACE_RESER_NO": no, "ACCP_ST_FG": "RV16000005", "STORG_GRP_NO": "", "GV_ST_FG": _s(row.get("GV_ST_FG")),
@@ -1834,30 +1837,30 @@ def facility_repair_submit(
     camp = _s(campus) or "11"
     camps = {_s(x.get("CODE")): _s(x.get("LABEL")) for x in sf.lookup("camp")}
     if camp not in camps:
-        raise security.InputValidationError("campus는 facility_repair_options의 campuses code로 줘 (관악=11).")
+        raise security.InputValidationError("campus는 \ue000facility_repair_options\ue001의 campuses code로 줘 (관악=11).")
     bcode = _s(building)
     blds = {_s(x.get("DONG_CD")): _s(x.get("DONG_NM")) for x in sf.lookup("dong", camp=camp, dong=bcode)}
     if bcode not in blds:
-        raise security.InputValidationError("building은 facility_repair_options의 buildings code로 줘 (예: 301).")
+        raise security.InputValidationError("building은 \ue000facility_repair_options\ue001의 buildings code로 줘 (예: 301).")
     summary: dict[str, Any] = {"campus": camps[camp], "building": blds[bcode]}
     fcode, rcode = _s(floor), _s(room)
     if fcode:
         fl = {_s(x.get("FLR_CD")): _s(x.get("FLR_NM")) for x in sf.lookup("flr", camp=camp, dong=bcode)}
         if fcode not in fl:
-            raise security.InputValidationError("floor는 facility_repair_options의 floors code로 줘.")
+            raise security.InputValidationError("floor는 \ue000facility_repair_options\ue001의 floors code로 줘.")
         summary["floor"] = fl[fcode]
     if rcode:
         if not fcode:
             raise security.InputValidationError("room을 고르려면 floor도 줘.")
         rm = {_s(x.get("ROOM_CD")): _s(x.get("ROOM_NM")) for x in sf.lookup("room", camp=camp, dong=bcode, flr=fcode)}
         if rcode not in rm:
-            raise security.InputValidationError("room은 facility_repair_options의 rooms code로 줘.")
+            raise security.InputValidationError("room은 \ue000facility_repair_options\ue001의 rooms code로 줘.")
         summary["room"] = rm[rcode]
     ccode = _s(category)
     if ccode:
         cats = {_s(x.get("CODE")): _s(x.get("LABEL")) for x in sf.lookup("fld")}
         if ccode not in cats:
-            raise security.InputValidationError("category는 facility_repair_options의 categories code로 줘.")
+            raise security.InputValidationError("category는 \ue000facility_repair_options\ue001의 categories code로 줘.")
         summary["category"] = cats[ccode]
     resv_dt = resv_tm = ""
     if visit_date or visit_time:
@@ -1905,7 +1908,7 @@ def facility_repair_submit(
         msg = f"{blds[bcode]} 시설고장신고 준비가 됐어. 아직 보내지 않았어."
         if lacking:
             msg += " 개인정보 수집·이용 동의는 학생 본인이 읽고 확인해야 해 (confirmations에 privacy). 부재중 출입 동의는 선택(absent_entry)이야."
-        msg += " `execute=true`로 부르면 실제로 접수해."
+        msg += " \ue000execute=true\ue001로 부르면 실제로 접수해."
         out.update(status="preview", message=msg, note=UNVERIFIED_NOTE)
         return out
     if lacking:
@@ -1933,7 +1936,7 @@ def facility_repair_submit(
     if _s(resp) != "OK":
         out.update(ok=False, status="refused", message="시설고장신고 사이트가 신고를 받지 않았어: " + _scrub(_html_text(resp, 200)))
         return out
-    out.update(status="done", message=f"{blds[bcode]} 시설고장신고를 접수했어. facility_repair_reports로 처리 상태를 볼 수 있어.")
+    out.update(status="done", message=f"{blds[bcode]} 시설고장신고를 접수했어. \ue000facility_repair_reports\ue001로 처리 상태를 볼 수 있어.")
     return out
 
 
@@ -1942,7 +1945,7 @@ def facility_repair_cancel(*, report_id: Any, execute: bool = False, client: Any
     sf = client if isinstance(client, Sfims) else Sfims(client)
     rid = _s(report_id)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", rid):
-        raise security.InputValidationError("report_id는 facility_repair_reports의 report_id로 줘.")
+        raise security.InputValidationError("report_id는 \ue000facility_repair_reports\ue001의 report_id로 줘.")
     page = sf.c.page("/voc/voc_mylist.jsp")
     rows = _parse_voc_list(page)
     row = next((r for r in rows if r["report_id"] == rid and r["can_cancel"]), None)
@@ -1953,11 +1956,13 @@ def facility_repair_cancel(*, report_id: Any, execute: bool = False, client: Any
         return out
     out["report"] = row
     if not execute:
-        out.update(status="preview", note=UNVERIFIED_NOTE, message="이 시설고장신고를 취소(삭제)할 준비가 됐어. 취소하면 등록한 내용이 지워져. `execute=true`로 부르면 취소해.")
+        out.update(status="preview", note=UNVERIFIED_NOTE, message="이 시설고장신고를 취소(삭제)할 준비가 됐어. 취소하면 등록한 내용이 지워져. \ue000execute=true\ue001로 부르면 취소해.")
         return out
     uid = _voc_page_private(page)["user_id"]
     if not uid:
-        raise auth.AuthRequiredError(_relogin(SFIMS))
+        if _looks_logged_out(SFIMS, page):
+            raise auth.AuthRequiredError(_relogin(SFIMS))
+        raise SiteError("시설고장신고 화면에서 본인 아이디를 찾지 못했어. 사이트 화면이 바뀐 것 같아.")
     resp = _s(sf.c.text(VOC_AJAX, {"job_div": "delUserVoc", "recv_seq": rid, "user_id": uid}))
     out["executed"] = True
     if resp != "OK":
@@ -2135,7 +2140,7 @@ def facility_venues(*, venue: Any = None, live: bool = True, fetch: Callable[[st
     out: dict[str, Any] = {
         "ok": True, "venues": items, "live": live_ok,
         "note": ("이 공간들은 예약하샤 외에는 온라인 예약 시스템이 없어 (이메일·구글폼·공문). 이 도구는 메일이나 폼을 대신 보내지 않아: "
-                 "필요하면 메일 초안을 만들어서 학생이 직접 보내게 해. 두레 연습실·공연장 예약은 facility_book으로 할 수 있어."),
+                 "필요하면 메일 초안을 만들어서 학생이 직접 보내게 해. 두레 연습실·공연장 예약은 \ue000facility_book\ue001으로 할 수 있어."),
     }
     if problems:
         out["problems"] = problems

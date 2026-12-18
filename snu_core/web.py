@@ -355,7 +355,7 @@ class WebSession:
                 d = self._describe(b, r)
                 out = {
                     "ok": True, "status": "preview", "sent": False, "would_click": d,
-                    "message": "아직 누르지 않았어. 신청·제출·삭제처럼 학교로 보내는 버튼일 수 있으니 확인하고 `execute=true`로 다시 불러. "
+                    "message": "아직 누르지 않았어. 신청·제출·삭제처럼 학교로 보내는 버튼일 수 있으니 확인하고 \ue000execute=true\ue001로 다시 불러. "
                                "누를 때 뜨는 확인 창(예: '신청하시겠습니까?')은 수락하고, 뜬 문구를 결과에 담아 줘.",
                 }
                 why = _leaves_snu(d)

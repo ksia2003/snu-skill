@@ -62,7 +62,7 @@ BOARD_NAMES = {"notice": "공지사항", "data": "자료실"}
 
 RELOGIN_MESSAGE = (
     "서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 비교과 시스템(extra.snu.ac.kr)에 들어가지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
+    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
 )
 
 # NetFunnel gates the server checks by cookie (action id -> cookie name).
@@ -279,7 +279,7 @@ def _wait_for_site(browser: Any, *, ticks: int = 30) -> str:
             return cur
         wait_fn(1.0)
     raise auth.AuthRequiredError(
-        "비교과 시스템까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 저장해 줘."
+        "비교과 시스템까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
     )
 
 
@@ -308,7 +308,7 @@ def _establish_cookies() -> list[dict[str, Any]]:
 
     state_fp = paths.browser_state_file()
     if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`)으로 로그인하고 `snu auth save`로 저장해 줘.")
+        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         try:
@@ -838,7 +838,7 @@ def extra_programs(
         "filters": applied_filters,
         "default_status_note": "" if "applyChkCdSh" in params else "모집상태를 안 주면 사이트 기본값(모집중·마감임박·모집대기)으로 보여 줘. 마감된 것까지 보려면 status=all.",
         "programs": parsed["programs"],
-        "next": "상세(일정·대상·문의처·첨부·회차)는 extra_program에 id를 줘.",
+        "next": "상세(일정·대상·문의처·첨부·회차)는 \ue000extra_program\ue001에 id를 줘.",
     }
 
 
@@ -1070,9 +1070,9 @@ def extra_program(program_id: Any, *, logged_in: bool = False, client: Any = Non
     out.update(d)
     notes = []
     if d["apply"].get("state") == "login_required":
-        notes.append("신청 가능 여부·신청 양식은 본인 로그인으로 extra_apply_form(또는 extra_apply 미리 보기)을 불러 확인해.")
+        notes.append("신청 가능 여부·신청 양식은 본인 로그인으로 \ue000extra_apply_form\ue001(또는 \ue000extra_apply\ue001 미리 보기)을 불러 확인해.")
     if d["apply"].get("state") == "can_apply":
-        notes.append("신청하려면 extra_apply_form으로 질문을 받고, 답을 채워 extra_apply로 보내 (기본 미리 보기).")
+        notes.append("신청하려면 \ue000extra_apply_form\ue001으로 질문을 받고, 답을 채워 \ue000extra_apply\ue001로 보내 (기본 미리 보기).")
     if d.get("capacity") and d.get("applied") is not None and d["applied"] >= d["capacity"]:
         notes.append("신청 인원이 정원 이상이야. 선착순이면 신청이 '모집 완료'로 거절될 수 있어.")
     if notes:
@@ -1218,11 +1218,11 @@ def extra_deadlines(*, view: str = "week", month: str = "", client: Any = None) 
     if v == "week":
         days = parse_calendar_week(frag)
         return {"ok": True, "view": "week", "days": days, "count": sum(len(d["events"]) for d in days),
-                "note": "kind: 시작=신청 시작, 마감=신청 마감. id로 extra_program을 부르면 상세가 나와."}
+                "note": "kind: 시작=신청 시작, 마감=신청 마감. id로 \ue000extra_program\ue001을 부르면 상세가 나와."}
     ym = re.search(r'<span class="cal_mm">\s*(\d{4})\.\s*(\d{1,2})', frag)
     events = parse_calendar_month(frag)
     return {"ok": True, "view": "month", "month": f"{ym.group(1)}-{int(ym.group(2)):02d}" if ym else "", "events": events, "count": len(events),
-            "note": "월간 목록은 사이트가 프로그램 id를 주지 않아. 제목으로 extra_programs(keyword=...)를 찾아."}
+            "note": "월간 목록은 사이트가 프로그램 id를 주지 않아. 제목으로 \ue000extra_programs keyword=...\ue001를 찾아."}
 
 
 # ---------------------------------------------------------------------------
@@ -1258,7 +1258,7 @@ def extra_my_summary(*, client: Any = None) -> dict[str, Any]:
     frag = c.post("/ptfol/main/htmlAdd/myInfo.do", {"sort": "0001"}, referer=ORIGIN + "/index.do")
     out = {"ok": True}
     out.update(parse_my_summary(frag))
-    out["next"] = "목록은 extra_my_programs(비교과), extra_my_list(kind=tutoring|self_directed|counselling|scraps|messages|bk|selection|competency|learning_style)."
+    out["next"] = "목록은 \ue000extra_my_programs\ue001(비교과), \ue000extra_my_list kind=tutoring\ue001(kind: tutoring, self_directed, counselling, scraps, messages, bk, selection, competency, learning_style)."
     return out
 
 
@@ -1343,7 +1343,7 @@ def extra_my_programs(*, page: int = 1, client: Any = None) -> dict[str, Any]:
         "ok": True, "page": parsed["page"], "last_page": parsed["last_page"], "count": len(parsed["programs"]),
         "programs": parsed["programs"],
         "actions_legend": {
-            "cancel": "수강취소 가능 (extra_cancel)", "survey": "만족도 설문 참여 가능", "assignment": "과제(자료) 제출 창", "certificate": "수료증 출력 가능",
+            "cancel": "수강취소 가능 (\ue000extra_cancel\ue001)", "survey": "만족도 설문 참여 가능", "assignment": "과제(자료) 제출 창", "certificate": "수료증 출력 가능",
             "attendance": "출석 기록 보기", "review": "수강후기 작성", "cancelled_no_reapply": "취소한 프로그램 (재신청 불가)",
         },
     }
@@ -1403,7 +1403,7 @@ def extra_my_list(kind: str, *, page: int = 1, query: str = "", date_from: str =
     out = {"ok": True, "kind": k, "title": spec["title"], "page": parsed["page"], "last_page": parsed["last_page"],
            "count": len(parsed["rows"]), "columns": parsed["headers"], "rows": parsed["rows"]}
     if k == "counselling":
-        out["rule"] = "예약완료 상태는 당일 취소가 안 되고, 상담일 하루 전까지만 취소할 수 있어 (사이트 안내). 취소는 extra_counsel_cancel."
+        out["rule"] = "예약완료 상태는 당일 취소가 안 되고, 상담일 하루 전까지만 취소할 수 있어 (사이트 안내). 취소는 \ue000extra_counsel_cancel\ue001."
     return out
 
 
@@ -1787,7 +1787,7 @@ _STATE_MESSAGES = {
     "login_required": "로그인 세션이 아니라서 신청 상태를 못 읽었어.",
     "not_eligible": "모집 대상이 아니래 (사이트: 모집대상이 아닙니다).",
     "not_in_apply_period": "지금은 신청 기간이 아니래.",
-    "applied": "이미 신청한 프로그램이야. 취소는 extra_cancel.",
+    "applied": "이미 신청한 프로그램이야. 취소는 \ue000extra_cancel\ue001.",
     "cancelled_no_reapply": NO_REAPPLY_NOTICE,
     "restricted": "이 프로그램의 신청 제한 대상자래.",
     "closed": "모집이 끝났어.",
@@ -1881,7 +1881,7 @@ def extra_apply(program_id: Any, *, answers: Any = None, confirm: Any = None, ex
                       message="학생 본인이 동의해야 하는 항목이 남아서 보내지 않았어. consents 문구를 학생에게 보여 주고, 동의한 항목 id를 confirm으로 넘겨.")
         return result
     if not execute:
-        result.update(status="preview", message="신청을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 신청해.")
+        result.update(status="preview", message="신청을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 신청해.")
         return result
     w = _try_gate(c, "programaplyfix")
     if w:
@@ -1905,7 +1905,7 @@ def extra_apply(program_id: Any, *, answers: Any = None, confirm: Any = None, ex
         if hit:
             result["history_row"] = hit[0]
         else:
-            result["message"] += " 다만 비교과 활동이력에서 바로 확인되지는 않았어. extra_my_programs로 다시 확인해 줘."
+            result["message"] += " 다만 비교과 활동이력에서 바로 확인되지는 않았어. \ue000extra_my_programs\ue001로 다시 확인해 줘."
     except Exception:
         result["verified_in_history"] = None
     return result
@@ -1963,7 +1963,7 @@ def extra_cancel(program_id: Any, *, execute: bool = False, client: Any = None) 
     result["would_send"] = {"url": ORIGIN + APPLY_SAVE_PATH, "method": "POST", "form": _redact_pairs([(k, _s(v)) for k, v in params.items()], getattr(c, "user_id", "")),
                             "from": source, "shape_note": "요청 모양은 사이트 스크립트(.pgmCancelBtn)에서 읽은 것이고 실제로 보내 본 적은 없어."}
     if not execute:
-        result.update(status="preview", message="취소를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. 취소하면 다시 신청할 수 없어. `execute=true`로 부르면 실제로 취소해.")
+        result.update(status="preview", message="취소를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. 취소하면 다시 신청할 수 없어. \ue000execute=true\ue001로 부르면 실제로 취소해.")
         return result
     resp = c.post(APPLY_SAVE_PATH, [(k, _s(v)) for k, v in params.items()], want="json", referer=f"{ORIGIN}{DETAIL_PATH}")
     result["executed"] = True
@@ -1973,7 +1973,7 @@ def extra_cancel(program_id: Any, *, execute: bool = False, client: Any = None) 
     if after.get("state") in ("cancelled_no_reapply", "can_apply", "not_in_apply_period", "unknown") and after.get("state") != "applied":
         result.update(status="cancelled", verified=True, message="취소했어. " + NO_REAPPLY_NOTICE)
     else:
-        result.update(ok=False, status="unclear", message="취소 요청은 보냈지만 상세 화면에서 아직 신청 상태로 보여. extra_my_programs로 확인해 줘.")
+        result.update(ok=False, status="unclear", message="취소 요청은 보냈지만 상세 화면에서 아직 신청 상태로 보여. \ue000extra_my_programs\ue001로 확인해 줘.")
     return result
 
 
@@ -1998,7 +1998,7 @@ def extra_scrap(program_id: Any, *, on: bool = True, execute: bool = False, clie
     result["would_send"] = {"url": ORIGIN + SCRAP_PATH, "method": "POST", "form": [[k, v] for k, v in body.items()],
                             "shape_note": "요청 모양은 사이트 스크립트(scrpChk)에서 읽은 것이고 실제로 보내 본 적은 없어."}
     if not execute:
-        result.update(status="preview", message="아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 " + ("스크랩해." if on else "스크랩을 해제해."))
+        result.update(status="preview", message="아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 " + ("스크랩해." if on else "스크랩을 해제해."))
         return result
     resp = c.post(SCRAP_PATH, body, want="json", referer=f"{ORIGIN}/ptfol/pgm/index.do")
     n = _int(resp.get("result") if isinstance(resp, dict) else None)
@@ -2110,7 +2110,7 @@ def extra_counsel_slots(kind: str = "learning", *, date: str = "", subtype: str 
     return {
         "ok": True, "kind": name, "week_of": base.isoformat(), "dates": wk["dates"], "subtypes": wk["subtypes"],
         "count": len(slots), "slots": slots, "notes": wk["notes"] + ["status too_soon(당일), beyond_two_weeks(2주 넘게 남음), not_eligible(대상 아님)은 예약이 안 돼 (사이트 규칙)."],
-        "next": "예약은 extra_counsel_book(kind, slot=..., answers=...) (기본 미리 보기). 다른 주는 date를 바꿔서 불러.",
+        "next": "예약은 \ue000extra_counsel_book\ue001으로 해 (kind, slot=..., answers=..., 기본 미리 보기). 다른 주는 date를 바꿔서 불러.",
     }
 
 
@@ -2163,7 +2163,7 @@ def extra_counsel_book(
     code, name = _counsel_kind(kind)
     sid = _s(slot)
     if not re.fullmatch(r"\d{8}-[0-9a-f]{10}", sid):
-        raise security.InputValidationError("slot은 extra_counsel_slots가 준 값(예: 20261217-0a1b2c3d4e)으로 줘.")
+        raise security.InputValidationError("slot은 \ue000extra_counsel_slots\ue001가 준 값(예: 20261217-0a1b2c3d4e)으로 줘.")
     given = _norm_confirm(confirm)
     c = _personal_client(client)
     day = f"{sid[:4]}-{sid[4:6]}-{sid[6:8]}"
@@ -2171,7 +2171,7 @@ def extra_counsel_book(
     hit = next((s for s in wk["slots"] if s.get("slot") == sid), None)
     result: dict[str, Any] = {"ok": True, "executed": False, "action": "counsel_book", "kind": name, "slot": sid}
     if hit is None:
-        result.update(ok=False, status="not_ready", problems=["그 시간 칸을 찾지 못했어. extra_counsel_slots로 다시 확인해 줘."])
+        result.update(ok=False, status="not_ready", problems=["그 시간 칸을 찾지 못했어. \ue000extra_counsel_slots\ue001로 다시 확인해 줘."])
         return result
     result.update(date=hit["date"], time=hit["time"], counsellor=hit["counsellor"])
     if not hit["bookable"]:
@@ -2229,7 +2229,7 @@ def extra_counsel_book(
                       message="학생 본인이 확인해야 하는 항목이 있어. notice와 문구를 학생에게 보여 주고, 확인한 항목 id를 confirm으로 넘겨.")
         return result
     if not execute:
-        result.update(status="preview", message="상담 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 예약해.")
+        result.update(status="preview", message="상담 예약을 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 예약해.")
         return result
     resp = c.post(url, pairs, want="json", referer=f"{ORIGIN}/ptfol/cusl/cldr/{code}/snu/index.do")
     raw = _s(resp.get("result") if isinstance(resp, dict) else "")
@@ -2274,7 +2274,7 @@ def extra_counsel_cancel(booking_id: str, *, execute: bool = False, client: Any 
     result: dict[str, Any] = {"ok": True, "executed": False, "action": "counsel_cancel", "booking_id": bid,
                               "rule": "예약완료 상태는 당일 취소가 안 되고, 상담일 하루 전까지만 취소할 수 있어 (사이트 안내)."}
     if not found:
-        result.update(ok=False, status="not_ready", problems=["취소 버튼이 있는 그 예약을 찾지 못했어. extra_my_list(kind='counselling')로 확인해 줘."])
+        result.update(ok=False, status="not_ready", problems=["취소 버튼이 있는 그 예약을 찾지 못했어. \ue000extra_my_list kind=counselling\ue001으로 확인해 줘."])
         return result
     result["booking"] = row_rec
     data_seq, grp, parent, typ, dept = (found + ["", "", "", "", ""])[:5]
@@ -2293,7 +2293,7 @@ def extra_counsel_cancel(booking_id: str, *, execute: bool = False, client: Any 
     result["would_send"] = {"url": ORIGIN + url, "method": "POST", "form": [[k, v] for k, v in body.items()],
                             "shape_note": "요청 모양은 사이트 스크립트(fnCancel)에서 읽은 것이고 실제로 보내 본 적은 없어."}
     if not execute:
-        result.update(status="preview", message="상담 취소를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. `execute=true`로 부르면 실제로 취소해.")
+        result.update(status="preview", message="상담 취소를 보낼 준비가 됐어. 아직 아무것도 보내지 않았어. \ue000execute=true\ue001로 부르면 실제로 취소해.")
         return result
     resp = c.post(url, body, want="json", referer=f"{ORIGIN}{spec['path']}")
     raw = _s(resp.get("result") if isinstance(resp, dict) else "")

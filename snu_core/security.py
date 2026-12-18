@@ -1988,6 +1988,21 @@ def _redact_local_paths_in_string(text: str) -> str:
     return re.sub(r"(?:<local-path>[/\\]?)+", "<local-path>", s)
 
 
+def error_text(exc: BaseException) -> str:
+    """What to tell the student about an unexpected error: network failures in plain Korean,
+    anything else as its own (already Korean) message."""
+    import socket
+    import ssl
+
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "학교 서버 응답이 너무 늦어서 끝내지 못했어. 잠시 뒤 다시 해 줘."
+    if isinstance(exc, ssl.SSLError):
+        return "학교 서버와 보안 연결을 맺지 못했어. 잠시 뒤 다시 해 줘."
+    if isinstance(exc, (ConnectionError, EOFError)):
+        return "학교 서버와의 연결이 끊겼어. 잠시 뒤 다시 해 줘."
+    return str(exc)
+
+
 def sanitize_error_text(text: str) -> str:
     """Redact local filesystem paths (including macOS/Windows paths with spaces) and query tokens."""
     s = sanitize_urls_in_text(str(text or ""))

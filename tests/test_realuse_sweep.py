@@ -72,7 +72,7 @@ class SugangWinterDefaultTermTests(unittest.TestCase):
 
     def test_listing_shows_missing_teacher_and_time_plainly(self):
         d = {
-            "ok": True, "year": 2027, "semester_label": "1학기", "total": 1, "count": 1,
+            "ok": True, "year": 2027, "semester_label": "1학기", "total": 1, "count": 1, "page": 1,
             "auto_fallback_from_seasonal": "겨울학기",
             "courses": [{
                 "degree": "학사", "classification": "전선", "title": "반응공학 1",
@@ -83,7 +83,7 @@ class SugangWinterDefaultTermTests(unittest.TestCase):
         }
         buf = io.StringIO()
         with mock.patch.object(sugang, "sugang_search", return_value=d), contextlib.redirect_stdout(buf):
-            cli.main(["sugang", "search", "반응공학"])
+            self.assertEqual(cli.main(["sugang", "search", "반응공학"]), 0)
         out = buf.getvalue()
         self.assertIn("겨울학기에는 없어서 정규학기로 바꿔 찾음", out)
         self.assertIn("담당/소속: 담당 미정 | 3학점", out)

@@ -305,7 +305,7 @@ _LIBRARY_LOGIN_HOSTS = frozenset({_PRIMO_HOSTNAME, _PDS_HOSTNAME, *_LIB_HOSTNAME
 _RELAY_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 _LIBRARY_RELOGIN = (
     "서울대 통합 로그인 세션이 없거나 만료됐어. "
-    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
 )
 # Primo's own silent login, done over plain HTTP. Three sessions can answer it, tried in this order
 # by the sites themselves:
@@ -568,7 +568,7 @@ def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -
     if not source_state.exists():
         raise AuthRequiredError(
             "서울대 통합 로그인 세션이 없거나 만료됐어. "
-            "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
         )
     with paths.browser_operation_lock():
         # A state handed in (auth save right after a login) goes the browser way as before; a routine
@@ -591,7 +591,7 @@ def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -
         try:
             loaded = browser.load_state(source_state)
             if not loaded:
-                raise AuthRequiredError("저장된 브라우저 로그인 세션을 복원하지 못했어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘.")
+                raise AuthRequiredError("저장된 브라우저 로그인 세션을 복원하지 못했어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘.")
             browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
 
             clicked_sso = False
@@ -619,7 +619,7 @@ def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -
                     if post_click_login_stays >= 2:
                         raise AuthRequiredError(
                             "서울대 통합 로그인 세션이 없거나 만료됐어. "
-                            "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
                         )
                     wait_fn(1.2)
                     continue
@@ -629,7 +629,7 @@ def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -
                     if _is_interactive_nsso_login_page(browser, cur_url, nsso_ticks=nsso_ticks):
                         raise AuthRequiredError(
                             "서울대 통합 로그인 세션이 없거나 만료됐어. "
-                            "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
                         )
                     wait_fn(1.2)
                     continue
@@ -642,7 +642,7 @@ def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -
                         # session left in the same browser or cookies): never save it
                         raise AuthRequiredError(
                             "저장된 도서관 로그인이 다른 계정의 것과 섞였어. "
-                            "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
                         )
                     if not paths.commit_primo_session_pair(browser, token):
                         # the library just issued a fresh token, so the login is fine; only the save failed
@@ -651,7 +651,7 @@ def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -
                 wait_fn(1.2)
 
             raise AuthRequiredError(
-                "서울대 로그인 세션을 자동 갱신하지 못했어. `snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인해 줘."
+                "서울대 로그인 세션을 자동 갱신하지 못했어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
             )
         finally:
             browser.close()
@@ -1042,7 +1042,7 @@ def refresh_etl_session() -> dict[str, Any]:
     if not state_fp.exists():
         raise AuthRequiredError(
             "서울대 eTL 인증 정보가 없어. "
-            "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 로그인하거나 `snu auth etl-token`으로 액세스 토큰을 등록해 줘."
+            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 `snu auth etl-token`으로 액세스 토큰을 등록해 줘."
         )
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
@@ -1051,7 +1051,7 @@ def refresh_etl_session() -> dict[str, Any]:
             if not browser.load_state(state_fp):
                 raise AuthRequiredError(
                     "저장된 서울대 브라우저 쿠키 세션을 복원하지 못했어. "
-                    "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인하거나 `snu auth etl-token`을 써 줘."
+                    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인하거나 `snu auth etl-token`을 써 줘."
                 )
             browser.open_url(f"{MYETL_HOST}/", wait_sec=3.0)
             nsso_ticks = 0
@@ -1065,7 +1065,7 @@ def refresh_etl_session() -> dict[str, Any]:
                 if cur_host == "etl.snu.ac.kr" and "/login" in (parsed_cur.path or ""):
                     raise AuthRequiredError(
                         "서울대 통합 로그인(SSO) 세션이 없거나 만료됐어. "
-                        "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 로그인하거나 "
+                        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 "
                         "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
                     )
                 if cur_host == "nsso.snu.ac.kr" or cur_host.endswith(".nsso.snu.ac.kr"):
@@ -1073,7 +1073,7 @@ def refresh_etl_session() -> dict[str, Any]:
                     if _is_interactive_nsso_login_page(browser, cur_url, nsso_ticks=nsso_ticks):
                         raise AuthRequiredError(
                             "서울대 통합 로그인(SSO) 세션이 없거나 만료됐어. "
-                            "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 로그인하거나 "
+                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 "
                             "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
                         )
                     wait_fn(1.2)
@@ -1101,7 +1101,7 @@ def refresh_etl_session() -> dict[str, Any]:
                 raise BrowserUnavailableError(browser_unavailable_message())
             raise AuthRequiredError(
                 "서울대 eTL 세션을 자동 갱신하지 못했어. "
-                "`snu auth login --mobile`(휴대폰 승인, 도구 `auth_mobile_login` → `auth_save`) 후 `snu auth save`로 다시 로그인하거나 `snu auth etl-token`을 써 줘."
+                "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인하거나 `snu auth etl-token`을 써 줘."
             )
         finally:
             browser.close()
@@ -1222,7 +1222,7 @@ def auth_mobile_login(login_id: str = "", *, wait_fn: Any = None) -> dict[str, A
                         return {
                             "ok": True,
                             "status": "already_logged_in",
-                            "message": "이미 서울대 통합 로그인이 돼 있어. `auth_save`(snu auth save)로 저장만 하면 돼.",
+                            "message": "이미 서울대 통합 로그인이 돼 있어. \ue000auth_save\ue001\ue002(snu auth save)\ue003로 저장만 하면 돼.",
                         }
                     return {
                         "ok": False,
@@ -1230,7 +1230,7 @@ def auth_mobile_login(login_id: str = "", *, wait_fn: Any = None) -> dict[str, A
                         "message": (
                             "로그인 브라우저에 이미 서울대 통합 로그인이 있는데, 어느 계정인지 확인할 수 없어 "
                             f"({'지난번에 쓴 아이디와 달라' if remembered else '이 도구로 로그인한 기록이 없어'}). "
-                            "그 로그인이 이 학생 것이면 `auth_save`(snu auth save)로 저장하고, 다른 계정이면 "
+                            "그 로그인이 이 학생 것이면 \ue000auth_save\ue001\ue002(snu auth save)\ue003로 저장하고, 다른 계정이면 "
                             "마이스누에서 로그아웃한 뒤 다시 요청해 줘."
                         ),
                     }
@@ -1262,7 +1262,7 @@ def auth_mobile_login(login_id: str = "", *, wait_fn: Any = None) -> dict[str, A
         "expires_in_sec": MOBILE_PUSH_SEC,
         "message": (
             f"학생 휴대폰의 Pass-Ni Smart Login 앱에 승인 요청을 보냈어. 앱에서 번호 {number}을(를) 고르고 "
-            "승인해 달라고 해 (3분 안에). 그다음 `auth_save`(snu auth save)를 부르면 승인을 기다렸다가 로그인을 저장해."
+            "승인해 달라고 해 (3분 안에). 그다음 \ue000auth_save\ue001\ue002(snu auth save)\ue003를 부르면 승인을 기다렸다가 로그인을 저장해."
         ),
     }
 

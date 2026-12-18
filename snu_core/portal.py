@@ -1427,15 +1427,47 @@ class _SnucoDiningTableParser(HTMLParser):
             self._cur_row[self._cur_col].append(data)
 
 
+# "휴무 없이 정상 운영" and "단축 운영하지만" are open; only words that mean closed count.
+_CLOSED_RE = re.compile(
+    r"(?:휴무|휴점|휴업|휴관)(?!일?\s*(?:[이가은는]\s*)?(?:없|아니|아닙|해제))"
+    r"|미운영|운영\s*(?:안\s*함|안\s*합니다|하지\s*않|중단|없음)|쉽니다"
+)
+# A bracketed line written as a sentence is a notice from the cafeteria, not a section of the menu.
+_NOTICE_WORDS_RE = re.compile(r"양해|부탁|가능성|품절|안내|문의|바랍니다|드립니다")
+_PRICE_RE = re.compile(r"\d[\d,]*\s*원")
+
+
+def _join_split_brackets(lines: list[str]) -> list[str]:
+    """Join a bracketed notice the site broke over several lines back into one line."""
+    out: list[str] = []
+    buf: list[str] = []
+    for ln in lines:
+        if buf:
+            buf.append(ln)
+            if ">" in ln or len(buf) >= 4:
+                out.append(" ".join(buf))
+                buf = []
+            continue
+        if ln.startswith("<") and ">" not in ln:
+            buf = [ln]
+            continue
+        out.append(ln)
+    out.extend(buf)
+    return out
+
+
 def _parse_meal_cell(raw_text: str) -> dict[str, Any]:
     lines = [_clean_line(ln) for ln in (raw_text or "").splitlines()]
-    lines = [ln for ln in lines if ln]
+    lines = _join_split_brackets([ln for ln in lines if ln])
     dishes: list[str] = []
     hours = ""
     peak_hours = ""
     notes: list[str] = []
 
     for ln in lines:
+        if ln.startswith("<") and ln.endswith(">") and len(ln) > 15 and _NOTICE_WORDS_RE.search(ln):
+            notes.append(ln[1:-1].strip())
+            continue
         if ln.startswith("※"):
             body = ln.lstrip("※").strip()
             m_hr = re.match(r"^운영\s*시간\s*[:：]\s*(.+)$", body)
@@ -1449,13 +1481,26 @@ def _parse_meal_cell(raw_text: str) -> dict[str, Any]:
         else:
             dishes.append(ln)
 
+    # "성탄절 휴무" or "<크리스마스 미운영>" on its own is a closure, not a dish.
+    closed_reason = ""
+    if dishes and all(_CLOSED_RE.search(d) and not _PRICE_RE.search(d) for d in dishes):
+        closed_reason = " / ".join(d.strip("<> ") for d in dishes)
+        dishes = []
+    elif not dishes:
+        # "※ 성탄절 휴무" or "<성탄절 휴무 안내드립니다 ...>" arrive as notices
+        said = [n for n in notes if _CLOSED_RE.search(n)]
+        if said:
+            closed_reason = " / ".join(said)
+            notes = [n for n in notes if n not in said]
     return {
         "available": bool(dishes),
+        "closed": bool(closed_reason),
+        "closed_reason": closed_reason,
         "menus": dishes,
         "hours": hours,
         "peak_hours": peak_hours,
         "notes": notes,
-        "text": "\n".join(lines),
+        "text": "\n".join(lines),  # used for the query match, then dropped from the result
     }
 
 
@@ -1499,38 +1544,28 @@ def parse_snuco_dining_html(html_text: str) -> list[dict[str, Any]]:
     return cafeterias
 
 
-def portal_dining(
-    *,
-    date: str = "",
-    query: str = "",
-    meal: str = "all",
-) -> dict[str, Any]:
-    """Fetch SNU campus cafeteria menus (`snuco.snu.ac.kr/foodmenu/`) for a given KST date."""
-    now_kst = clock.now()
-    date_s = (date or "").strip()
-    if not date_s or date_s in ("today", "오늘"):
-        target_date = now_kst.date()
-    elif date_s in ("tomorrow", "내일"):
-        target_date = now_kst.date() + dt.timedelta(days=1)
-    else:
-        m = _DATE_YMD_RE.fullmatch(date_s)
-        if not m:
-            raise security.InputValidationError("날짜(`date`)는 `YYYY-MM-DD` 형식(예: `2026-12-14`)이어야 해.")
-        try:
-            target_date = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            raise security.InputValidationError(f"유효하지 않은 달력 날짜야: {date_s}") from None
+_MEALS = ("breakfast", "lunch", "dinner")
 
-    meal_key = MEAL_KR_ALIASES.get((meal or "all").strip().lower(), "")
-    if meal_key not in MEAL_FILTERS:
-        raise security.InputValidationError(
-            "식사 구분(`meal`)은 `all`, `breakfast`(아침), `lunch`(점심), `dinner`(저녁) 중 하나여야 해."
-        )
 
-    q_clean = (query or "").strip()
-    if len(q_clean) > 120:
-        raise security.InputValidationError("식당·메뉴 검색어(`query`)는 120자 이하여야 해.")
+def _compact_meals(c: dict[str, Any]) -> dict[str, Any]:
+    """Drop the raw text, and list a menu that repeats at every meal (an all-day shop) only once."""
+    out = dict(c)
+    first_key = ""
+    for mk in _MEALS:
+        m = out.get(mk)
+        if not isinstance(m, dict):
+            continue
+        m = {k: v for k, v in m.items() if k != "text"}
+        if m.get("menus"):
+            if first_key and out[first_key]["menus"] == m["menus"]:
+                m = {**m, "menus": [], "same_as": first_key}
+            elif not first_key:
+                first_key = mk
+        out[mk] = m
+    return out
 
+
+def _dining_day(target_date: dt.date, q_clean: str, meal_key: str) -> dict[str, Any]:
     date_iso = target_date.isoformat()
     weekday_kr = ("월", "화", "수", "목", "금", "토", "일")[target_date.weekday()]
     url = f"{SNUCO_DINING_URL}?{urllib.parse.urlencode({'date': date_iso})}"
@@ -1538,7 +1573,7 @@ def portal_dining(
     raw, _, final_url = _http_fetch(url)
     cafeterias = parse_snuco_dining_html(raw.decode("utf-8", "replace"))
 
-    active_meals = ("breakfast", "lunch", "dinner") if meal_key == "all" else (meal_key,)
+    active_meals = _MEALS if meal_key == "all" else (meal_key,)
     if q_clean:
         ql = q_clean.lower()
         cafeterias = [
@@ -1560,15 +1595,59 @@ def portal_dining(
                 }
             )
         cafeterias = projected
+    cafeterias = [_compact_meals(c) for c in cafeterias]
 
     return {
-        "ok": True,
         "date": date_iso,
         "day_name": f"{weekday_kr}요일",
-        "meal_filter": meal_key,
-        "query": q_clean,
         "count": len(cafeterias),
         "open_count": sum(1 for c in cafeterias if c["has_any_menu"]),
         "cafeterias": cafeterias,
         "source_url": security.sanitize_url_for_remote(final_url),
     }
+
+
+def portal_dining(
+    *,
+    date: str = "",
+    query: str = "",
+    meal: str = "all",
+    days: int = 1,
+) -> dict[str, Any]:
+    """SNU campus cafeteria menus (`snuco.snu.ac.kr/foodmenu/`) for a KST date, or `days` days from it."""
+    now_kst = clock.now()
+    date_s = (date or "").strip()
+    if not date_s or date_s in ("today", "오늘"):
+        target_date = now_kst.date()
+    elif date_s in ("tomorrow", "내일"):
+        target_date = now_kst.date() + dt.timedelta(days=1)
+    else:
+        m = _DATE_YMD_RE.fullmatch(date_s)
+        if not m:
+            raise security.InputValidationError("날짜(`date`)는 `YYYY-MM-DD` 형식(예: `2026-12-14`)이어야 해.")
+        try:
+            target_date = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            raise security.InputValidationError(f"유효하지 않은 달력 날짜야: {date_s}") from None
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 7:
+        raise security.InputValidationError("며칠치(`days`)는 1~7 사이로 줘.")
+
+    meal_key = MEAL_KR_ALIASES.get((meal or "all").strip().lower(), "")
+    if meal_key not in MEAL_FILTERS:
+        raise security.InputValidationError(
+            "식사 구분(`meal`)은 `all`, `breakfast`(아침), `lunch`(점심), `dinner`(저녁) 중 하나여야 해."
+        )
+
+    q_clean = (query or "").strip()
+    if len(q_clean) > 120:
+        raise security.InputValidationError("식당·메뉴 검색어(`query`)는 120자 이하여야 해.")
+
+    if days == 1:
+        return {"ok": True, "meal_filter": meal_key, "query": q_clean, **_dining_day(target_date, q_clean, meal_key)}
+
+    import concurrent.futures as cf
+
+    dates = [target_date + dt.timedelta(days=i) for i in range(days)]
+    with cf.ThreadPoolExecutor(max_workers=days) as pool:
+        per_day = list(pool.map(lambda d: _dining_day(d, q_clean, meal_key), dates))
+    return {"ok": True, "meal_filter": meal_key, "query": q_clean, "days": per_day}
