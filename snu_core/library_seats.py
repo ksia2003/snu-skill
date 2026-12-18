@@ -25,6 +25,7 @@ import concurrent.futures as cf
 import datetime as dt
 import http.client
 import html as html_lib
+import itertools
 import json
 import re
 import threading
@@ -212,7 +213,10 @@ class KrsvClient:
         # for it, and a failed open is shared with them instead of being tried again by each.
         self._lock = threading.RLock()
         self._generation = 0
-        self._failed: tuple[int, float, BaseException] | None = None
+        # Orders reads against failures. A counter, not the clock: Windows' clock moves in ~15 ms steps,
+        # so a read started just after a failure could look like it was waiting for it.
+        self._tickets = itertools.count()
+        self._failed: tuple[int, int, BaseException] | None = None
 
     def _load_cached(self) -> list[dict[str, Any]] | None:
         cache = paths.read_private_json(paths.library_seat_state_file())
@@ -243,15 +247,15 @@ class KrsvClient:
             pass
 
     def _get_opener(self, *, fresh: bool) -> Any:
-        since = time.monotonic()
+        since = next(self._tickets)
         with self._lock:
             return self._get_opener_locked(fresh=fresh, since=since)
 
-    def _get_opener_locked(self, *, fresh: bool, since: float) -> Any:
+    def _get_opener_locked(self, *, fresh: bool, since: int) -> Any:
         if self._opener is not None and not fresh:
             return self._opener
         failed = self._failed
-        if failed is not None and failed[0] == self._generation and failed[1] >= since:
+        if failed is not None and failed[0] == self._generation and failed[1] > since:
             # it failed while this read was waiting for it: share that instead of trying once per
             # waiting read (a later, independent read tries again)
             raise failed[2]
@@ -263,7 +267,7 @@ class KrsvClient:
                 self._save_cache(cookies, fingerprint)
             self._opener = self._opener_factory(cookies)
         except BaseException as e:
-            self._failed = (self._generation, time.monotonic(), e)
+            self._failed = (self._generation, next(self._tickets), e)
             raise
         self._generation += 1
         return self._opener
@@ -312,7 +316,7 @@ class KrsvClient:
         return text
 
     def _call(self, path: str, data: dict[str, Any] | None, os_kind: str, want: str) -> Any:
-        since = time.monotonic()
+        since = next(self._tickets)
         with self._lock:
             opener = self._get_opener_locked(fresh=False, since=since)
             generation = self._generation
@@ -322,7 +326,7 @@ class KrsvClient:
             with self._lock:
                 if self._generation == generation:  # nobody reopened it meanwhile: this thread does, once
                     failed = self._failed
-                    if not (failed is not None and failed[0] == generation and failed[1] >= since):
+                    if not (failed is not None and failed[0] == generation and failed[1] > since):
                         self._drop_cache()
                     self._get_opener_locked(fresh=True, since=since)  # raises the shared failure for the others
                 opener = self._opener

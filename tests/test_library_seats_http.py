@@ -289,6 +289,41 @@ class ReopenOnceTest(_IsolatedData):
         self.assertEqual(len(errors), 8)
         self.assertEqual(len(opened), 2)  # the first session, then one failed reopen for all eight
 
+    def test_after_a_shared_reopen_failure_the_next_read_reopens_again_with_a_coarse_clock(self):
+        import threading
+        opened = []
+        barrier = threading.Barrier(4)
+
+        def establish():
+            opened.append(1)
+            if len(opened) == 2:
+                raise RuntimeError("잠깐 연결 안 됨")
+            return [{"name": "JSESSIONID", "value": str(len(opened)), "domain": "k-rsv.snu.ac.kr", "path": "/"}]
+
+        def send(opener, path, data, os_kind, want):
+            if opener == "1":
+                if "i" in data:  # only the four parallel reads meet here
+                    barrier.wait(timeout=2)
+                raise ls.SessionExpired()
+            return {"successYN": "Y"}
+
+        # Windows' clock moves in ~15 ms steps: every read below sees the same time.
+        with mock.patch.object(ls.time, "monotonic", return_value=1000.0):
+            c = self._client(establish, send)
+            c._get_opener(fresh=False)
+            errors = []
+
+            def read(i):
+                try:
+                    c.json("x", {"i": i})
+                except RuntimeError as e:
+                    errors.append(e)
+
+            ls._parallel(read, list(range(4)))
+            self.assertEqual((len(errors), len(opened)), (4, 2))  # one failed reopen, shared by all four
+            self.assertEqual(c.json("x"), {"successYN": "Y"})  # a later read tries again
+            self.assertEqual(len(opened), 3)
+
 
 class LaterReadTriesAgainTest(_IsolatedData):
     def test_a_failed_open_does_not_block_later_reads(self):
@@ -307,6 +342,11 @@ class LaterReadTriesAgainTest(_IsolatedData):
         self.assertEqual(c._get_opener(fresh=False), "ok")
         self.assertEqual(len(attempts), 2)
 
+
+    def test_a_coarse_clock_does_not_share_an_old_failure(self):
+        # Windows' clock moves in ~15 ms steps: a read right after a failure can see the same time.
+        with mock.patch.object(ls.time, "monotonic", return_value=1000.0):
+            self.test_a_failed_open_does_not_block_later_reads()
 
 class CacheIdentityTest(_IsolatedData):
     def test_session_opened_under_one_login_is_not_saved_under_another(self):

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-18
+
+### Fixed
+- **Library seats on Windows**: when opening the seat site's session failed, a read started right after it could be handed that old failure instead of trying again, because reads and failures were ordered by the clock and Windows' clock moves in ~15 ms steps. They are now ordered by a counter, so only reads that were already waiting share a failure.
+- **Installer's closing message**: it no longer offers `snu serve` for web AI apps (not supported). It says to restart the AI tool and how to do the first phone-approval login, either by asking the AI or with commands that paste as is (POSIX quoting; on Windows `scripts\snu.cmd`, and when the folder name has spaces or characters such as `&`, `$` or `'`, one line for PowerShell and one for cmd).
+
 ## [1.3.0] - 2026-12-18
 
 ### Changed

@@ -19,6 +19,8 @@ sys.dont_write_bytecode = True
 import argparse  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -207,6 +209,40 @@ def _claude_desktop_config() -> Path:
     return home / ".config/Claude/claude_desktop_config.json"
 
 
+_PLAIN_WIN_PATH = re.compile(r"[\w.:\\/-]+")
+
+
+def _snu_commands(launcher: Path, *, windows: bool | None = None) -> list[tuple[str, str]]:
+    """How to run the skill, ready to paste: [(shell name or "", command prefix)]."""
+    if not (os.name == "nt" if windows is None else windows):
+        return [("", f"{shlex.quote(sys.executable)} -B {shlex.quote(str(launcher))}")]
+    cmd = launcher.with_name("snu.cmd")
+    if cmd.exists():
+        try:
+            rel: Path | None = cmd.relative_to(Path.cwd())
+        except ValueError:
+            rel = None
+        program = str(rel) if rel is not None and _PLAIN_WIN_PATH.fullmatch(str(rel)) else str(cmd)
+        if rel is not None and program == str(rel) and len(rel.parts) == 1:
+            program = ".\\" + program  # PowerShell runs a file in the current folder only as .\name
+        paths: list[str] = []
+    else:
+        program, paths = sys.executable, [str(launcher)]
+    flags = ["-B"] if paths else []
+    if all(_PLAIN_WIN_PATH.fullmatch(w) for w in [program, *paths]):
+        # "scripts\\snu.cmd" or a plain path runs as is in both cmd and PowerShell
+        return [("", " ".join([program, *flags, *paths]))]
+    # Spaces, "&", "$" and the like: PowerShell takes a single-quoted program after "&" (a "'" is
+    # doubled) and expands nothing inside; cmd takes it in double quotes, where "&" is plain text.
+    def ps(w: str) -> str:
+        return "'" + w.replace("'", "''") + "'"
+
+    return [
+        ("PowerShell", " ".join(["&", ps(program), *flags, *map(ps, paths)])),
+        ("명령 프롬프트(cmd)", " ".join([f'"{program}"', *flags, *(f'"{w}"' for w in paths)])),
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Install snu-skill for CLI AIs and MCP clients")
     ap.add_argument(
@@ -263,8 +299,14 @@ def main(argv: list[str] | None = None) -> int:
     print("snu-skill 설치 처리 결과:")
     for line in actions:
         print(f"  - {line}")
-    print("\n웹사이트 AI(Claude 웹 커스텀 커넥터 / ChatGPT Actions) 연결은 아래 명령으로 실행할 수 있어:")
-    print(f'  "{sys.executable}" -B "{effective_launcher}" serve --port 8765')
+    print("\n다음 단계: 쓰던 AI 도구를 다시 시작해.")
+    print("도서관 대출·eTL 같은 개인 기능은 처음 한 번 서울대 로그인이 필요해. AI에게 \"서울대 로그인해 줘\"라고 하면 돼.")
+    print("직접 하려면 아래 두 줄을 차례로 실행해 (통합아이디 자리에 본인 아이디, 휴대폰 앱에서 번호만 승인):")
+    for shell, run in _snu_commands(effective_launcher):
+        if shell:
+            print(f"  [{shell}]")
+        print(f"  {run} auth login --mobile --id 통합아이디")
+        print(f"  {run} auth save")
     return 0
 
 
