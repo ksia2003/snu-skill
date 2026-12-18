@@ -2,16 +2,16 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-18
+
 ### Changed
 - **Library sign-in renews without a browser**: the library's 24-hour token used to be renewed by a headless Chrome (15-60 s, Chrome required, and a new phone approval as soon as the SNU SSO session ended). It is now renewed over plain HTTP by following the library's own login chain: the Ex Libris PDS session answers in about half a second; when that has ended, the library homepage's login or the SNU SSO answers in about 2-8 s. Only when all of them have ended does the student need the phone approval, and that is now said within a few seconds instead of after a minute in the browser. Only the library, PDS, library homepage and SSO hosts are contacted, a fresh token is taken only for the student whose token it renews, and the browser path stays as the fallback for anything unexpected. Library status, loans and requests answer in about a second.
 - **Library seats without a browser, and faster**: the seat booking site's session is opened over plain HTTP from the saved SSO login (about 2 s instead of about 45 s in a headless browser, and never through the site's plain-http:// form that current Chrome refuses). Seat status reads the floors in parallel (about 3 s, was 9-15 s) and study-room free times read every room at once (about 2 s, was 14 s); an ended site session is reopened once for all parallel reads.
+- **Docs: web AI apps are not supported**: README and SKILL.md no longer offer the skill to web AI apps (Gemini app/web, ChatGPT, claude.ai). Their skill sandboxes cannot reach SNU sites, so the skill works only when installed on the student's own computer and used from an AI running there; SKILL.md tells an AI that finds itself in such an app to say so plainly instead of proposing a server.
 
 ### Fixed
 - **Library account reads failing with "HTTP Error 401"**: the library's CloudFront caches error answers by URL alone, so one expired token's 401 (anyone's) was served to every account read of that URL for a while; the tool then renewed the token (15-60 s in a browser) and still got the cached 401. Every signed-in library call now carries a one-time value, and a second refusal tries a browser-issued token once more before saying, in plain words, to try again shortly.
 - **A busy or missing browser no longer asks for a new login**: personal features restore the saved SNU login by loading its cookies into a headless browser. When that browser timed out, stopped answering, lost its connection, closed its tab or was not installed, the tools said "log in again" (exit code 3) after up to a minute, so students redid the phone approval for nothing. Those cases now report `[브라우저 문제]` (exit code 1, JSON `"browser_unavailable": true`, MCP text `[브라우저 문제]`, `snu doctor` status `retry`) with "the login is fine, try again shortly", or the original message such as "install Chrome"; a stuck server browser fails after one try instead of two. The same applies when the library just issued a fresh token or eTL accepted the login but the cookies could not be saved. Refused cookies, SSO login pages and eTL rejecting the cookies still mean a lost login. Security-policy errors stay fail-closed.
-
-### Changed
-- **Docs: web AI apps are not supported**: README and SKILL.md no longer offer the skill to web AI apps (Gemini app/web, ChatGPT, claude.ai). Their skill sandboxes cannot reach SNU sites, so the skill works only when installed on the student's own computer and used from an AI running there; SKILL.md tells an AI that finds itself in such an app to say so plainly instead of proposing a server.
 
 ## [1.2.1] - 2026-12-15
 
