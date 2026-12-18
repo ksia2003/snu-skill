@@ -1,19 +1,17 @@
-"""
-Universal SNU Authentication Service (`snu_core.auth`).
+"""Signing in and the passes that rest on it (`snu_core.auth`).
 
-Hardened through Round 4:
-- Uses DNS-pinned `security.build_safe_opener()` to prevent DNS-rebinding TOCTOU and strip
-  credentials across cross-origin redirects.
-- Enforces `https://` scheme and trusted SNU/Primo domains on all login URLs.
-- Validates candidate user JWTs against Primo's live `myaccount/counters` endpoint BEFORE
-  overwriting `auth.json`.
-- Uses `browser.wait(...)` instead of `time.sleep(...)` in `refresh_user_jwt()` so CDP
-  `Fetch.requestPaused` events are actively pumped during automatic SSO redirects.
+* Signing in: the phone-approval login (`auth_mobile_login` → `auth_save`) or the login window
+  (`auth_login`) runs in a browser, because the student approves there; the result is kept only
+  when the SSO itself says it is alive (`commit_login`, `references/login.md` §2).
+* The library pass (Primo token) and the eTL session are renewed from the saved login over plain
+  HTTP. Whether a failure means "sign in again" is decided by `sso` alone.
+* Every request goes through `security.build_safe_opener()` (DNS-pinned, https only, allowed hosts).
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
 import http.client
 import http.cookiejar
@@ -70,41 +68,6 @@ def browser_unavailable_message() -> str:
         "로그인용 브라우저가 응답하지 않아서 저장된 로그인 상태를 제때 넘겨주지 못했어"
         "(컴퓨터가 바쁘거나 브라우저가 멈췄을 때 생겨). 로그인이 풀린 건 아니니 잠시 뒤에 같은 명령을 다시 해 줘."
     )
-
-
-def capture_failed_message(site_name: str) -> str:
-    return (
-        f"브라우저가 {site_name} 로그인 상태를 제때 넘겨주지 못했어(서버가 바쁠 때 생겨). "
-        "로그인이 풀린 건 아니니 잠시 뒤에 다시 해 줘."
-    )
-
-
-def capture_browser_cookies(browser: Any, *, label: str, site_name: str) -> list[dict[str, Any]]:
-    """All cookies of `browser`, through a private temp state dump in the data directory (never /tmp).
-
-    `label` names the temp file and must be one of paths.CAPTURE_LABELS, so leftovers are found.
-    Raises AuthRequiredError with a "try again shortly" message when the browser never hands the
-    cookies over, since the login itself is not lost then.
-    """
-    if label not in paths.CAPTURE_LABELS:
-        raise ValueError(f"unregistered capture label: {label}")
-    data_dir = paths.get_data_dir()
-    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=f".{label}_capture.", suffix=".tmp")
-    os.close(fd)
-    tmp_fp = Path(tmp_name)
-    try:
-        st = None
-        if paths.save_browser_state(browser, tmp_fp):
-            try:
-                st = json.loads(tmp_fp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                st = None
-    finally:
-        tmp_fp.unlink(missing_ok=True)
-    if not isinstance(st, dict):
-        raise BrowserUnavailableError(capture_failed_message(site_name))
-    return [c for c in (st.get("cookies") or []) if isinstance(c, dict)]
 
 
 def _validate_trusted_auth_url(url: str) -> str:
@@ -232,81 +195,12 @@ def guest_primo_call(url: str) -> Any:
         raise
 
 
-def _extract_jwt_from_adapter(browser: Any) -> str | None:
-    cur = browser.get_url()
-    parsed = urllib.parse.urlparse(cur)
-    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "snu-primo.hosted.exlibrisgroup.com":
-        return None
-    raw = browser.eval_js('sessionStorage.getItem("primoExploreJwt")')
-    if not raw or not isinstance(raw, str):
-        return None
-    if raw.startswith('"'):
-        try:
-            raw = json.loads(raw)
-        except Exception:
-            pass
-    return raw if isinstance(raw, str) and "." in raw else None
-
-
-def _is_interactive_nsso_login_page(browser: Any, cur_url: str, *, nsso_ticks: int) -> bool:
-    """Return True only when `nsso.snu.ac.kr` has settled on an interactive login prompt rather than an auto-POST SSO relay."""
-    parsed = urllib.parse.urlparse(cur_url or "")
-    host = (parsed.hostname or "").lower()
-    if host != "nsso.snu.ac.kr" and not host.endswith(".nsso.snu.ac.kr"):
-        return False
-    path = (parsed.path or "").lower()
-    if "/login/view" in path:
-        return True
-    # `/sso/usr/login/link` (and similar Pass-Ni auto-POST relays) execute `frmSSO.submit()` during
-    # valid silent SSO refreshes. Give transient relays up to 3 checks unless login inputs are present.
-    if nsso_ticks < 3:
-        try:
-            has_prompt = browser.eval_js(
-                'Boolean(document.querySelector("input[name=\\"login_id\\"], input[name=\\"push_login_id\\"], input[name=\\"fido2_login_id\\"], input[type=\\"password\\"]"))'
-            )
-            if has_prompt is True:
-                return True
-        except security.SecurityPolicyError:
-            raise
-        except Exception:
-            pass
-        return False
-    return True
-
-
-def _is_verified_same_snu_account(
-    primo_payload: dict[str, Any], etl_profile: dict[str, Any]
-) -> bool:
-    """Return True only when an existing valid Primo JWT and refreshed eTL profile share a verified unique user ID."""
-    if not isinstance(primo_payload, dict) or not isinstance(etl_profile, dict):
-        return False
-    p_uid = str(primo_payload.get("user") or "").strip()
-    p_name = str(primo_payload.get("userName") or "").strip()
-    e_name = str(etl_profile.get("name") or "").strip()
-    if not p_uid or p_uid.lower() == "guest" or not p_name or not e_name:
-        return False
-
-    etl_ids = [
-        str(etl_profile.get(k) or "").strip()
-        for k in ("sis_user_id", "login_id", "integration_id")
-        if str(etl_profile.get(k) or "").strip()
-    ]
-    # Fail closed when Canvas profile lacks a comparable unique identifier (prevents homonym collisions).
-    if not etl_ids or p_uid not in etl_ids:
-        return False
-    return p_name == e_name or e_name.startswith(f"{p_name} (") or e_name.startswith(f"{p_name}(")
-
-
 _PRIMO_HOSTNAME = "snu-primo.hosted.exlibrisgroup.com"
 _PDS_HOSTNAME = "apac-pds.hosted.exlibrisgroup.com"
 _LIB_HOSTNAMES = ("lib.snu.ac.kr", "library.snu.ac.kr")
 _SSO_HOSTNAME = "nsso.snu.ac.kr"
 _LIBRARY_LOGIN_HOSTS = frozenset({_PRIMO_HOSTNAME, _PDS_HOSTNAME, *_LIB_HOSTNAMES, _SSO_HOSTNAME})
 _RELAY_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-_LIBRARY_RELOGIN = (
-    "서울대 통합 로그인 세션이 없거나 만료됐어. "
-    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
-)
 # Primo's own silent login, done over plain HTTP. Three sessions can answer it, tried in this order
 # by the sites themselves:
 #   1. the Ex Libris PDS session (PDS_HANDLE): PDS returns straight to Primo with a one-time loginId;
@@ -409,11 +303,12 @@ def _sso_login_page(path: str, text: str) -> bool:
 
 
 def _primo_jwt_over_http(state_file: Path) -> tuple[str, list[dict[str, Any]]] | None:
-    """Renew the library token without a browser; None means "use the browser path".
+    """Renew the library token over HTTP; None when the walk could not finish (the caller then asks
+    the SSO what that means).
 
-    Returns the verified token and the saved cookies as the sites left them. Raises AuthRequiredError
+    Returns the verified token and the saved cookies as the sites left them. Raises `sso.SignedOut`
     when the walk reaches the SSO login page (every session has ended). Only the library, PDS,
-    library homepage and SSO hosts are contacted; anything unexpected is left to the browser path.
+    library homepage and SSO hosts are contacted.
     """
     st = paths.read_private_json(state_file)
     raw_cookies = st.get("cookies") if isinstance(st, dict) else None
@@ -464,7 +359,7 @@ def _primo_jwt_attempt(cookies: list[dict[str, Any]]) -> tuple[str, list[dict[st
                 return None
             _, raw = go(f"{PRIMO_REST}/v1/loginJwtCache/{urllib.parse.quote(login_id, safe='')}?vid=82SNU")
         except security.SecurityPolicyError:
-            return None  # a hop off the login hosts was refused before it was sent; the browser path decides
+            return None  # a hop off the login hosts was refused before it was sent
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
             return None
         token = raw.strip().strip('"')
@@ -487,7 +382,9 @@ def _walk_library_login(go: Any) -> str | None:
         if host == _PRIMO_HOSTNAME and path.startswith("/primo-explore/") and "loginId=" in (p.query or ""):
             return cur
         if host == _SSO_HOSTNAME and _sso_login_page(path, text):
-            raise AuthRequiredError(_LIBRARY_RELOGIN)
+            from . import sso
+
+            raise sso.SignedOut(sso.RELOGIN_MESSAGE)
         nxt = ""
         if host in _LIB_HOSTNAMES:
             if "spLoginData" in path:
@@ -495,7 +392,7 @@ def _walk_library_login(go: Any) -> str | None:
                 err = _SSO_ERR_RE.search(text)
                 done = _SSO_DONE_RE.search(text)
                 if not (err and done) or err.group(1):
-                    return None  # an SSO error code may be a passing server fault: the browser path decides
+                    return None  # an SSO error code may be a passing server fault: the SSO check decides
                 nxt = done.group(1)
             elif (g := _GOURL_RE.search(text)):
                 nxt = g.group(1)  # signed in at the homepage: its page hands over to PDS
@@ -559,110 +456,58 @@ def _previous_library_user() -> str:
 
 
 def _same_library_user(token: str) -> bool:
+    """A renewal stays with the student of the previous pass; with no previous pass (a new login,
+    or one cleared) the pass belongs to the saved login's owner."""
     prev_user = _previous_library_user()
-    return bool(prev_user) and prev_user == str(decode_jwt_payload(token).get("user") or "").strip()
+    user = str(decode_jwt_payload(token).get("user") or "").strip()
+    return bool(user) and (not prev_user or prev_user == user)
 
 
-def refresh_user_jwt(*, state_file: Path | None = None, browser: bool = False) -> str:
-    source_state = state_file if state_file is not None else paths.browser_state_file()
-    if not source_state.exists():
-        raise AuthRequiredError(
-            "서울대 통합 로그인 세션이 없거나 만료됐어. "
-            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
-        )
+def refresh_user_jwt() -> str:
+    """A new library pass (Primo token) for the saved login, without a browser.
+
+    The walk tries the library's own sessions (PDS, homepage) and then the SSO; when it cannot
+    finish, the SSO itself says whether the login has ended or the library refused it."""
+    from . import sso
+
+    if not paths.browser_state_file().exists():
+        raise sso.SignedOut(sso.NO_LOGIN_MESSAGE)
     with paths.browser_operation_lock():
-        # A state handed in (auth save right after a login) goes the browser way as before; a routine
-        # renewal takes the relay's token only for the student whose token it renews, since the
-        # relay session could still be someone else's on a shared computer.
-        # a state handed in is a fresh login (any student); a routine renewal keeps to the student
-        expect_user = _previous_library_user() if state_file is None else ""
-        fast = _primo_jwt_over_http(source_state) if state_file is None and not browser else None
-        if fast is not None and not _same_library_user(fast[0]):
-            fast = None
-        if fast is not None:
-            token, cookies = fast
-            try:
-                paths.commit_primo_state_pair(cookies, token)
-            except OSError:
-                pass  # unsaved, the next call just renews again (well under a second)
-            return token
-        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
-        wait_fn = getattr(browser, "wait", time.sleep)
-        try:
-            loaded = browser.load_state(source_state)
-            if not loaded:
-                raise AuthRequiredError("저장된 브라우저 로그인 세션을 복원하지 못했어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘.")
-            browser.open_url(PRIMO_ACCOUNT_URL, wait_sec=3.0)
-
-            clicked_sso = False
-            post_click_login_stays = 0
-            nsso_ticks = 0
-            for _ in range(16):
-                cur_url = browser.get_url()
-                parsed_cur = urllib.parse.urlparse(cur_url)
-                cur_host = (parsed_cur.hostname or "").lower()
-
-                if "lib.snu.ac.kr/login" in cur_url:
-                    if not clicked_sso:
-                        clicked = browser.eval_js(
-                            '(() => { const a = document.querySelector("a[href*=\\"spLogin.php\\"][href*=\\"returl=\\"]") || document.querySelector("a[href*=\\"spLogin.php\\"]"); if (a) { a.click(); return true; } return false; })()',
-                            mutating=True,
-                        )
-                        if clicked:
-                            clicked_sso = True
-                            post_click_login_stays = 0
-                            wait_fn(2.5)
-                            continue
-                        wait_fn(1.0)
-                        continue
-                    post_click_login_stays += 1
-                    if post_click_login_stays >= 2:
-                        raise AuthRequiredError(
-                            "서울대 통합 로그인 세션이 없거나 만료됐어. "
-                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
-                        )
-                    wait_fn(1.2)
-                    continue
-
-                if cur_host == "nsso.snu.ac.kr" or cur_host.endswith(".nsso.snu.ac.kr"):
-                    nsso_ticks += 1
-                    if _is_interactive_nsso_login_page(browser, cur_url, nsso_ticks=nsso_ticks):
-                        raise AuthRequiredError(
-                            "서울대 통합 로그인 세션이 없거나 만료됐어. "
-                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
-                        )
-                    wait_fn(1.2)
-                    continue
-
-                nsso_ticks = 0
-                token = _extract_jwt_from_adapter(browser)
-                if token and verify_candidate_user_jwt(token) is not None:
-                    if expect_user and str(decode_jwt_payload(token).get("user") or "").strip() != expect_user:
-                        # a routine renewal produced someone else's token (another student's
-                        # session left in the same browser or cookies): never save it
-                        raise AuthRequiredError(
-                            "저장된 도서관 로그인이 다른 계정의 것과 섞였어. "
-                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
-                        )
-                    if not paths.commit_primo_session_pair(browser, token):
-                        # the library just issued a fresh token, so the login is fine; only the save failed
-                        raise BrowserUnavailableError(browser_unavailable_message())
-                    return token
-                wait_fn(1.2)
-
+        # the walk starts from the saved login read once and checked as this action's
+        bound = sso.current()
+        state = bound.saved_state()
+        opened_from = bound.hold()
+        with paths.private_temp_json({"cookies": state.get("cookies") or [], "origins": state.get("origins") or []}) as checked:
+            got = _primo_jwt_over_http(checked)
+        if got is None:
+            sso.lost("도서관", "출입증을 받지 못했어")
+        token, cookies = got
+        if not _same_library_user(token):
+            # a routine renewal must stay with the student whose pass it renews (a shared computer)
             raise AuthRequiredError(
-                "서울대 로그인 세션을 자동 갱신하지 못했어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인해 줘."
+                "도서관 로그인이 지금 저장된 학생과 다른 계정의 것과 섞였어. 본인 계정으로 "
+                "`snu auth login --mobile` 후 `snu auth save`를 다시 해 줘."
             )
-        finally:
-            browser.close()
+        try:
+            paths.commit_primo_state_pair(cookies, token, opened_from=opened_from)
+        except OSError:
+            pass  # unsaved, the next call just renews again (well under a second)
+        return token
 
 
-def get_user_jwt(force_refresh: bool = False, *, browser: bool = False) -> str:
-    if not force_refresh:
-        cached = paths.read_private_json(paths.auth_file())
-        if cached and is_jwt_valid(cached.get("jwt"), require_user=True):
-            return cached["jwt"]
-    return refresh_user_jwt(browser=browser)
+def saved_library_user() -> str:
+    """The student of the saved library pass ("" when there is none)."""
+    cached = paths.read_private_json(paths.auth_file()) or {}
+    token = cached.get("jwt")
+    return str(decode_jwt_payload(token).get("user") or "") if isinstance(token, str) else ""
+
+
+def get_user_jwt(force_refresh: bool = False) -> str:
+    cached = paths.read_private_json(paths.auth_file()) or {}
+    token = cached.get("jwt")
+    if not force_refresh and isinstance(token, str) and is_jwt_valid(token, require_user=True):
+        return token
+    return refresh_user_jwt()
 
 
 def authed_primo_call(
@@ -671,97 +516,161 @@ def authed_primo_call(
     method: str = "GET",
     body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    token = get_user_jwt(force_refresh=False)
-    student = str(decode_jwt_payload(token).get("user") or "")
+    from . import sso
+
+    bound = sso.current()
+    start_user = bound.library_user_at_start()
+    if start_user == "":
+        # no pass when the action started: a pass found now is used only if it was saved with the
+        # action's own login (both read under the lock every login save takes), else a new one is
+        # taken from that login (`refresh_user_jwt` checks it again before it saves)
+        with paths.login_state_lock():
+            same_login = sso.fingerprint() == bound.hold()
+            cached = paths.read_private_json(paths.auth_file()) or {}
+        if not same_login:
+            raise sso.LoginChanged()
+        token = cached.get("jwt") if isinstance(cached.get("jwt"), str) and is_jwt_valid(cached["jwt"], require_user=True) else None
+        token = token or refresh_user_jwt()
+        student = str(decode_jwt_payload(token).get("user") or "")
+        bound._values["library_user"] = student
+    else:
+        token = get_user_jwt(force_refresh=False)
+        student = str(decode_jwt_payload(token).get("user") or "")
+    # a check and the change it leads to (loans, then renewing them) are one student's: the one
+    # whose pass was saved when the action started
+    bound.hold_value("library_user", student)
     url = f"{PRIMO_REST}/v1/{path_and_query.lstrip('/')}"
     try:
         return http_json(url, token=token, method=method, body=body, uncached=True)
     except urllib.error.HTTPError as e:
         if e.code not in (401, 403):
             raise
-    # A refused token: renew it (the browserless way first) and try again, then once more with a
-    # browser-issued token. Every retry is for the student the request started for: if the saved
-    # login has become someone else's meanwhile, nothing is sent (a renew-all carries no user id).
-    for browser in (False, True):
-        token = get_user_jwt(force_refresh=True, browser=browser)
-        if str(decode_jwt_payload(token).get("user") or "") != student:
-            raise AuthRequiredError(
-                "요청하는 사이에 저장된 도서관 로그인이 다른 계정으로 바뀌어서 보내지 않았어. "
-                "본인 계정으로 `snu auth login --mobile` 후 `snu auth save`를 하고 다시 해 줘."
-            )
-        try:
-            return http_json(url, token=token, method=method, body=body, uncached=True)
-        except urllib.error.HTTPError as e:
-            if e.code not in (401, 403):
-                raise
-    raise RuntimeError(
-        "도서관 서버가 새로 받은 로그인으로도 이 요청을 거절했어(권한이 없는 요청이거나 학교 쪽의 일시적인 문제). "
-        "잠시 뒤 다시 해 보고, 계속되면 `snu auth login --mobile` 후 `snu auth save`로 다시 로그인해 줘."
-    )
+    # A refused pass: renew it and try once more, for the same student only (if the saved login
+    # has become someone else's meanwhile, nothing is sent).
+    token = get_user_jwt(force_refresh=True)
+    if str(decode_jwt_payload(token).get("user") or "") != student:
+        raise sso.LoginChanged()  # the saved login became another student's: nothing is sent
+    try:
+        return http_json(url, token=token, method=method, body=body, uncached=True)
+    except urllib.error.HTTPError as e:
+        if e.code not in (401, 403):
+            raise
+    sso.lost("도서관", "새로 받은 출입증으로도 이 요청을 거절했어(권한이 없는 요청이거나 학교 쪽의 일시적인 문제)")
 
 
 def auth_status() -> dict[str, Any]:
-    has_state = paths.browser_state_file().exists()
-    etl_tok, etl_src = get_configured_etl_token()
-    saved_etl = paths.read_private_json(paths.etl_auth_file()) or {}
+    """Whether the student is signed in (the SSO's own answer), and the passes that rest on it."""
+    from . import sso
+
+    try:
+        has_state = paths.browser_state_file().exists()
+    except OSError as e:
+        reason = "데이터 폴더를 쓸 수 없어: " + security.sanitize_error_text(str(e))[:160]
+        return {"ok": False, "authenticated": False, "sso_state": sso.UNKNOWN, "sso_reason": reason,
+                "primo_authenticated": False, "etl_authenticated": False, "browser_state_saved": False,
+                "data_dir": "", "message": "서울대 통합 로그인 상태를 확인하지 못했어: " + reason}
+    try:
+        status_fp: str | None = sso.current().hold()
+    except sso.CheckFailed:
+        status_fp = None
+    try:
+        sso_res = sso.check()
+    except security.SecurityPolicyError:
+        raise
+    except Exception as e:  # noqa: BLE001 - reported as "could not check", never as signed in
+        sso_res = {"state": sso.UNKNOWN, "reason": security.sanitize_error_text(str(e))[:160]}
+    sso_alive = sso_res["state"] == sso.ALIVE
 
     primo_ok = False
     primo_name: str | None = None
     primo_group: str | None = None
     primo_err = ""
-    browser_busy = False
     try:
         res = authed_primo_call("myaccount/counters?lang=ko_KR")
         status_ok = isinstance(res, dict) and (
             str(res.get("status") or "").lower() == "ok" or res.get("reply-code") == "0000"
         )
         if not status_ok:
-            raise AuthRequiredError("도서관 계정 응답 검증에 실패했어. 다시 로그인해 줘.")
+            raise RuntimeError("도서관 계정 응답을 알아보지 못했어.")
         cached = paths.read_private_json(paths.auth_file()) or {}
         payload = decode_jwt_payload(cached.get("jwt", ""))
+        if payload.get("user"):
+            sso.current().hold_value("library_user", str(payload["user"]))  # the student just read
         primo_ok = True
         primo_name = payload.get("userName")
         primo_group = payload.get("userGroup")
-    except Exception as e:
+    except sso.LoginChanged:
+        raise
+    except Exception as e:  # noqa: BLE001 - reported per pass
         primo_err = str(e)
-        browser_busy = isinstance(e, BrowserUnavailableError)
+        if isinstance(e, sso.SignedOut) and sso_alive:
+            # the login ended between the first check and the library's: say what it is now
+            sso_res = sso.check()
+            sso_alive = sso_res["state"] == sso.ALIVE
 
+    etl_tok, etl_src = get_configured_etl_token()
+    sso.current().hold_value("etl_credential", etl_credential_id(etl_tok))
+    saved_etl = paths.read_private_json(paths.etl_auth_file()) or {}
     etl_ok = False
     etl_name: str | None = saved_etl.get("user_name") if etl_src == "file" else None
     effective_etl_src = etl_src
+    etl_err = ""
     if etl_tok:
-        verified_etl = verify_etl_token(etl_tok)
+        try:
+            verified_etl = verify_etl_token(etl_tok)
+        except RuntimeError as e:
+            verified_etl, etl_err = None, str(e)
         if verified_etl is not None:
             etl_ok = True
             etl_name = str(verified_etl.get("name") or etl_name or "")
     elif has_state:
-        verified_cookie_etl = verify_etl_cookie_opener(
-            build_cookie_opener_from_state(require_https=True)
-        )
+        try:
+            verified_cookie_etl = verify_etl_cookie_opener(etl_cookie_opener(sso.current().hold())[0])
+        except sso.CheckFailed:
+            verified_cookie_etl = None  # the login file can't be read: reported as unknown above
         if verified_cookie_etl is not None:
             etl_ok = True
             effective_etl_src = "sso_cookie"
             etl_name = str(verified_cookie_etl.get("name") or "")
 
-    overall_ok = primo_ok or etl_ok
+    try:
+        if status_fp is not None and sso.fingerprint() != status_fp:
+            raise sso.LoginChanged()  # another login was saved while this one was being looked at
+    except sso.CheckFailed as e:
+        if status_fp is not None:
+            # readable at the start, not now: nothing above can be vouched for
+            sso_res = {"state": sso.UNKNOWN, "reason": str(e)}
+            sso_alive = False
+    # Signed in means the SSO is alive: the library keeps its own pass and eTL can run on a token,
+    # so neither of those alone says so.
     out: dict[str, Any] = {
-        "ok": overall_ok,
-        "authenticated": overall_ok,
+        "ok": sso_alive,
+        "authenticated": sso_alive,
+        "sso_state": sso_res["state"],
+        "sso_reason": sso_res.get("reason", ""),
+        **({"library_message": security.sanitize_error_text(primo_err)[:300]} if primo_err and not primo_ok else {}),
+        **({"etl_message": security.sanitize_error_text(etl_err)[:300]} if etl_err else {}),
         "primo_authenticated": primo_ok,
         "etl_authenticated": etl_ok,
-        "user_name": primo_name if primo_ok else etl_name,
+        # only names a check just vouched for: the library pass, or eTL opened with this SSO login (a
+        # separate eTL token may be another account's, and an unverified saved name proves nothing)
+        "user_name": primo_name if primo_ok else (etl_name if etl_ok and effective_etl_src == "sso_cookie" else None),
         "user_group": primo_group,
         "browser_state_saved": has_state,
         "data_dir": str(paths.get_data_dir()),
         "etl_token_configured": bool(etl_tok),
         "etl_token_source": effective_etl_src,
-        "etl_user_name": etl_name,
+        "etl_user_name": etl_name if etl_ok else None,
     }
-    if not overall_ok:
-        if browser_busy:
-            out["browser_unavailable"] = True
-        clean_err = security.sanitize_error_text(primo_err) if primo_err else ""
-        out["message"] = clean_err or "서울대 통합 로그인 또는 eTL 액세스 토큰 설정이 필요해."
+    if not sso_alive:
+        if sso_res["state"] == sso.UNKNOWN:
+            out["message"] = "서울대 통합 로그인 상태를 확인하지 못했어: " + str(sso_res.get("reason") or "")
+        else:
+            out["message"] = sso.RELOGIN_MESSAGE if has_state else sso.NO_LOGIN_MESSAGE
+        if primo_ok or etl_ok:
+            still = [n for n, okv in (("도서관", primo_ok), ("eTL", etl_ok)) if okv]
+            out["still_working"] = still
+            out["message"] += f" ({'·'.join(still)}은 따로 쓰는 출입증으로 아직 쓸 수 있어.)"
     sanitized_out = security.deep_sanitize_output(out, redact_error_paths=True)
     assert isinstance(sanitized_out, dict)
     return sanitized_out
@@ -920,8 +829,17 @@ def verify_etl_token(token: str | None) -> dict[str, Any] | None:
             if "html" in ctype:
                 return None
             data = parse_canvas_json(resp.read(1_000_000).decode("utf-8", "replace"))
-    except Exception:
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return None  # eTL refused the token
+        raise RuntimeError(f"eTL이 토큰 확인에 답하지 않았어(HTTP {e.code}). 토큰 문제인지는 모르니 잠시 뒤 다시 해 줘.") from None
+    except security.HostLookupError:
+        raise RuntimeError("eTL 주소를 찾지 못해서(인터넷 연결이나 DNS 문제) 토큰을 확인하지 못했어. 잠시 뒤 다시 해 줘.") from None
+    except security.SecurityPolicyError:
+        raise
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        # not reached: says nothing about the token
+        raise RuntimeError("eTL에 연결하지 못해서 토큰을 확인하지 못했어. 토큰 문제인지는 모르니 잠시 뒤 다시 해 줘.") from None
     if isinstance(data, dict) and data.get("id") and data.get("name"):
         return data
     return None
@@ -938,15 +856,16 @@ def set_etl_token(token: str) -> dict[str, Any]:
             "eTL(Canvas) 액세스 토큰 검증에 실패했어. "
             "`myetl.snu.ac.kr -> 계정 -> 설정 -> 새 액세스 토큰`에서 발급한 유효한 토큰인지 확인해 줘."
         )
-    paths.write_private_json(
-        paths.etl_auth_file(),
-        {
-            "token": clean,
-            "user_id": profile.get("id"),
-            "user_name": profile.get("name"),
-            "saved_at": int(time.time()),
-        },
-    )
+    with paths.login_state_lock():  # the lock a command's start reads every credential under
+        paths.write_private_json(
+            paths.etl_auth_file(),
+            {
+                "token": clean,
+                "user_id": profile.get("id"),
+                "user_name": profile.get("name"),
+                "saved_at": int(time.time()),
+            },
+        )
     return {
         "ok": True,
         "authenticated": True,
@@ -959,7 +878,8 @@ def set_etl_token(token: str) -> dict[str, Any]:
 def clear_etl_token() -> dict[str, Any]:
     ef = paths.etl_auth_file()
     existed = ef.exists()
-    ef.unlink(missing_ok=True)
+    with paths.login_state_lock():
+        ef.unlink(missing_ok=True)
     return {"ok": True, "cleared": existed}
 
 
@@ -988,123 +908,124 @@ def verify_etl_cookie_opener(opener: urllib.request.OpenerDirector) -> dict[str,
     return None
 
 
-def _verify_and_persist_browser_etl_session(
-    browser: Any,
-    *,
-    invalidate_primo_jwt: bool = True,
-    preserve_primo_if_same_user: bool = False,
-    why: list[str] | None = None,
-) -> dict[str, Any] | None:
-    """Save browser cookies to a private temp file, verify live on `myetl.snu.ac.kr`, then commit atomically.
+def refresh_etl_session(opened_from: str | None = None) -> dict[str, Any]:
+    """A new eTL (Canvas) session for the saved login, handed over by the SSO without a browser.
 
-    On None, `why` (if given) gets "browser" when the browser never handed its cookies over or the
-    verified cookies could not be saved, and "rejected" when eTL refused them.
-    """
+    `opened_from` is the login a request started with: if the saved login is another one by now,
+    nothing is renewed (LoginChanged). The new session is checked on its own, then only its eTL
+    cookies are added, and only while the saved login is still the one it came from."""
+    from . import sso
 
-    def fail(reason: str) -> None:
-        if why is not None:
-            why.append(reason)
-    data_dir = paths.get_data_dir()
-    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".etl_state.", suffix=".json")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        if not paths.save_browser_state(browser, tmp_path):
-            fail("browser")
-            return None
-        profile = verify_etl_cookie_opener(
-            build_cookie_opener_from_state(tmp_path, require_https=True)
+    bound = sso.current()
+    fp = bound.require_saved()  # eTL's session is kept in the saved file: it must be this action's login
+    if opened_from is not None and fp != opened_from:
+        raise sso.LoginChanged()  # including a request that began with no SSO login at all
+    if not fp:
+        raise sso.SignedOut(sso.NO_LOGIN_MESSAGE)
+    cookies = [c for c in sso.enter(sso.ETL, list(bound.cookies or [])) if str(c.get("domain") or "").lower().lstrip(".") in _ETL_HOSTS]
+    profile = verify_etl_cookie_opener(build_cookie_opener_from_cookies(cookies, require_https=True))
+    if profile is None:
+        sso.lost("eTL", "새 eTL 세션을 eTL이 받아 주지 않았어")
+    paths.merge_site_cookies(cookies, _ETL_HOSTS, opened_from=fp)
+    return {"userName": profile.get("name"), "userId": profile.get("id")}
+
+
+def etl_credential_id(token: str | None) -> str:
+    """What an eTL request authenticates with, without the secret: a token's digest, or the SSO."""
+    return "token:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else "sso"
+
+
+def etl_cookie_opener(opened_from: str | None = None) -> tuple[urllib.request.OpenerDirector, str]:
+    """An opener with the saved login's cookies and that login's fingerprint, from one read of the
+    file. With `opened_from`, refuses (LoginChanged) when the saved login is another one by now, so
+    a retried request never goes out under someone else's login."""
+    from . import sso
+
+    state = sso.read_saved_state() or {}
+    fp = sso.fingerprint(sso.sso_cookies(state))
+    if opened_from is None:
+        opened_from = sso.current().hold()  # the action's login (taken now if this is its first request)
+    if fp != opened_from:
+        raise sso.LoginChanged()
+    return build_cookie_opener_from_cookies(list(state.get("cookies") or []), require_https=True), fp
+
+
+_ETL_HOSTS = frozenset({"myetl.snu.ac.kr", "etl.snu.ac.kr"})
+
+
+# ---------------------------------------------------------------------------
+# Saving a login the student just finished (phone approval or the login window)
+# ---------------------------------------------------------------------------
+
+
+def commit_login(state: dict[str, Any]) -> dict[str, Any]:
+    """Keep a login the student just finished, if the SSO itself says it is alive
+    (`references/login.md` §2). The library pass and eTL are then tried for convenience;
+    their failure never undoes the saved login."""
+    from . import sso
+
+    state_now, reason = sso.probe(sso.sso_cookies(state))
+    if state_now == sso.SIGNED_OUT:
+        raise sso.SignedOut(
+            "로그인이 아직 끝나지 않았어(통합 로그인이 로그인 화면을 보여 줬어). 휴대폰 승인을 마쳤는지 확인하고 "
+            "`snu auth save`를 다시 하거나, `snu auth login --mobile`로 새 번호를 받아 줘."
         )
-        if profile is None:
-            fail("rejected")
-            return None
-        effective_invalidate = invalidate_primo_jwt
-        if preserve_primo_if_same_user:
-            cached_primo = paths.read_private_json(paths.auth_file()) or {}
-            primo_tok = cached_primo.get("jwt")
-            primo_payload = (
-                decode_jwt_payload(primo_tok)
-                if isinstance(primo_tok, str) and is_jwt_valid(primo_tok, require_user=True)
-                else {}
-            )
-            effective_invalidate = not _is_verified_same_snu_account(primo_payload, profile)
-        if not paths.commit_etl_browser_state(tmp_path, invalidate_primo_jwt=effective_invalidate):
-            fail("browser")
-            return None
-        return {"userName": profile.get("name"), "userId": profile.get("id")}
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
-def refresh_etl_session() -> dict[str, Any]:
-    """Refresh `myetl.snu.ac.kr` Canvas session cookies using saved SNU SSO cookies in headless browser."""
-    state_fp = paths.browser_state_file()
-    if not state_fp.exists():
-        raise AuthRequiredError(
-            "서울대 eTL 인증 정보가 없어. "
-            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 `snu auth etl-token`으로 액세스 토큰을 등록해 줘."
+    if state_now != sso.ALIVE:
+        raise sso.CheckFailed(
+            f"통합 로그인 서버에 확인하지 못해서 아직 저장하지 않았어({reason}). 로그인 창은 그대로 있으니 잠시 뒤 `snu auth save`를 다시 해 줘."
         )
-    with paths.browser_operation_lock():
-        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
-        wait_fn = getattr(browser, "wait", time.sleep)
+    # Only the SSO cookies the SSO just vouched for are kept: the login browser may still hold
+    # another student's library or eTL session, which must not travel into this login. The
+    # library pass and eTL are opened afresh from it below.
+    paths.commit_login_state({"cookies": sso.sso_cookies(state), "origins": []})
+    out: dict[str, Any] = {
+        "ok": True,
+        "authenticated": True,
+        "browser_state_saved": True,
+        "data_dir": str(paths.get_data_dir()),
+    }
+    with sso.Binding.taken_now().active():  # what follows belongs to the login just saved
         try:
-            if not browser.load_state(state_fp):
-                raise AuthRequiredError(
-                    "저장된 서울대 브라우저 쿠키 세션을 복원하지 못했어. "
-                    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인하거나 `snu auth etl-token`을 써 줘."
-                )
-            browser.open_url(f"{MYETL_HOST}/", wait_sec=3.0)
-            nsso_ticks = 0
-            # only the latest look counts: a page that later lands on a login screen is a lost login
-            browser_failed = False
-            for _ in range(12):
-                browser_failed = False
-                cur_url = browser.get_url()
-                parsed_cur = urllib.parse.urlparse(cur_url)
-                cur_host = (parsed_cur.hostname or "").lower()
-                if cur_host == "etl.snu.ac.kr" and "/login" in (parsed_cur.path or ""):
-                    raise AuthRequiredError(
-                        "서울대 통합 로그인(SSO) 세션이 없거나 만료됐어. "
-                        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 "
-                        "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
-                    )
-                if cur_host == "nsso.snu.ac.kr" or cur_host.endswith(".nsso.snu.ac.kr"):
-                    nsso_ticks += 1
-                    if _is_interactive_nsso_login_page(browser, cur_url, nsso_ticks=nsso_ticks):
-                        raise AuthRequiredError(
-                            "서울대 통합 로그인(SSO) 세션이 없거나 만료됐어. "
-                            "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 "
-                            "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
-                        )
-                    wait_fn(1.2)
-                    continue
-                nsso_ticks = 0
-                if (
-                    parsed_cur.scheme.lower() == "https"
-                    and cur_host == "myetl.snu.ac.kr"
-                    and not (parsed_cur.path or "").startswith("/login")
-                ):
-                    why: list[str] = []
-                    verified = _verify_and_persist_browser_etl_session(
-                        browser,
-                        invalidate_primo_jwt=True,
-                        preserve_primo_if_same_user=True,
-                        why=why,
-                    )
-                    if verified is not None:
-                        return verified
-                    browser_failed = why == ["browser"]
-                wait_fn(1.2)
+            out["user_name"] = decode_jwt_payload(refresh_user_jwt()).get("userName")
+            out["library"] = "ok"
+        except Exception as e:  # noqa: BLE001 - reported, the login stays saved
+            out["library"] = "도서관 출입증은 아직 못 받았어: " + security.sanitize_error_text(str(e))[:160]
+        try:
+            etl = refresh_etl_session()
+            out["etl"] = "ok"
+            out.setdefault("user_name", etl.get("userName"))
+        except Exception as e:  # noqa: BLE001
+            out["etl"] = "eTL은 아직 못 열었어: " + security.sanitize_error_text(str(e))[:160]
+    clean = security.deep_sanitize_output(out, redact_error_paths=True)
+    assert isinstance(clean, dict)
+    return clean
 
-            if browser_failed:
-                # eTL accepted the login, but the browser never handed over or saved its cookies
-                raise BrowserUnavailableError(browser_unavailable_message())
-            raise AuthRequiredError(
-                "서울대 eTL 세션을 자동 갱신하지 못했어. "
-                "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 로그인하거나 `snu auth etl-token`을 써 줘."
-            )
-        finally:
-            browser.close()
+
+def _login_state_from_browser(browser: Any) -> dict[str, Any] | None:
+    """The browser's cookies as a saved-login state, or None when the browser can't hand them over."""
+    fd, name = tempfile.mkstemp(dir=str(paths.get_data_dir()), prefix=".cand_state.", suffix=".json")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        if not paths.save_browser_state(browser, tmp):
+            return None
+        state = paths.read_private_json(tmp)
+        return state if isinstance(state, dict) and state.get("cookies") else None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def commit_login_from_browser(browser: Any) -> dict[str, Any] | None:
+    """For the login window: once it has left the SSO login screen, keep its login if alive."""
+    from . import sso
+
+    state = _login_state_from_browser(browser)
+    if state is None:
+        return None
+    try:
+        return commit_login(state)
+    except (sso.SignedOut, sso.CheckFailed):
+        return None
 
 
 def auth_login(
@@ -1114,7 +1035,7 @@ def auth_login(
     minutes: int = 15,
     wait_for_completion: bool = True,
 ) -> dict[str, Any]:
-    dest_url = _validate_trusted_auth_url(target_url) if target_url else PRIMO_ACCOUNT_URL
+    dest_url = _validate_trusted_auth_url(target_url) if target_url else MOBILE_LOGIN_ENTRY_URL
     keep_open = not wait_for_completion
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=False, keep_alive=keep_open, tab_role="login")
@@ -1124,8 +1045,7 @@ def auth_login(
                 user_id=user_id,
                 minutes=max(1, min(int(minutes), 30)),
                 wait_for_completion=(browser.name == "local-cdp" and wait_for_completion),
-                verify_token_fn=verify_candidate_user_jwt,
-                verify_browser_fn=_verify_and_persist_browser_etl_session,
+                verify_browser_fn=commit_login_from_browser,
             )
         finally:
             browser.close()
@@ -1290,6 +1210,7 @@ def _wait_mobile_approval(browser: Any, *, until: float, sleep_fn: Any = None) -
 
 
 def auth_save() -> dict[str, Any]:
+    """Save the login finished in the login browser (phone approval or the login window)."""
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=True, tab_role="login")
         try:
@@ -1306,66 +1227,13 @@ def auth_save() -> dict[str, Any]:
                     raise
             if pending_until:
                 paths.write_private_json(_mobile_state_file(), {"login_id": mobile.get("login_id") or ""})
-            token = _extract_jwt_from_adapter(browser)
-            verified = verify_candidate_user_jwt(token) if token else None
-            if verified is not None and token is not None:
-                saved_state = paths.commit_primo_session_pair(
-                    browser, token, close_tab_fn=browser.close_role_tab_and_maybe_browser
+            state = _login_state_from_browser(browser)
+            if state is None:
+                raise BrowserUnavailableError(
+                    "로그인 브라우저가 로그인 정보를 넘겨주지 않았어. 로그인 창은 그대로 있으니 잠시 뒤 `snu auth save`를 다시 해 줘."
                 )
-                if not saved_state:
-                    raise AuthRequiredError(
-                        "열려 있는 브라우저에서 로그인 쿠키를 저장하지 못했어. 로그인을 완료한 뒤 다시 시도해 줘."
-                    )
-            else:
-                etl_verified = _verify_and_persist_browser_etl_session(browser)
-                if etl_verified is not None:
-                    browser.close_role_tab_and_maybe_browser()
-                    try:
-                        p_tok = refresh_user_jwt()
-                        p_ver = decode_jwt_payload(p_tok)
-                        u_name = p_ver.get("userName") or etl_verified.get("userName")
-                    except Exception:
-                        paths.auth_file().unlink(missing_ok=True)
-                        u_name = etl_verified.get("userName")
-                    res_etl = security.deep_sanitize_output(
-                        {
-                            "ok": True,
-                            "authenticated": True,
-                            "user_name": u_name,
-                            "browser_state_saved": True,
-                            "data_dir": str(paths.get_data_dir()),
-                        },
-                        redact_error_paths=True,
-                    )
-                    assert isinstance(res_etl, dict)
-                    return res_etl
-                data_dir = paths.get_data_dir()
-                fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".cand_state.", suffix=".json")
-                os.close(fd)
-                tmp_path = Path(tmp_name)
-                try:
-                    has_cand = paths.save_browser_state(browser, tmp_path)
-                    browser.close_role_tab_and_maybe_browser()
-                    if not has_cand:
-                        raise AuthRequiredError(
-                            "열려 있는 브라우저에서 로그인 쿠키를 읽지 못했어. 로그인을 완료한 뒤 다시 시도해 줘."
-                        )
-                    token = refresh_user_jwt(state_file=tmp_path)
-                    verified = decode_jwt_payload(token)
-                    saved_state = paths.browser_state_file().exists()
-                finally:
-                    tmp_path.unlink(missing_ok=True)
-            res_ok = security.deep_sanitize_output(
-                {
-                    "ok": True,
-                    "authenticated": True,
-                    "user_name": (verified or {}).get("userName"),
-                    "browser_state_saved": saved_state,
-                    "data_dir": str(paths.get_data_dir()),
-                },
-                redact_error_paths=True,
-            )
-            assert isinstance(res_ok, dict)
-            return res_ok
+            result = commit_login(state)
+            browser.close_role_tab_and_maybe_browser()
+            return result
         finally:
             browser.close()

@@ -30,7 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import auth, clock, paths, security
+from . import auth, clock, paths, security, sso
 from .adapters import delivery, pdf
 from .adapters.browser import get_browser_adapter
 
@@ -418,6 +418,105 @@ def _to_snu_proxy_url(url: str) -> str:
         quoted_frag = urllib.parse.quote(parsed.fragment, safe=_PROXY_FRAG_SAFE_CHARS)
         return f"{PROXY_PREFIX}{normalized}#{quoted_frag}"
     return f"{PROXY_PREFIX}{normalized}"
+
+
+def _is_proxy_url(url: str) -> bool:
+    return (urllib.parse.urlsplit(url).hostname or "").lower() == "libproxy.snu.ac.kr"
+
+
+def _library_handoff(host: str, path: str) -> bool:
+    """The steps the off-campus proxy passes through before the publisher's page (checked with a real
+    login: libproxy → homepage login → Primo PDS → homepage → libproxy → publisher)."""
+    return (
+        host == "libproxy.snu.ac.kr"
+        or (host == "lib.snu.ac.kr" and path.startswith(("/login", "/passni/")))
+        or (host == "snu-primo.hosted.exlibrisgroup.com" and path.startswith("/pds"))
+        or host == "apac-pds.hosted.exlibrisgroup.com"
+    )
+
+
+def _library_home_session() -> None:
+    """Take the SSO login over into the library homepage's own login, over HTTP."""
+    bound = sso.current()
+    opened_from = bound.require_saved()
+    cookies = sso.enter(sso.LIB_HOME, list(bound.cookies or []))
+    paths.merge_site_cookies(cookies, sso.LIB_HOME.hosts, opened_from=opened_from)
+
+
+def _library_cookie(c: Any) -> bool:
+    host = str(c.get("domain") or "").lower().lstrip(".") if isinstance(c, dict) else ""
+    return host in ("lib.snu.ac.kr", "libproxy.snu.ac.kr") or host.endswith(".libproxy.snu.ac.kr")
+
+
+def _load_login_into(browser: Any) -> str:
+    """Put the saved login into the browser; returns that login's fingerprint for
+    `_keep_library_cookies`. A browser that refuses it is a browser problem, not a lost login."""
+    bound = sso.current()
+    state = bound.saved_state()  # read once: checked as this action's login, then handed to the browser
+    if not state.get("cookies"):
+        # nothing saved: a guest, with whatever an earlier login left in the browser cleared first
+        with paths.private_temp_json({"cookies": [], "origins": []}) as empty:
+            if not browser.load_state(empty):
+                raise auth.BrowserUnavailableError("브라우저에 남은 쿠키를 지우지 못했어. 잠시 뒤 다시 해 줘.")
+        return ""
+    with paths.private_temp_json({"cookies": state.get("cookies") or [], "origins": state.get("origins") or []}) as checked:
+        if not browser.load_state(checked):
+            raise auth.BrowserUnavailableError("브라우저가 저장된 로그인을 받지 못했어. 로그인은 그대로니 잠시 뒤 다시 해 줘.")
+    return bound.hold()
+
+
+def _keep_library_cookies(browser: Any, opened_from: str) -> None:
+    """Keep the browser's library homepage and off-campus proxy sessions for next time (and for the
+    HTTP download right after). Nothing else of the browser is written back, and only into the
+    login they were opened with."""
+    with paths.private_temp_json({"cookies": [], "origins": []}) as tmp:
+        if not paths.save_browser_state(browser, tmp):
+            return
+        state = paths.read_private_json(tmp) or {}
+    cookies = [c for c in state.get("cookies") or [] if _library_cookie(c)]
+    hosts = {str(c.get("domain") or "").lower().lstrip(".") for c in cookies} | {"lib.snu.ac.kr", "libproxy.snu.ac.kr"}
+    try:
+        paths.merge_site_cookies(cookies, hosts, opened_from=opened_from)
+    except sso.LoginChanged:
+        pass  # another login was saved meanwhile: these sessions belong to the old one
+
+
+def _reader_record() -> Path:
+    return paths.get_data_dir() / "reader_session.json"
+
+
+def _homepage_signed_out(browser: Any, host: str, path: str) -> bool:
+    """The homepage login page without its hand-off script: its own login has ended and it waits for
+    a click on "통합 로그인", which no page does by itself."""
+    if host != "lib.snu.ac.kr" or not path.startswith("/login"):
+        return False
+    try:
+        return browser.eval_js(
+            "typeof gourl === 'undefined' && !!document.querySelector('a[href*=\"spLogin.php\"]')"
+        ) is True
+    except security.SecurityPolicyError:
+        raise
+    except Exception:  # noqa: BLE001 - unreadable: keep waiting, the SSO judges at the end
+        return False
+
+
+def _open_library_page(browser: Any, url: str, site_name: str) -> str:
+    """Open a library page (through the off-campus proxy, too) with the saved login.
+
+    The proxy asks the library homepage, whose own login can end while the SSO lives on; only then
+    is the homepage signed in again over HTTP and the page reopened."""
+    browser.open_url(url, wait_sec=3.5)
+    if not _is_proxy_url(url):
+        return sso.settle_browser(browser, site_name, wait=browser.wait, handoff=_library_handoff)
+    got = sso.settle_browser(
+        browser, site_name, wait=browser.wait, handoff=_library_handoff, stuck=_homepage_signed_out, stuck_ok=True
+    )
+    if got:
+        return got
+    _library_home_session()
+    _load_login_into(browser)
+    browser.open_url(url, wait_sec=3.5)
+    return sso.settle_browser(browser, site_name, wait=browser.wait, handoff=_library_handoff)
 
 
 def _library_resolve_raw(target: str) -> dict[str, Any]:
@@ -843,7 +942,11 @@ def library_status() -> dict[str, Any]:
     blocks = as_list((blocks_res.get("data") or {}).get("blocksmessages"), "blockmessage")
 
     cached = paths.read_private_json(paths.auth_file()) or {}
-    user_name = auth.decode_jwt_payload(cached.get("jwt", "")).get("userName", "로그인 사용자")
+    payload = auth.decode_jwt_payload(cached.get("jwt", ""))
+    # the name must be the student whose counts were read just above (an unsaved pass has no name to give)
+    if payload.get("user"):
+        sso.current().hold_value("library_user", str(payload["user"]))
+    user_name = payload.get("userName", "로그인 사용자")
     return {
         "ok": True,
         "user_name": user_name,
@@ -1169,7 +1272,7 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
     with paths.browser_operation_lock():
         browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
         try:
-            browser.load_state(paths.browser_state_file())
+            opened_from = _load_login_into(browser)
             browser.open_url(rec["url"], wait_sec=4.0)
             _assert_on_expected_record_page(browser, rec["record_id"])
             js_probe = r"""
@@ -1268,7 +1371,7 @@ def library_hold(record_id: str, *, submit: bool = False) -> dict[str, Any]:
                     "error": err,
                 }
             browser.wait(2.0)
-            browser.save_state(paths.browser_state_file())
+            _keep_library_cookies(browser, opened_from)
         finally:
             browser.close()
 
@@ -1312,7 +1415,8 @@ _StrictHostCookiePolicy = auth.StrictHostCookiePolicy
 
 
 def _build_cookie_opener() -> urllib.request.OpenerDirector:
-    return auth.build_cookie_opener_from_state()
+    state = sso.current().saved_state()  # read once: checked as this action's login, then used
+    return auth.build_cookie_opener_from_cookies(list(state.get("cookies") or []))
 
 
 def _normalize_known_pdf_url(url: str) -> str:
@@ -1475,6 +1579,8 @@ def library_download(
                         channel_id=discord_channel, message=msg, files=[dest]
                     )
                 return cached_info
+            except sso.SESSION_ERRORS:
+                raise
             except Exception:
                 pass
 
@@ -1522,27 +1628,27 @@ def library_download(
                             "title": title or meta.get("title") or dest.stem,
                         }
                         break
+                except sso.SESSION_ERRORS:
+                    raise
                 except Exception:
                     continue
             if found_info:
                 break
+        except sso.SESSION_ERRORS:
+            raise
         except Exception:
             continue
 
     if not found_info:
+        browse = (resolved["access_urls"] or resolved["direct_urls"])[:3]
         with paths.browser_operation_lock():
             browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
             try:
-                browser.load_state(paths.browser_state_file())
-                for bu in (resolved["access_urls"] or resolved["direct_urls"])[:3]:
+                opened_from = _load_login_into(browser)
+                for bu in browse:
                     norm_bu = _normalize_known_pdf_url(bu)
                     security.validate_external_url(norm_bu)
-                    browser.open_url(norm_bu, wait_sec=3.5)
-                    cur_url = browser.get_url()
-                    if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
-                        raise auth.AuthRequiredError(
-                            "교외접속/원문 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`를 먼저 해 줘."
-                        )
+                    cur_url = _open_library_page(browser, norm_bu, "도서관 교외접속")
                     find_js = r"""
                     (() => {
                       const urls = [];
@@ -1557,7 +1663,7 @@ def library_download(
                     })()
                     """
                     probe_raw = browser.eval_js(find_js.strip())
-                    browser.save_state(paths.browser_state_file())
+                    _keep_library_cookies(browser, opened_from)
                     opener = _build_cookie_opener()
                     candidates = [cur_url]
                     if isinstance(probe_raw, str) and probe_raw.startswith("{"):
@@ -1571,6 +1677,8 @@ def library_download(
                     for cand in candidates[:6]:
                         try:
                             security.validate_external_url(cand)
+                        except sso.SESSION_ERRORS:
+                            raise
                         except Exception:
                             continue
                         try:
@@ -1589,6 +1697,8 @@ def library_download(
                                     "title": title or meta.get("title") or dest.stem,
                                 }
                                 break
+                        except sso.SESSION_ERRORS:
+                            raise
                         except Exception:
                             pass
 
@@ -1832,6 +1942,8 @@ def library_web_view(
         urls = resolved["access_urls"] or resolved["direct_urls"]
         target_url = urls[0]
 
+    if action in ("next", "prev") and not is_current:
+        raise security.InputValidationError("다음·이전 쪽은 열려 있는 화면에서만 넘길 수 있어. target은 current로 해 줘.")
     need_existing_tab = is_current and action in ("next", "prev", "capture", "text")
 
     with paths.browser_operation_lock():
@@ -1842,7 +1954,14 @@ def library_web_view(
             require_existing_tab=need_existing_tab,
         )
         try:
-            browser.load_state(paths.browser_state_file())
+            if need_existing_tab or (is_current and action not in ("card",)):
+                # a tab opened earlier shows what the login of that moment could see: only that login reads it
+                rec = paths.read_private_json(_reader_record()) or {}
+                if "login" not in rec or rec.get("login") != sso.current().require_saved():
+                    raise security.InputValidationError(
+                        "열린 열람 화면이 없거나 그 뒤 로그인이 바뀌었어. 자료 ID나 주소로 다시 열어 줘."
+                    )
+            opened_from = _load_login_into(browser)
             if action == "card":
                 return browser.interactive_login(
                     target_url or "about:blank",
@@ -1852,16 +1971,17 @@ def library_web_view(
                 )
 
             if target_url and action in ("open", "text", "capture"):
-                browser.open_url(target_url, wait_sec=3.5)
+                paths.write_private_json(_reader_record(), {})  # nothing readable until this open succeeds
+                _open_library_page(browser, target_url, "도서관 웹 열람기")
+                paths.write_private_json(_reader_record(), {"login": opened_from, "opened_at": int(time.time())})
+            elif browser.get_url() not in ("", "about:blank"):
+                # a tab opened earlier: its session may have ended since
+                sso.settle_browser(browser, "도서관 웹 열람기", wait=browser.wait, handoff=_library_handoff)
 
             cur_url = browser.get_url()
             if not cur_url or cur_url == "about:blank":
                 raise security.InputValidationError(
                     "현재 열려 있는 웹 열람기 탭이 없어. 먼저 `action='open'`과 자료 ID/URL을 지정해 열어 줘."
-                )
-            if "nsso.snu.ac.kr" in cur_url or "lib.snu.ac.kr/login" in cur_url:
-                raise auth.AuthRequiredError(
-                    "웹 열람기 접근을 위해 서울대 통합 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`를 먼저 해 줘."
                 )
             if not title:
                 title = str(browser.eval_js("document.title") or "웹 전자자료")
@@ -1875,7 +1995,7 @@ def library_web_view(
             clamped_chars = max(200, min(int(max_chars), 50000))
             if action == "text":
                 txt = str(browser.eval_js(js_txt.strip()) or "")[:clamped_chars]
-                browser.save_state(paths.browser_state_file())
+                _keep_library_cookies(browser, opened_from)
                 return {
                     "ok": True,
                     "title": title,
@@ -1935,12 +2055,14 @@ def library_web_view(
                 if (idx == 1 and action in ("next", "prev")) or idx > 1:
                     _advance()
                     browser.wait(clamped_wait / 1000.0)
+                    # turning a page can land on a login screen when the session ends
+                    sso.settle_browser(browser, "도서관 웹 열람기", wait=browser.wait, handoff=_library_handoff)
                 sp = dest_dir / f"shot_{idx:02d}.png"
                 if browser.screenshot(sp):
                     shots.append(sp)
 
             txt_preview = str(browser.eval_js(js_txt.strip()) or "")[: min(clamped_chars, 2500)]
-            browser.save_state(paths.browser_state_file())
+            _keep_library_cookies(browser, opened_from)
 
             out: dict[str, Any] = {
                 "ok": True,

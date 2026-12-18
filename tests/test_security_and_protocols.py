@@ -30,6 +30,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import install as installer  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
 from snu_core import auth, cli, etl, library, mcp_server, paths, portal, registry, security, sugang  # noqa: E402
 from snu_core.adapters import browser as browser_mod  # noqa: E402
 from snu_core.adapters import delivery as delivery_mod  # noqa: E402
@@ -48,6 +51,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
         no_http_renewal = mock.patch.object(auth, "_primo_jwt_over_http", return_value=None)
         no_http_renewal.start()
         self.addCleanup(no_http_renewal.stop)
+
+    def _public_dns(self) -> None:
+        # address checks resolve names; tests answer them without the network
+        fake = _sso_fakes.public_dns()
+        fake.start()
+        self.addCleanup(fake.stop)
 
     def tearDown(self) -> None:
         for srv in self._servers:
@@ -395,6 +404,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
 
     def test_r4_m01_m02_l02_browser_fail_closed_policy_refresh_wait_and_cookies(self) -> None:
         """Round 4 M-01, M-02, L-02: Fail-closed Fetch.enable, browser.wait in refresh_user_jwt, RFC 6265 cookies."""
+        self._public_dns()
         # R4-M01: If `Fetch.enable` fails during `load_state()`, `_ws` MUST close and `open_url()` MUST NOT navigate!
         paths.write_private_json(
             paths.browser_state_file(),
@@ -421,30 +431,6 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 adapter.open_url("https://lib.snu.ac.kr/")
             called_methods = [c.args[0] for c in m_raw.call_args_list]
             self.assertNotIn("Page.navigate", called_methods)
-
-        # R4-M02: `refresh_user_jwt()` MUST call `browser.wait(...)` (not blocking `time.sleep`)
-        fake_browser = mock.MagicMock()
-        url_seq = [
-            "https://lib.snu.ac.kr/login/",
-            "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account?vid=82SNU",
-        ]
-        fake_browser.get_url.side_effect = lambda: url_seq.pop(0) if len(url_seq) > 1 else url_seq[0]
-        fake_payload = base64.urlsafe_b64encode(
-            json.dumps({"user": "2026-10000", "userName": "테스트학생", "exp": int(time.time()) + 3600}).encode("utf-8")
-        ).decode("ascii").rstrip("=")
-        fake_jwt = f"eyJhbGciOiJIUzI1NiJ9.{fake_payload}.sig"
-        fake_browser.eval_js.return_value = fake_jwt
-        fake_browser.save_state.side_effect = lambda p: (
-            paths.write_private_json(p, {"cookies": [{"name": "sid", "value": "ok", "domain": ".snu.ac.kr"}]}) or True
-        )
-
-        with (
-            mock.patch.object(auth, "get_browser_adapter", return_value=fake_browser),
-            mock.patch.object(auth, "verify_candidate_user_jwt", return_value={"userName": "테스트학생"}),
-        ):
-            tok = auth.refresh_user_jwt()
-            self.assertEqual(tok, fake_jwt)
-            fake_browser.wait.assert_called_with(2.5)
 
         # M-04: Recycled PID 42 in local_browser.json with dead port must NEVER be killed on close()
         paths.write_private_json(
@@ -1079,7 +1065,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("auth.json", win_err)
 
     def test_s2_h03_auth_save_never_clobbers_browser_state_before_verify(self) -> None:
-        """Stage 2 H-03: Candidate temp cookies never replace `browser_state.json` if tab close or verification fails."""
+        """Stage 2 H-03: A login the SSO does not confirm never replaces `browser_state.json`."""
         orig_cookies = {"cookies": [{"name": "_normandy_session", "value": "KEEP_ME", "domain": "myetl.snu.ac.kr"}]}
         paths.write_private_json(paths.browser_state_file(), orig_cookies)
 
@@ -1089,15 +1075,15 @@ class SecurityAndProtocolTests(unittest.TestCase):
             paths.write_private_json(p, {"cookies": [{"name": "unverified", "value": "BAD", "domain": "lib.snu.ac.kr"}]})
             or True
         )
-        fake_login_browser.close_role_tab_and_maybe_browser.side_effect = RuntimeError("browser closed abruptly")
-
-        with (
-            mock.patch.object(auth, "get_browser_adapter", return_value=fake_login_browser),
-            mock.patch.object(auth, "_verify_and_persist_browser_etl_session", return_value=None),
-        ):
-            with self.assertRaises(RuntimeError):
-                auth.auth_save()
-        self.assertEqual(paths.read_private_json(paths.browser_state_file()), orig_cookies)
+        for said, err in (("signed_out", auth.AuthRequiredError), ("unknown", RuntimeError)):
+            with (
+                mock.patch.object(auth, "get_browser_adapter", return_value=fake_login_browser),
+                mock.patch("snu_core.sso.probe", return_value=(said, "test")),
+            ):
+                with self.assertRaises(err):
+                    auth.auth_save()
+            self.assertEqual(paths.read_private_json(paths.browser_state_file()), orig_cookies)
+        fake_login_browser.close_role_tab_and_maybe_browser.assert_not_called()
 
     def test_s2_m02_verify_etl_token_enforces_exact_https_users_self(self) -> None:
         """Stage 2 M-02: `verify_etl_token` rejects HTTP downgrades or non-`/api/v1/users/self` final URLs."""
@@ -1151,11 +1137,14 @@ class SecurityAndProtocolTests(unittest.TestCase):
             mock.patch.object(auth, "verify_etl_token", return_value={"id": 7, "name": "김서울"}),
         ):
             st = auth.auth_status()
-            self.assertTrue(st["ok"])
-            self.assertTrue(st["authenticated"])
+            # an eTL token alone is reported as eTL working, not as being signed in to SNU
+            self.assertFalse(st["authenticated"])
+            self.assertEqual(st["sso_state"], "signed_out")
             self.assertFalse(st["primo_authenticated"])
             self.assertTrue(st["etl_authenticated"])
-            self.assertEqual(st["user_name"], "김서울")
+            # the token's account is shown as eTL's own; it says nothing about who the SSO login is
+            self.assertEqual(st["etl_user_name"], "김서울")
+            self.assertEqual(st["still_working"], ["eTL"])
 
     def test_s2_m03_m04_error_responses_not_confused_with_empty_lists(self) -> None:
         """Stage 2 M-03 & M-04: Canvas error dicts/empty bodies and AuthRequiredError inside module items MUST raise."""
@@ -1197,10 +1186,12 @@ class SecurityAndProtocolTests(unittest.TestCase):
         ]
         seen_queries: list[str] = []
 
-        def _fake_paginated_meta(path_q: str, *, max_items: int = 100):
+        def _fake_paginated_meta(path_q: str, *, max_items: int = 100, strict: bool = False):
             seen_queries.append(path_q)
             if path_q.startswith("api/v1/courses?"):
                 return (many_courses, False)
+            if path_q.startswith("api/v1/planner/"):
+                raise RuntimeError("no planner here: every course is read, up to the cap")
             if "bucket=upcoming" in path_q and "/courses/27/" in path_q:
                 return (
                     [
@@ -1231,7 +1222,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         many_courses = [{"id": i, "name": f"과목 {i}"} for i in range(1, 28)]
         seen_queries: list[str] = []
 
-        def _fake_paginated_meta(path_q: str, *, max_items: int = 100):
+        def _fake_paginated_meta(path_q: str, *, max_items: int = 100, strict: bool = False):
             seen_queries.append(path_q)
             if path_q.startswith("api/v1/courses?"):
                 return (many_courses, False)
@@ -1250,7 +1241,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
         ]
         seen_queries: list[str] = []
 
-        def _fake_paginated_meta(path_q: str, *, max_items: int = 100):
+        def _fake_paginated_meta(path_q: str, *, max_items: int = 100, strict: bool = False):
             seen_queries.append(path_q)
             if "/files?" in path_q:
                 return (files_70, False)
@@ -1284,6 +1275,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
 
     def test_s2_m06_l05_download_truncation_magic_bytes_and_png_inline_vs_attachment(self) -> None:
         """Stage 2 M-06 & L-05: Reject truncated Content-Length/bad magic bytes; downloads/*.png served as attachment."""
+        self._public_dns()
         import io
 
         os.environ["SNU_ETL_TOKEN"] = "mock_token_ok"
@@ -1402,6 +1394,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
 
     def test_s2_r2_restored_coverage_token_preserve_link_ssrf_ambiguity_and_files_403(self) -> None:
         """Stage 2 N2-01: Restored assertions for token preservation, stdin CLI, Link SSRF, ambiguity, and Files 403."""
+        self._public_dns()
         import io
 
         with mock.patch.object(auth, "verify_etl_token", return_value={"id": 101, "name": "테스트학생"}):
@@ -1533,7 +1526,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
             fake_wv_browser = mock.MagicMock()
             fake_wv_browser.get_url.return_value = "https://publisher.org/paper.pdf?verifier=LIVE_TOK"
             fake_wv_browser.eval_js.return_value = "본문 텍스트"
-            with mock.patch.object(library, "get_browser_adapter", return_value=fake_wv_browser):
+            with mock.patch.object(library, "get_browser_adapter", return_value=fake_wv_browser), \
+                    mock.patch.object(library, "_library_home_session", side_effect=AssertionError("not needed")):
                 wv_ok = library.library_web_view("82SNU_TEST", action="text")
                 self.assertTrue(wv_ok["ok"])
                 opened_arg = fake_wv_browser.open_url.call_args.args[0]
@@ -1623,18 +1617,19 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("CLI_SEC", cli_err_out)
 
     def test_s2_r3_m3_03_auth_save_candidate_branch_requires_save_state(self) -> None:
-        """Stage 2 M2-03: Candidate fallback branch fails closed without calling `refresh_user_jwt` if `save_state` fails."""
+        """Stage 2 M2-03: `auth save` fails closed without renewing anything if `save_state` fails."""
         b_fail = mock.MagicMock()
         b_fail.get_url.return_value = "https://lib.snu.ac.kr/"
         b_fail.save_state.return_value = False
         with (
             mock.patch.object(auth, "get_browser_adapter", return_value=b_fail),
-            mock.patch.object(auth, "_verify_and_persist_browser_etl_session", return_value=None),
             mock.patch.object(auth, "refresh_user_jwt") as m_refresh,
+            mock.patch("snu_core.sso.probe") as m_probe,
         ):
-            with self.assertRaises(auth.AuthRequiredError):
+            with self.assertRaises(auth.BrowserUnavailableError):
                 auth.auth_save()
             m_refresh.assert_not_called()
+            m_probe.assert_not_called()
 
     def test_s2_r3_m3_03_auth_save_direct_jwt_branch_requires_save_state(self) -> None:
         """Stage 2 M3-03: Direct Primo JWT branch fails closed without writing `auth.json` if `save_state` fails."""
@@ -1694,10 +1689,10 @@ class SecurityAndProtocolTests(unittest.TestCase):
             mock.patch.object(sys, "stdout", buf),
         ):
             rc = cli.main(["auth", "status"])
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 3)
         human_txt = buf.getvalue()
-        self.assertIn("eTL 단독 인증됨", human_txt)
-        self.assertNotIn("통합 로그인 연결됨", human_txt)
+        self.assertIn("eTL: 연결됨", human_txt)
+        self.assertIn("통합 로그인: 끊김", human_txt)
 
     def test_s2_cookie_https_only_policy(self) -> None:
         """Stage 2 M2-02: Saved browser cookies are never sent over plaintext HTTP and `require_https` blocks `http://`."""
@@ -1773,25 +1768,36 @@ class SecurityAndProtocolTests(unittest.TestCase):
             self.assertNotIn("TEST_SECRET", cleaned, msg=f"Leaked in {mixed_url} -> {cleaned}")
 
     def test_s2_r4_h4_02_etl_login_invalidates_stale_primo_jwt(self) -> None:
-        """Stage 2 Round 4 H4-02: eTL browser session commit invalidates any stale Primo `auth.json` from a prior account."""
+        """Stage 2 Round 4 H4-02: a new login removes the previous account's library pass and site
+        sessions, and keeps only the SSO cookies it was checked with: the login browser may still
+        hold the previous student's library or eTL session, which must not travel into it."""
         paths.write_private_json(paths.auth_file(), {"jwt": "account_A.jwt.token", "saved_at": 1})
+        paths.write_private_json(paths.mysnu_state_file(), {"cookies": [{"name": "JSESSIONID", "value": "A", "domain": "shine.snu.ac.kr"}]})
         paths.write_private_json(
             paths.browser_state_file(),
             {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": "myetl.snu.ac.kr"}]},
         )
-        b_etl = mock.MagicMock()
-        b_etl.save_state.side_effect = lambda p: (
-            paths.write_private_json(p, {"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": "myetl.snu.ac.kr"}]})
-            or True
-        )
-        with mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 22, "name": "학생B"}):
-            ver_b = auth._verify_and_persist_browser_etl_session(b_etl)
-        self.assertIsNotNone(ver_b)
+        new = {
+            "cookies": [
+                {"name": "JSESSIONID", "value": "SSO_B", "domain": "nsso.snu.ac.kr"},
+                {"name": "pni_token", "value": "TOKEN_B", "domain": ".snu.ac.kr"},
+                {"name": "sid", "value": "ETL_A", "domain": "myetl.snu.ac.kr"},
+                {"name": "PDS_HANDLE", "value": "PDS_A", "domain": ".hosted.exlibrisgroup.com"},
+                {"name": "wordpress_logged_in_x", "value": "LIB_A", "domain": "lib.snu.ac.kr"},
+            ],
+            "origins": [{"origin": "https://myetl.snu.ac.kr", "localStorage": [{"name": "k", "value": "A"}]}],
+        }
+        with (
+            mock.patch("snu_core.sso.probe", return_value=("alive", "test")),
+            mock.patch.object(auth, "refresh_user_jwt", side_effect=RuntimeError("later")),
+            mock.patch.object(auth, "refresh_etl_session", side_effect=RuntimeError("later")),
+        ):
+            self.assertTrue(auth.commit_login(new)["ok"])
         self.assertFalse(paths.auth_file().exists())
-        self.assertEqual(
-            (paths.read_private_json(paths.browser_state_file()) or {})["cookies"][0]["value"],
-            "ACCOUNT_B",
-        )
+        self.assertFalse(paths.mysnu_state_file().exists())
+        saved = paths.read_private_json(paths.browser_state_file()) or {}
+        self.assertEqual(sorted(c["value"] for c in saved["cookies"]), ["SSO_B", "TOKEN_B"])
+        self.assertEqual(saved["origins"], [])
 
     def test_s2_r4_m4_02_primo_auth_write_failure_rolls_back_cookies(self) -> None:
         """Stage 2 Round 4 M4-02: If writing `auth.json` fails after replacing `browser_state.json`, cookies roll back."""
@@ -1799,12 +1805,6 @@ class SecurityAndProtocolTests(unittest.TestCase):
         cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": ".snu.ac.kr"}]}
         paths.write_private_json(paths.auth_file(), auth_a)
         paths.write_private_json(paths.browser_state_file(), cookies_a)
-
-        b_primo = mock.MagicMock()
-        b_primo.save_state.side_effect = lambda p: (
-            paths.write_private_json(p, {"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": ".snu.ac.kr"}]})
-            or True
-        )
         real_write_json = paths.write_private_json
 
         def _fail_on_auth_write(target_p: Path, payload: dict):
@@ -1814,7 +1814,7 @@ class SecurityAndProtocolTests(unittest.TestCase):
 
         with mock.patch.object(paths, "write_private_json", side_effect=_fail_on_auth_write):
             with self.assertRaises(OSError):
-                paths.commit_primo_session_pair(b_primo, "account_B.jwt.token")
+                paths.commit_primo_state_pair([{"name": "sid", "value": "ACCOUNT_B", "domain": ".snu.ac.kr"}], "account_B.jwt.token")
 
         self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
         self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
@@ -1862,31 +1862,29 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertNotIn("RAW_TOK", r_bad_method["error"]["message"])
 
     def test_s2_r4_l4_01_interactive_login_waits_when_save_state_fails(self) -> None:
-        """Stage 2 Round 4 L4-01: `interactive_login` must call `self.wait(1.5)` even when `commit_primo_session_pair` fails."""
+        """Stage 2 Round 4 L4-01: `interactive_login` waits (1.5 s) between checks while the login is not
+        confirmed, and asks again about a page that stays put (one check can fail on the network)."""
+        self._public_dns()
         ad = browser_mod.LocalCDPBrowserAdapter(headless=False, keep_alive=False)
-        ticks = [0.0, 0.5, 9999.0]
+        ticks = [0.0, 1.0, 1.0, 20.0, 20.0, 20.0, 9999.0]
+        verify = mock.Mock(return_value=None)
         with (
             mock.patch.object(ad, "_ensure_started", return_value=9222),
             mock.patch.object(ad, "load_state", return_value=True),
             mock.patch.object(ad, "open_url"),
-            mock.patch.object(
-                ad,
-                "get_url",
-                return_value="https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account",
-            ),
-            mock.patch.object(ad, "eval_js", return_value="eyJ.eyJ.sig"),
-            mock.patch.object(paths, "commit_primo_session_pair", return_value=False),
+            mock.patch.object(ad, "get_url", return_value="https://my.snu.ac.kr/p/ST/"),
             mock.patch.object(ad, "wait") as m_wait,
             mock.patch("time.monotonic", side_effect=lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]),
         ):
             res = ad.interactive_login(
-                "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account",
+                "https://my.snu.ac.kr/",
                 minutes=1,
                 wait_for_completion=True,
-                verify_token_fn=lambda _t: {"userName": "김서울"},
+                verify_browser_fn=verify,
             )
             self.assertFalse(res["authenticated"])
-            m_wait.assert_called_once_with(1.5)
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(m_wait.call_args_list, [mock.call(1.5), mock.call(1.5)])
 
     def test_s2_r2_no_auth_blocks_external_public_url(self) -> None:
         """Stage 2 H2-03: `--no-auth` rejects any non-loopback `--public-url`."""
@@ -1983,12 +1981,6 @@ class SecurityAndProtocolTests(unittest.TestCase):
         cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": "myetl.snu.ac.kr"}]}
         paths.write_private_json(paths.auth_file(), auth_a)
         paths.write_private_json(paths.browser_state_file(), cookies_a)
-
-        b_etl = mock.MagicMock()
-        b_etl.save_state.side_effect = lambda p: (
-            paths.write_private_json(p, {"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": "myetl.snu.ac.kr"}]})
-            or True
-        )
         real_unlink = Path.unlink
 
         def _deny_auth_unlink(self_path: Path, *args, **kwargs):
@@ -1996,27 +1988,20 @@ class SecurityAndProtocolTests(unittest.TestCase):
                 raise PermissionError("cannot unlink auth.json")
             return real_unlink(self_path, *args, **kwargs)
 
-        with (
-            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 22, "name": "학생B"}),
-            mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_auth_unlink),
-        ):
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_auth_unlink):
             with self.assertRaises(PermissionError):
-                auth._verify_and_persist_browser_etl_session(b_etl)
+                paths.commit_login_state({"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": "myetl.snu.ac.kr"}]})
 
         self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
         self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
 
     def test_s2_r5_m5_02_etl_commit_restores_auth_if_cookie_replace_fails(self) -> None:
-        """Stage 2 Round 5 M5-02: If `os.replace` fails after unlinking `auth.json`, prior `auth.json` is restored."""
+        """Stage 2 Round 5 M5-02: If writing the new login fails, the old login stays and no pass of it is
+        left to be used with another account's cookies."""
         auth_a = {"jwt": "account_A.jwt.token", "saved_at": 1}
         cookies_a = {"cookies": [{"name": "sid", "value": "ACCOUNT_A", "domain": "myetl.snu.ac.kr"}]}
         paths.write_private_json(paths.auth_file(), auth_a)
         paths.write_private_json(paths.browser_state_file(), cookies_a)
-
-        tmp_cand = Path(self._tmp.name) / "cand_b.json"
-        paths.write_private_json(
-            tmp_cand, {"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": "myetl.snu.ac.kr"}]}
-        )
         real_replace = os.replace
 
         def _fail_state_replace(src, dst):
@@ -2026,9 +2011,8 @@ class SecurityAndProtocolTests(unittest.TestCase):
 
         with mock.patch("os.replace", side_effect=_fail_state_replace):
             with self.assertRaises(OSError):
-                paths.commit_etl_browser_state(tmp_cand, invalidate_primo_jwt=True)
+                paths.commit_login_state({"cookies": [{"name": "sid", "value": "ACCOUNT_B", "domain": "myetl.snu.ac.kr"}]})
 
-        self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
         self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
 
     def test_s2_r5_l5_01_empty_or_invalid_temp_browser_state_rejected(self) -> None:
@@ -2049,13 +2033,15 @@ class SecurityAndProtocolTests(unittest.TestCase):
             '{"cookies": [{"name": "", "value": "x", "domain": ".snu.ac.kr"}]}',
         ):
             b_bad = mock.MagicMock()
+            b_bad.state_may_land_late = False
             if raw_invalid is None:
                 b_bad.save_state.return_value = True
             else:
                 b_bad.save_state.side_effect = (
                     lambda p, content=raw_invalid: Path(p).write_text(content, encoding="utf-8") or True
                 )
-            self.assertFalse(paths.commit_primo_session_pair(b_bad, "account_B.jwt.token"), msg=str(raw_invalid))
+            self.assertIsNone(auth._login_state_from_browser(b_bad), msg=str(raw_invalid))
+            self.assertFalse(paths.commit_primo_state_pair([{"name": ""}], "account_B.jwt.token"))
             self.assertEqual(paths.read_private_json(paths.auth_file()), auth_a)
             self.assertEqual(paths.read_private_json(paths.browser_state_file()), cookies_a)
 
@@ -4793,134 +4779,9 @@ class SecurityAndProtocolTests(unittest.TestCase):
         self.assertLess(best_paren_ms, 20.0)
 
     def test_s4_library_silent_sso_refresh_and_server_browser_cookie_injection(self) -> None:
-        """Stage 4: Central Library silent refresh survives `nsso.snu.ac.kr/sso/usr/login/link`, enforces same-account parity & fail-closed `load_state`, and injects session cookies via stdin `batch`."""
-        paths.write_private_json(
-            paths.browser_state_file(),
-            {"cookies": [{"name": "SSO_SESS", "value": "init", "domain": ".snu.ac.kr"}], "origins": []},
-        )
-        # 1) `refresh_user_jwt` must retry `spLogin.php` until rendered AND allow transient `nsso.snu.ac.kr/sso/usr/login/link` relay
-        fake_browser = mock.MagicMock()
-        urls = [
-            "https://lib.snu.ac.kr/login/?calling_system=primo",  # DOM not ready yet -> click returns False
-            "https://lib.snu.ac.kr/login/?calling_system=primo",  # DOM ready -> click returns True
-            "https://nsso.snu.ac.kr/sso/usr/login/link",          # Pass-Ni silent auto-POST relay -> no login inputs
-            "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account?vid=82SNU",
-        ]
-        fake_browser.get_url.side_effect = lambda: urls.pop(0) if len(urls) > 1 else urls[0]
-        fake_payload = base64.urlsafe_b64encode(
-            json.dumps({"user": "2026-10000", "userName": "테스트학생", "exp": int(time.time()) + 3600}).encode("utf-8")
-        ).decode("ascii").rstrip("=")
-        fake_jwt = f"eyJhbGciOiJIUzI1NiJ9.{fake_payload}.sig"
-
-        click_calls = {"n": 0}
-
-        def _fake_eval(expr: str, await_promise: bool = True, *, mutating: bool = False):
-            if "spLogin.php" in expr:
-                click_calls["n"] += 1
-                return click_calls["n"] >= 2
-            if "login_id" in expr:
-                return False
-            if "primoExploreJwt" in expr:
-                return fake_jwt
-            return None
-
-        fake_browser.eval_js.side_effect = _fake_eval
-        fake_browser.save_state.side_effect = lambda p: (
-            paths.write_private_json(
-                p,
-                {
-                    "cookies": [
-                        {"name": "PHPSESSID", "value": "lib_sess", "domain": "lib.snu.ac.kr", "path": "/", "secure": True, "httpOnly": True},
-                        {"name": "SSO_SESS", "value": "sso_sess", "domain": ".snu.ac.kr", "path": "/", "secure": True, "httpOnly": True},
-                    ],
-                    "origins": [],
-                },
-            )
-            or True
-        )
-
-        with (
-            mock.patch.object(auth, "get_browser_adapter", return_value=fake_browser),
-            mock.patch.object(auth, "verify_candidate_user_jwt", return_value={"userName": "테스트학생"}),
-        ):
-            tok = auth.refresh_user_jwt()
-            self.assertEqual(tok, fake_jwt)
-            self.assertEqual(click_calls["n"], 2)
-            self.assertTrue(paths.auth_file().is_file())
-
-        # 2) Interactive MFA login view `/sso/usr/snu/mfa/login/view` AND `SecurityPolicyError` MUST fail immediately
-        fake_mfa_browser = mock.MagicMock()
-        fake_mfa_browser.get_url.return_value = "https://nsso.snu.ac.kr/sso/usr/snu/mfa/login/view"
-        with mock.patch.object(auth, "get_browser_adapter", return_value=fake_mfa_browser):
-            with self.assertRaises(auth.AuthRequiredError):
-                auth.refresh_user_jwt()
-
-        fake_sec_browser = mock.MagicMock()
-        fake_sec_browser.get_url.return_value = "https://nsso.snu.ac.kr/sso/usr/login/link"
-        fake_sec_browser.eval_js.side_effect = security.SecurityPolicyError("blocked")
-        with mock.patch.object(auth, "get_browser_adapter", return_value=fake_sec_browser):
-            with self.assertRaises(security.SecurityPolicyError):
-                auth.refresh_user_jwt()
-
-        # 3) Background `refresh_etl_session()` fails closed if `load_state` returns False, preserves `auth.json` for same user, and invalidates `auth.json` on different user!
-        fake_fail_load_browser = mock.MagicMock()
-        fake_fail_load_browser.load_state.return_value = False
-        with mock.patch.object(auth, "get_browser_adapter", return_value=fake_fail_load_browser):
-            with self.assertRaises(auth.AuthRequiredError):
-                auth.refresh_etl_session()
-            fake_fail_load_browser.open_url.assert_not_called()
-
-        self.assertTrue(paths.auth_file().is_file())
-        fake_etl_browser = mock.MagicMock()
-        etl_urls = [
-            "https://nsso.snu.ac.kr/sso/usr/login/link",
-            "https://myetl.snu.ac.kr/courses",
-        ]
-        fake_etl_browser.get_url.side_effect = lambda: etl_urls.pop(0) if len(etl_urls) > 1 else etl_urls[0]
-        fake_etl_browser.eval_js.return_value = False
-        fake_etl_browser.save_state.side_effect = lambda p: (
-            paths.write_private_json(
-                p,
-                {"cookies": [{"name": "_normandy_session", "value": "etl_ok", "domain": "myetl.snu.ac.kr", "path": "/", "secure": True}]},
-            )
-            or True
-        )
-        with (
-            mock.patch.object(auth, "get_browser_adapter", return_value=fake_etl_browser),
-            mock.patch.object(
-                auth,
-                "verify_etl_cookie_opener",
-                return_value={"id": 77, "name": "테스트학생", "login_id": "2026-10000"},
-            ),
-        ):
-            res_etl = auth.refresh_etl_session()
-            self.assertEqual(res_etl["userName"], "테스트학생")
-            self.assertTrue(paths.auth_file().is_file())
-
-        # Homonym without unique ID (`{"id": 88, "name": "테스트학생"}`) OR homonym with different ID MUST fail closed and invalidate `auth.json`!
-        self.assertFalse(
-            auth._is_verified_same_snu_account(
-                {"user": "A", "userName": "김서울"},
-                {"id": 88, "name": "김서울"},
-            )
-        )
-        self.assertFalse(
-            auth._is_verified_same_snu_account(
-                {"user": "A", "userName": "김서울"},
-                {"id": 88, "name": "김서울", "login_id": "B"},
-            )
-        )
-        fake_homonym_browser = mock.MagicMock()
-        fake_homonym_browser.get_url.return_value = "https://myetl.snu.ac.kr/courses"
-        fake_homonym_browser.save_state.side_effect = fake_etl_browser.save_state.side_effect
-        with (
-            mock.patch.object(auth, "get_browser_adapter", return_value=fake_homonym_browser),
-            mock.patch.object(auth, "verify_etl_cookie_opener", return_value={"id": 88, "name": "테스트학생"}),
-        ):
-            res_other = auth.refresh_etl_session()
-            self.assertEqual(res_other["userName"], "테스트학생")
-            self.assertFalse(paths.auth_file().is_file())
-
+        """Stage 4: the server browser gets the saved login through stdin `batch`, never on the command
+        line, and refuses cookies for IP or local hosts. (The library and eTL renewals that used to run
+        in this browser now run over HTTP: `test_primo_http_refresh`, `test_sso`.)"""
         # 4) `ServerBrowserAdapter.load_state` clears stale cookies, rejects numeric/octal/hex IP hosts (`127.1`, `0177.0.0.1`, `0x7f.1`), and injects via `batch` stdin
         for bad_ip_host in ("127.0.0.1", "127.1", "0177.0.0.1", "0x7f.1", "localhost"):
             self.assertFalse(browser_mod._is_safe_cookie_host(bad_ip_host))

@@ -30,7 +30,7 @@ python3 scripts/snu auth login         # 또는 브라우저 로그인 창 (Wind
 python3 scripts/snu auth etl-token     # 선택: eTL(myetl.snu.ac.kr) 개인 액세스 토큰 등록 (2FA 만료 없이 상시 자동 조회)
 ```
 
-`--mobile`은 도구가 로그인 화면에서 모바일 인증을 요청하고 앱에서 고를 번호를 알려 줍니다(아이디는 기억). 브라우저 로그인 창이 열리면 평소 쓰는 방법(모바일 인증, QR, 패스키, 아이디)으로 서울대 통합 로그인을 완료합니다. 도서관·eTL 서버 실시간 검증까지 통과한 뒤에만 세션이 저장됩니다.
+`--mobile`은 도구가 로그인 화면에서 모바일 인증을 요청하고 앱에서 고를 번호를 알려 줍니다(아이디는 기억). 브라우저 로그인 창이 열리면 평소 쓰는 방법(모바일 인증, QR, 패스키, 아이디)으로 서울대 통합 로그인을 완료합니다. 학교 통합 로그인 서버가 로그인이 살아 있다고 확인해야만 저장되고, 그 뒤 마이스누·수강신청·비교과·경력개발센터·eTL·도서관 같은 사이트는 브라우저 없이 그 로그인을 넘겨받습니다. 로그인이 끊겼는지는 통합 로그인 서버에 직접 물어서 정하므로, 사이트 하나가 잠깐 거절해도 다시 로그인하라고 하지 않습니다(`[사이트 문제]`로 따로 알려 줌).
 
 ## 3. 현재 지원 기능
 
@@ -110,10 +110,12 @@ git clone https://github.com/ksia2003/snu-skill.git snu-skill
 cd snu-skill
 python3 install.py                     # Windows: python install.py
 python3 scripts/snu auth login --mobile --id <SNU id>   # Phone approval in the Smart Login app (no password)
-python3 scripts/snu auth save                           # Waits for the approval, then saves the session
+python3 scripts/snu auth save                           # Waits for the approval; saved only once the SNU SSO confirms the login
 python3 scripts/snu auth login         # Or sign in via your local Chrome/Edge browser (SNU SSO)
 python3 scripts/snu auth etl-token     # Optional: register a myetl.snu.ac.kr personal access token
 ```
+
+Every personal site (mySNU, course registration, extracurricular, career center, eTL, library, room booking, seats) takes the one SNU SSO login over without a browser. Whether the login has ended is asked of the SSO server itself: `[재로그인 필요]` means it has, `[사이트 문제]` means the login is alive and one site refused it, `[확인 불가]` means the SSO could not be reached. Token, account or permission problems are `[인증 문제]`.
 
 ### Core Modules (156 Unified CLI / MCP Tools)
 - **`snu library`**: Search SNU Central Library books, ebooks, articles, theses, course reserves, and Korean ebook platforms (`Bookcube`, `Yes24`, `Kyobo`); check live branch hours, loan status, renewals, holds, PDF downloads, TOC/keyword search (`pdf-toc`), page rendering (`pdf-view`), and web-reader batch capture (`web-view`).

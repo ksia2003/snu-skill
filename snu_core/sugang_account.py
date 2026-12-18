@@ -33,8 +33,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, paths, security, sugang
-from .mysnu import _sso_fingerprint
+from . import paths, security, sso, sugang
 
 SUGANG_ORIGIN = "https://sugang.snu.ac.kr"
 SUGANG_HOST = "sugang.snu.ac.kr"
@@ -48,10 +47,7 @@ SECURITY_IMAGE_PATH = "/sugang/ca/number.action"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_BYTES = 512 * 1024
 
-RELOGIN_MESSAGE = (
-    "로그인이 필요해. 서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 수강신청 사이트에 들어가지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
-)
+RELOGIN_MESSAGE = sso.RELOGIN_MESSAGE
 DUP_LOGIN_NOTE = (
     "수강신청 사이트는 한 계정에 한 세션만 허용해서, 이 도구가 로그인하면 브라우저에 열려 있던 수강신청 사이트는 로그아웃돼."
 )
@@ -80,54 +76,11 @@ def _is_sugang_cookie(c: dict[str, Any]) -> bool:
     return _host_of(str(c.get("domain") or "")) == SUGANG_HOST
 
 
-def _is_sso_host(host: str) -> bool:
-    return host in ("sso.snu.ac.kr", "nsso.snu.ac.kr") or host.endswith(".nsso.snu.ac.kr")
-
-
-def _wait_for_sugang(browser: Any, *, ticks: int = 25) -> str:
-    wait_fn = getattr(browser, "wait", time.sleep)
-    sso_ticks = 0
-    for _ in range(ticks):
-        cur = browser.get_url() or ""
-        parsed = urllib.parse.urlparse(cur)
-        host = (parsed.hostname or "").lower()
-        if _is_sso_host(host):
-            sso_ticks += 1
-            if host != "sso.snu.ac.kr" and auth._is_interactive_nsso_login_page(browser, cur, nsso_ticks=sso_ticks):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            if sso_ticks > 12:
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            wait_fn(1.0)
-            continue
-        # The relay often finishes while the page is still opening, so the SSO hop is never seen here.
-        # Back on the site past the relay is enough: a session that isn't logged in is caught by
-        # the first page request (SessionExpired), and an SSO login prompt is caught above.
-        if parsed.scheme == "https" and host == SUGANG_HOST and parsed.path != _SSO_RELAY_PATH:
-            return cur
-        wait_fn(1.0)
-    raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-
-
 def _establish_cookies() -> list[dict[str, Any]]:
-    """Open the 수강신청 site's SSO login in a headless browser with the saved SSO cookies."""
-    from .adapters.browser import get_browser_adapter
-
-    state_fp = paths.browser_state_file()
-    if not state_fp.exists():
-        raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-    with paths.browser_operation_lock():
-        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
-        try:
-            if not browser.load_state(state_fp):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            browser.open_url(SSO_LOGIN_URL, wait_sec=3.0)
-            _wait_for_sugang(browser)
-            captured = auth.capture_browser_cookies(browser, label="sugang", site_name="수강신청 사이트")
-        finally:
-            browser.close()
-    cookies = [c for c in captured if _is_sugang_cookie(c)]
+    """A new course-registration session, handed over from the saved SSO login without a browser."""
+    cookies = [c for c in sso.enter(sso.SUGANG) if _is_sugang_cookie(c)]
     if not cookies:
-        raise auth.AuthRequiredError(RELOGIN_MESSAGE)
+        sso.lost(sso.SUGANG.name, "세션을 받지 못했어")
     return cookies
 
 
@@ -158,11 +111,13 @@ class SugangClient:
         establish: Callable[[], list[dict[str, Any]]] | None = None,
         transport: Callable[..., tuple[int, str, bytes, str]] | None = None,
     ) -> None:
+        self._login = sso.current()  # the login this action belongs to (shared within one command)
         self._establish = establish or _establish_cookies
         self._transport = transport
         self.jar = http.cookiejar.CookieJar()
         self._loaded = False
         self.opened_new_session = False
+        self._opened_from = ""
 
     # -- cookies -----------------------------------------------------------
     def _set_cookies(self, cookies: list[dict[str, Any]]) -> None:
@@ -184,44 +139,47 @@ class SugangClient:
         ]
 
     def _save(self) -> None:
-        try:
+        opened_from = self._opened_from
+
+        def write() -> None:
             paths.write_private_json(
                 state_file(),
-                {
-                    "sso_fingerprint": _sso_fingerprint(paths.browser_state_file()),
-                    "saved_at": int(time.time()),
-                    "cookies": self._cookies(),
-                },
+                {"sso_fingerprint": opened_from, "saved_at": int(time.time()), "cookies": self._cookies()},
             )
+
+        try:
+            sso.save_if_same(opened_from, write)  # not tied to a login saved while the site opened
         except Exception:
             pass
 
     def drop(self) -> None:
         self.jar.clear()
         self._loaded = False
-        try:
-            state_file().unlink()
-        except OSError:
-            pass
+        sso.drop_if_same(state_file(), self._login.fp)
 
     def _load_cached(self) -> bool:
         cache = paths.read_private_json(state_file())
         if not isinstance(cache, dict):
             return False
-        fp = _sso_fingerprint(paths.browser_state_file())
+        fp = self._login.hold()
         if not fp or cache.get("sso_fingerprint") != fp:
             return False
         cookies = [c for c in (cache.get("cookies") or []) if isinstance(c, dict) and _is_sugang_cookie(c)]
         if not cookies:
             return False
         self._set_cookies(cookies)
+        # cookies the site swaps during this run are saved back under the same login
+        self._opened_from = fp
         return True
 
     def ensure(self, *, fresh: bool = False) -> None:
         if self._loaded and not fresh:
             return
         if fresh or not self._load_cached():
-            self._set_cookies(self._establish() or [])
+            self._opened_from = self._login.hold()
+            with self._login.active():  # entered with this action's login, whatever was saved since
+                cookies = self._establish() or []
+            self._set_cookies(cookies)
             self.opened_new_session = True
             self._save()
         self._loaded = True
@@ -313,7 +271,7 @@ class SugangClient:
             return fn()
         except SessionExpired:
             self.drop()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(sso.SUGANG.name, "새로 들어가도 세션이 바로 끊겼어")
 
 
 def _image_ext(raw: bytes) -> str | None:
@@ -611,14 +569,14 @@ def sugang_act(
             data = _send(" ")
         except SessionExpired:
             c.drop()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(sso.SUGANG.name, "새로 들어가도 세션이 바로 끊겼어")
     result = _interpret(spec["style"], data)
     if result["status"] == "needs_retake_confirmation" and confirm_retake:
         try:
             data = _send("C")
         except SessionExpired:
             c.drop()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(sso.SUGANG.name, "새로 들어가도 세션이 바로 끊겼어")
         result = _interpret(spec["style"], data)
         result["retake_confirmed"] = True
     if result["status"] == "taken_over":

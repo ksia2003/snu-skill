@@ -69,7 +69,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="auth_status",
         summary="서울대 통합 로그인 상태 확인",
-        description="현재 저장된 서울대 통합 로그인(SNU SSO) 및 중앙도서관 세션의 유효 여부를 확인합니다.",
+        description="저장된 서울대 통합 로그인(SNU SSO)이 지금 살아 있는지 학교 로그인 서버에 직접 물어 확인합니다(`sso_state`: alive / signed_out / unknown). 마이스누·수강신청·비교과·경력개발센터·기숙사·시설 예약·도서관 좌석은 이 통합 로그인을 씁니다. 도서관(자체 24시간 출입증)과 eTL(토큰)은 따로 표시합니다. `authenticated`는 통합 로그인이 살아 있을 때만 true입니다.",
         schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _a: auth.auth_status(),
         read_only=True,
@@ -136,8 +136,8 @@ TOOLS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="auth_save",
-        summary="브라우저 로그인 세션 저장 및 검증",
-        description="열려 있는 브라우저에서 서울대 통합 로그인 완료 상태를 확인하고 서버 검증 후 세션을 저장합니다. `auth_mobile_login` 뒤에 부르면 휴대폰 승인을 최대 3분 기다립니다.",
+        summary="마친 로그인 확인·저장",
+        description="로그인 화면(휴대폰 승인 또는 로그인 창)에서 마친 서울대 통합 로그인을 학교 로그인 서버가 살아 있다고 확인하면 저장합니다. 이어서 도서관 출입증과 eTL을 열어 보고 결과를 `library`·`etl`로 알려 줍니다(실패해도 로그인은 저장된 채). `auth_mobile_login` 뒤에 부르면 휴대폰 승인을 최대 3분 기다립니다.",
         schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _a: auth.auth_save(),
         read_only=False,

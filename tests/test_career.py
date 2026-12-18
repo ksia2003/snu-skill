@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+import tempfile
 import unittest
 import urllib.error
 from unittest import mock
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
 from snu_core import auth, career as C, security
 
 SELF_NAME = "본인테스트"
@@ -703,20 +708,21 @@ class _Opener:
 
 
 class _Client(C.CareerClient):
-    def _load_cached(self):
-        return None
-
-    def _save_cache(self, cookies):
-        pass
-
-    def _drop_cache(self):
-        pass
+    pass
 
 
 GATE = "<script>location.href='/student/login/login?redirect_url=%2Fstudent%2Fmypage';</script>"
 
 
 class Transport(unittest.TestCase):
+    def setUp(self):
+        # a private data folder (no saved site session) and an SSO that says the login has ended
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for p in (mock.patch.dict(os.environ, {"SNU_DATA_DIR": tmp.name}), _sso_fakes.signed_out()):
+            p.start()
+            self.addCleanup(p.stop)
+
     def make(self, handler):
         logins = []
         opener = _Opener(handler)

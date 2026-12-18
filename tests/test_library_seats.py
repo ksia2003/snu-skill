@@ -5,10 +5,15 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import os
+import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
 from snu_core import auth, cli, library_seats as ls, mcp_server, registry, security
 
 NOW = dt.datetime(2099, 3, 2, 10, 5, tzinfo=ls.KST)  # a Monday morning
@@ -499,6 +504,14 @@ class MyBookingsAndActsTest(_Clock):
 
 
 class SessionTest(unittest.TestCase):
+    def setUp(self):
+        # a data folder of its own: nothing here reads or writes the student's real one
+        self._data = tempfile.TemporaryDirectory()
+        self.addCleanup(self._data.cleanup)
+        env = mock.patch.dict(os.environ, {"SNU_DATA_DIR": self._data.name})
+        env.start()
+        self.addCleanup(env.stop)
+
     class _Resp:
         def __init__(self, body, url):
             self.body, self.url = body, url
@@ -534,7 +547,7 @@ class SessionTest(unittest.TestCase):
 
         with mock.patch.object(ls.KrsvClient, "_load_cached", return_value=None), \
                 mock.patch.object(ls.KrsvClient, "_save_cache"), mock.patch.object(ls.KrsvClient, "_drop_cache"), \
-                mock.patch.object(ls.mysnu, "_sso_fingerprint", return_value="fp"):
+                mock.patch.object(ls.sso, "fingerprint", return_value="fp"), _sso_fakes.signed_out():
             count: list[int] = []
             ok = self._client([
                 urllib.error.HTTPError("u", 999, "x", {}, None),

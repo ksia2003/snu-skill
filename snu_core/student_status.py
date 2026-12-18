@@ -23,7 +23,7 @@ import base64
 import re
 from typing import Any
 
-from . import mysnu, security
+from . import mysnu, security, sso
 from . import shine_forms as sf
 
 _s, _int, _date, _strip_html = mysnu._s, mysnu._int, mysnu._date, mysnu._strip_html
@@ -245,13 +245,13 @@ def mysnu_status_changes(*, category: str = "all", client: Any = None) -> dict[s
         func, pgm, label = CATEGORIES[cat]
         try:
             windows += [_window_public(cat, r) for r in sf.open_windows(c, func, role, pgm)]
-        except mysnu.auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:  # noqa: BLE001 - one list failing shouldn't hide the others
             errors.append(f"{label} 신청 가능 목록: {str(e)[:120]}")
         try:
             hist += [_history_public(cat, r) for r in sf.history(c, func, role, pgm)]
-        except mysnu.auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:  # noqa: BLE001
             errors.append(f"{label} 신청 내역: {str(e)[:120]}")
@@ -319,7 +319,7 @@ def mysnu_major_programs(*, kind: str = "all", query: str = "", limit: int = 50,
         if quota:
             out["major_assign_quota"] = quota
             out["major_assign_term"] = _term_label(body["strSchyy"], body["strShtmFg"])
-    except mysnu.auth.AuthRequiredError:
+    except sso.SESSION_ERRORS:
         raise
     except Exception as e:  # noqa: BLE001
         out["major_assign_quota_error"] = str(e)[:120]
@@ -374,7 +374,7 @@ def _library_warning(c: Any, pgm: str, plan: _Plan) -> None:
         r = sf.first_row(c.call(U + "sreg/mast/findLibrryConnApi.action", {}, pgm), "BOOK_LOAD")
         if _s(r.get("bookLoanYn")) == "Y":
             plan.warnings.append("도서관에서 빌린 책이 있어. 반납해 달라는 안내가 나와(신청은 막지 않아).")
-    except mysnu.auth.AuthRequiredError:
+    except sso.SESSION_ERRORS:
         raise
     except Exception:
         pass
@@ -481,7 +481,7 @@ def _plan_leave(c: Any, u: dict[str, str], a: dict[str, Any], role: str, plan: _
     for code in ("A0002", "A0003", "A0005"):
         try:
             marks[code] = sf.schedule(c, pgm, strDetaBussCd=code, strSchaffScheFg="U000500003", strSchyy=schyy, strShtmFg=shtm, strDetaShtmFg=deta, strBdegrSystemFg=sys_fg).get("to_raw", "")
-        except mysnu.auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception:
             marks[code] = ""
@@ -1319,7 +1319,7 @@ def run_plan(
     if plan.verify:
         try:
             ok, detail = plan.verify(c)
-        except mysnu.auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:  # noqa: BLE001
             ok, detail = False, f"보낸 뒤 결과를 다시 읽지 못했어: {str(e)[:100]}"
@@ -1387,7 +1387,7 @@ def mysnu_status_apply(
     wins = []
     try:
         wins = _find_window(c, f, role)
-    except mysnu.auth.AuthRequiredError:
+    except sso.SESSION_ERRORS:
         raise
     except Exception:
         wins = []

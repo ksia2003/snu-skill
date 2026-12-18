@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import auth, clock, library, paths, security
+from . import clock, library, paths, security, sso
 from . import shine_forms as sf
 from .mysnu import _client, _date, _first, _int, _rows, _s
 
@@ -151,7 +151,7 @@ def _blockers(c: Any, ds: dict[str, Any]) -> list[str]:
     for path, blocked, what in checks:
         try:
             cnt = _int(_any_row(c.call(_SSFC + path, {"SNU": ds}, PGM_ISSUE)).get("cnt"))
-        except auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception:
             cnt = None
@@ -234,7 +234,7 @@ def cert_list(*, identity: int = 0, client: Any = None) -> dict[str, Any]:
                 cert["year_choices"] = _year_choices(c, ds, cert["code"])
             if cert["code"] == TAX_CERT:
                 cert["issue_window"] = _tax_period(c, ds)
-        except auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception:
             pass

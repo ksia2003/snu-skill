@@ -14,7 +14,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from snu_core import cli, etl_acts as ea, mcp_server, registry, security
+import os as _os
+import sys as _sys
+
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
+from snu_core import cli, etl_acts as ea, mcp_server, registry, security  # noqa: E402
 
 NOW = dt.datetime(2099, 3, 10, 12, 0, tzinfo=ea.etl.KST)
 CID = 9001
@@ -343,7 +348,7 @@ class InboxTest(_Base):
 
 class TransportTest(unittest.TestCase):
     def test_upload_refuses_non_https(self):
-        with self.assertRaises((security.SecurityPolicyError, security.InputValidationError, ValueError)):
+        with _sso_fakes.public_dns(), self.assertRaises((security.SecurityPolicyError, security.InputValidationError, ValueError)):
             ea.CanvasClient().upload("http://upload.example.invalid/x", {}, "file", "a.pdf", b"x", "application/pdf")
 
     def test_text_to_html(self):

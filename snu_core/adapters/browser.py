@@ -104,6 +104,9 @@ def _validate_nav_url(url: str) -> str:
     return security.validate_external_url(u)
 
 
+_LOAD_FAILED = "페이지를 불러오지 못했어(학교나 출판사 서버가 답하지 않았어). 로그인 문제는 아니니 잠시 뒤 다시 해 줘."
+
+
 def _preflight_validate_redirect_chain(url: str) -> None:
     """Pre-check URL and HTTP 30x redirects via DNS-pinned `build_safe_opener`."""
     if url == "about:blank":
@@ -999,6 +1002,10 @@ class LocalCDPBrowserAdapter:
                 blocked = self._blocked_ssrf_urls[-1]
                 self._cdp_call("Page.navigate", {"url": "about:blank"}, retryable=False)
                 raise security.SecurityPolicyError(f"내부망 또는 비허용 리디렉션이 차단됐어: {blocked}")
+            if cur.startswith("chrome-error://"):
+                # the browser's own error page: the page did not load (nothing was blocked)
+                self._cdp_call("Page.navigate", {"url": "about:blank"}, retryable=False)
+                raise RuntimeError(_LOAD_FAILED)
             try:
                 _validate_nav_url(cur)
             except Exception:
@@ -1058,7 +1065,6 @@ class LocalCDPBrowserAdapter:
         user_id: str = "",
         minutes: int = 15,
         wait_for_completion: bool = True,
-        verify_token_fn: Callable[[str], dict[str, Any] | None] | None = None,
         verify_browser_fn: Callable[[Any], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         safe_u = _validate_nav_url(login_url)
@@ -1078,46 +1084,36 @@ class LocalCDPBrowserAdapter:
                 "message": "로컬 브라우저 창을 열었어. 서울대 통합 로그인을 마친 뒤 \ue000auth_save\ue001\ue002(`snu auth save`)\ue003를 호출해 줘.",
             }
 
+        # Done when the window has left the SSO login screen for a school page and the SSO itself
+        # says the login is alive (`verify_browser_fn` checks and saves it; `references/login.md` §2).
         deadline = time.monotonic() + max(1, min(minutes, 30)) * 60
+        last_checked = ""
+        checked_at = 0.0
         while time.monotonic() < deadline:
             if self._proc is not None and self._proc.poll() is not None:
                 break
             try:
-                cur_url = self.get_url()
+                cur_url = self.get_url() or ""
                 parsed_cur = urllib.parse.urlparse(cur_url)
                 cur_host = (parsed_cur.hostname or "").lower()
-                if parsed_cur.scheme == "https" and cur_host == "snu-primo.hosted.exlibrisgroup.com":
-                    jwt_raw = self.eval_js('sessionStorage.getItem("primoExploreJwt")')
-                    if isinstance(jwt_raw, str) and "." in jwt_raw:
-                        val = json.loads(jwt_raw) if jwt_raw.startswith('"') else jwt_raw
-                        verified_payload: dict[str, Any] | None = None
-                        if verify_token_fn is not None:
-                            verified_payload = verify_token_fn(val)
-                        if verified_payload:
-                            if paths.commit_primo_session_pair(self, val):
-                                self.close_role_tab_and_maybe_browser()
-                                return {
-                                    "ok": True,
-                                    "mode": "local_window",
-                                    "authenticated": True,
-                                    "user_name": verified_payload.get("userName"),
-                                    "message": f"로그인 완료 및 서버 검증·세션 저장됨: {verified_payload.get('userName')}",
-                                }
-                elif (
-                    verify_browser_fn is not None
-                    and parsed_cur.scheme == "https"
-                    and cur_host == "myetl.snu.ac.kr"
-                    and not (parsed_cur.path or "").startswith("/login")
+                on_school_page = parsed_cur.scheme == "https" and (
+                    cur_host.endswith(".snu.ac.kr") or cur_host == "snu-primo.hosted.exlibrisgroup.com"
+                ) and cur_host != "nsso.snu.ac.kr"
+                # a page that stays put is asked again now and then: one check can fail on the network
+                if verify_browser_fn is not None and on_school_page and (
+                    cur_url != last_checked or time.monotonic() - checked_at >= 10.0
                 ):
-                    verified_etl = verify_browser_fn(self)
-                    if verified_etl:
+                    last_checked, checked_at = cur_url, time.monotonic()
+                    saved = verify_browser_fn(self)
+                    if saved:
                         self.close_role_tab_and_maybe_browser()
                         return {
                             "ok": True,
                             "mode": "local_window",
                             "authenticated": True,
-                            "user_name": verified_etl.get("userName"),
-                            "message": f"eTL 로그인 완료 및 서버 검증·세션 저장됨: {verified_etl.get('userName')}",
+                            "user_name": saved.get("user_name"),
+                            "message": "로그인을 확인하고 저장했어." + (f" ({saved.get('user_name')})" if saved.get("user_name") else ""),
+                            **{k: saved[k] for k in ("library", "etl") if k in saved},
                         }
             except security.SecurityPolicyError:
                 raise
@@ -1355,6 +1351,10 @@ class ServerBrowserAdapter:
             time.sleep(min(wait_sec, 15.0))
         cur = self.get_url()
         if cur and cur != "about:blank":
+            if cur.startswith("chrome-error://"):
+                # the browser's own error page: the page did not load (nothing was blocked)
+                self._run(["open", "--", "about:blank"], timeout=15)
+                raise RuntimeError(_LOAD_FAILED)
             try:
                 _validate_nav_url(cur)
             except Exception:
@@ -1391,7 +1391,6 @@ class ServerBrowserAdapter:
         user_id: str = "",
         minutes: int = 15,
         wait_for_completion: bool = False,
-        verify_token_fn: Callable[[str], dict[str, Any] | None] | None = None,
         verify_browser_fn: Callable[[Any], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         safe_u = _validate_nav_url(login_url)

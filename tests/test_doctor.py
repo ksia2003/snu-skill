@@ -18,16 +18,28 @@ class DoctorTest(unittest.TestCase):
         def broken(_a):
             raise RuntimeError("학교 응답 형식이 바뀌었어")
 
+        from snu_core import sso
+
         def login(_a):
-            raise auth.AuthRequiredError("로그인 필요")
+            raise sso.SignedOut("로그인 필요")
+
+        def token(_a):
+            raise auth.AuthRequiredError("eTL 토큰을 다시 발급해 줘")
+
+        def refused(_a):
+            raise sso.SiteRefused("경력개발센터", "세션을 받지 못했어")
 
         handlers = {c[0]: (lambda _a: {"ok": True}) for c in doctor.CHECKS}
-        handlers.update(sugang_search=broken, mysnu_record=login)
+        handlers.update(sugang_search=broken, mysnu_record=login, etl_courses=token, career_my=refused)
         r = doctor.run(handlers=handlers)
         by = {c["tool"]: c for c in r["checks"]}
         self.assertEqual(by["sugang_search"]["status"], "broken")
         self.assertEqual(by["sugang_search"]["use_instead"], "snu web open https://sugang.snu.ac.kr/")
         self.assertEqual(by["mysnu_record"]["status"], "login_needed")
+        # only an ended SSO login is "login needed"; a token problem or a site refusing is not
+        self.assertEqual(by["etl_courses"]["status"], "auth_problem")
+        self.assertEqual(by["career_my"]["status"], "retry")
+        self.assertEqual((r["counts"]["login_needed"], r["counts"]["auth_problem"], r["counts"]["retry"]), (1, 1, 1))
         self.assertEqual(r["counts"]["broken"], 1)
         self.assertFalse(r["ok"])
         self.assertIn("snu auth login --mobile", r["login"])

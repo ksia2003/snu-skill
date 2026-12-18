@@ -35,7 +35,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import auth, clock, etl, paths, security
+from . import auth, clock, etl, paths, security, sso
 
 MYETL_HOST = etl.MYETL_HOST
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -101,16 +101,28 @@ def _csrf_from_opener(opener: Any) -> str:
 
 
 class CanvasClient:
-    """Reads and writes `myetl.snu.ac.kr` Canvas API with the stored token or SSO cookies."""
+    """Reads and writes `myetl.snu.ac.kr` Canvas API with the stored token or SSO cookies.
+
+    One client is one action: every read, upload and write it makes is under the same login (or
+    token), so a check and the write it leads to can't be split between two students."""
+
+    def __init__(self) -> None:
+        self._login = sso.current()
 
     def get(self, path: str) -> Any:
-        return etl._myetl_get_json(path)
+        with self._login.active():
+            return etl._myetl_get_json(path)
 
     def list(self, path: str, *, max_items: int = 100) -> list[dict[str, Any]]:
-        return etl._myetl_paginated_list(path, max_items=max_items)
+        with self._login.active():
+            return etl._myetl_paginated_list(path, max_items=max_items)
+
+    def send(self, method: str, path: str, *, fields: list[tuple[str, str]] | None = None, json_body: Any = None) -> Any:
+        with self._login.active():
+            return self._send(method, path, fields=fields, json_body=json_body)
 
     # -- writes ------------------------------------------------------------
-    def send(self, method: str, path: str, *, fields: list[tuple[str, str]] | None = None, json_body: Any = None) -> Any:
+    def _send(self, method: str, path: str, *, fields: list[tuple[str, str]] | None = None, json_body: Any = None) -> Any:
         url = path if path.startswith("https://") else f"{MYETL_HOST}/{path.lstrip('/')}"
         etl._assert_myetl_https_url(url)
         if json_body is not None:
@@ -122,6 +134,7 @@ class CanvasClient:
         headers = {"User-Agent": _UA, "Accept": "application/json", "Content-Type": ctype}
 
         tok, tok_src = auth.get_configured_etl_token()
+        self._login.hold_value("etl_credential", auth.etl_credential_id(tok))
         if tok:
             req = urllib.request.Request(url, data=data, method=method, headers={**headers, "Authorization": f"Bearer {tok}"})
             try:
@@ -134,8 +147,10 @@ class CanvasClient:
                     raise auth.AuthRequiredError("eTL(Canvas) 액세스 토큰 인증에 실패했어. 토큰을 다시 발급해 갱신해 줘.") from e
                 raise CanvasActError(e.code, _canvas_detail(body)) from e
 
+        # every write of the action, and one sent again after a renewal, goes only under its login
+        opened_from = self._login.hold()
         for attempt in range(2):
-            opener = auth.build_cookie_opener_from_state(require_https=True)
+            opener, _fp = auth.etl_cookie_opener(opened_from)
             csrf = _csrf_from_opener(opener)
             need_refresh = not csrf
             if csrf:
@@ -161,16 +176,17 @@ class CanvasClient:
                     else:
                         raise CanvasActError(e.code, _canvas_detail(body)) from e
             if need_refresh and attempt == 0:
-                auth.refresh_etl_session()
+                auth.refresh_etl_session(opened_from=opened_from)
                 continue
-            raise auth.AuthRequiredError(
-                "서울대 eTL 로그인이 필요해. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 "
-                "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
-            )
-        raise auth.AuthRequiredError("서울대 eTL 인증 세션을 확인하지 못했어.")
+            sso.lost("eTL", "새로 들어가도 eTL이 세션을 받아 주지 않았어")
+        sso.lost("eTL", "eTL 세션을 확인하지 못했어")
 
     def upload(self, upload_url: str, params: dict[str, Any], file_param: str, filename: str, data: bytes, content_type: str) -> dict[str, Any]:
         """Step 2+3 of Canvas file upload: POST the bytes to `upload_url`, then confirm on eTL."""
+        with self._login.active():
+            return self._upload(upload_url, params, file_param, filename, data, content_type)
+
+    def _upload(self, upload_url: str, params: dict[str, Any], file_param: str, filename: str, data: bytes, content_type: str) -> dict[str, Any]:
         security.validate_external_url(upload_url)
         if urllib.parse.urlparse(upload_url).scheme.lower() != "https":
             raise security.SecurityPolicyError("eTL 업로드 주소가 https가 아니어서 보내지 않았어.")
@@ -407,6 +423,8 @@ def etl_assignment(course: str, assignment: str, *, client: Any = None) -> dict[
             f"api/v1/courses/{cid}/assignments/{a['id']}/submissions/self"
             "?include[]=submission_history&include[]=submission_comments&include[]=rubric_assessment"
         )
+    except sso.SESSION_ERRORS:
+        raise
     except Exception:
         s = None
     if isinstance(s, dict):
@@ -890,6 +908,8 @@ def _quiz_list(c: Any, cid: Any) -> tuple[list[dict[str, Any]], str]:
                 q = c.get(f"api/v1/courses/{cid}/quizzes/{a['quiz_id']}")
                 if isinstance(q, dict):
                     qs.append(q)
+            except sso.SESSION_ERRORS:
+                raise
             except Exception:
                 continue
     return qs, "" if qs else "이 과목은 eTL 기본 퀴즈를 쓰지 않아 (퀴즈 메뉴가 꺼져 있고 과제 목록에도 퀴즈가 없어)."

@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import auth, mysnu, security
+from . import mysnu, security, sso
 
 PGM_LECTURE_EVAL = "S030301"
 PGM_TA_EVAL = "S030321"
@@ -119,7 +119,7 @@ def _rounds(c: Any, t: dict[str, Any]) -> list[dict[str, Any]]:
             ),
             "GRD_COUR504",
         )
-    except auth.AuthRequiredError:
+    except sso.SESSION_ERRORS:
         raise
     except Exception:
         rows = []

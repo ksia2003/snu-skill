@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from snu_core import auth, paths, security
+from snu_core import auth, paths, security, sso
 
 LOGIN_PAGE = "https://nsso.snu.ac.kr/sso/usr/snu/mfa/login/view"
 
@@ -51,7 +51,6 @@ class _Tmp(unittest.TestCase):
         st = contextlib.ExitStack()
         st.enter_context(mock.patch.object(paths, "get_data_dir", return_value=self.dir))
         st.enter_context(mock.patch.object(paths, "browser_operation_lock", contextlib.nullcontext))
-        # these tests drive the browser path; the browserless library renewal has its own tests
         st.enter_context(mock.patch.object(auth, "_primo_jwt_over_http", return_value=None))
         self.addCleanup(st.close)
 
@@ -140,7 +139,7 @@ class ApprovalWaitTest(unittest.TestCase):
 class SaveAfterMobileTest(_Tmp):
     def _save(self, wait_effect):
         b = FakeBrowser([LOGIN_PAGE])
-        b.close_role_tab_and_maybe_browser = lambda: None
+        b.close_role_tab_and_maybe_browser = lambda: order.append("close tab")
         order = []
 
         def wait(*_a, **_k):
@@ -150,9 +149,8 @@ class SaveAfterMobileTest(_Tmp):
 
         with mock.patch.object(auth, "get_browser_adapter", return_value=b), \
                 mock.patch.object(auth, "_wait_mobile_approval", side_effect=wait), \
-                mock.patch.object(auth, "_extract_jwt_from_adapter", side_effect=lambda _b: order.append("save") or None), \
-                mock.patch.object(auth, "_verify_and_persist_browser_etl_session", return_value={"userName": "n"}), \
-                mock.patch.object(auth, "refresh_user_jwt", side_effect=RuntimeError("no primo")):
+                mock.patch.object(auth, "_login_state_from_browser", side_effect=lambda _b: order.append("save") or {"cookies": [1]}), \
+                mock.patch.object(auth, "commit_login", return_value={"ok": True}):
             return order, auth.auth_save()
 
     def _pending(self, until):
@@ -164,14 +162,14 @@ class SaveAfterMobileTest(_Tmp):
     def test_save_waits_for_approval_then_clears_pending_keeps_id(self):
         self._pending(4_000_000_000)
         order, r = self._save(None)
-        self.assertEqual(order, ["wait", "save"])
+        self.assertEqual(order, ["wait", "save", "close tab"])
         self.assertTrue(r["ok"])
         self.assertEqual(self._state(), {"login_id": "student01"})
 
     def test_expired_request_is_not_waited_for(self):
         self._pending(1)
         order, _r = self._save(None)
-        self.assertEqual(order, ["save"])
+        self.assertEqual(order, ["save", "close tab"])
         self.assertEqual(self._state(), {"login_id": "student01"})
 
     def test_refused_request_clears_pending(self):
@@ -186,22 +184,71 @@ class SaveAfterMobileTest(_Tmp):
             self._save(RuntimeError("browser busy"))
         self.assertEqual(self._state()["pending_until"], 4_000_000_000)
 
+    def test_browser_that_hands_nothing_over_is_not_a_lost_login(self):
+        b = FakeBrowser([LOGIN_PAGE])
+        with mock.patch.object(auth, "get_browser_adapter", return_value=b), \
+                mock.patch.object(auth, "_login_state_from_browser", return_value=None), \
+                self.assertRaises(auth.BrowserUnavailableError):
+            auth.auth_save()
+
+
+NEW_LOGIN = {"cookies": [
+    {"name": "JSESSIONID", "value": "new", "domain": "nsso.snu.ac.kr", "path": "/"},
+    {"name": "pni_token", "value": "new", "domain": ".snu.ac.kr", "path": "/"},
+]}
+OLD_LOGIN = {"cookies": [{"name": "pni_token", "value": "old", "domain": ".snu.ac.kr", "path": "/"}]}
+
+
+class CommitLoginTest(_Tmp):
+    """A finished login is kept only when the SSO itself says it is alive (`references/login.md` §2)."""
+
+    def setUp(self):
+        super().setUp()
+        paths.write_private_json(paths.browser_state_file(), OLD_LOGIN)
+        paths.write_private_json(paths.auth_file(), {"jwt": "old student pass"})
+
+    def _commit(self, said, library=RuntimeError("PDS busy"), etl=RuntimeError("eTL busy")):
+        with mock.patch.object(sso, "probe", return_value=(said, "test")) as probe, \
+                mock.patch.object(auth, "refresh_user_jwt", side_effect=library), \
+                mock.patch.object(auth, "refresh_etl_session", side_effect=etl):
+            try:
+                return auth.commit_login(NEW_LOGIN)
+            finally:
+                # only the SSO cookies of the new login are shown to the SSO
+                self.assertEqual({c["name"] for c in probe.call_args.args[0]}, {"JSESSIONID", "pni_token"})
+
+    def test_alive_login_is_kept_even_when_library_and_etl_wait(self):
+        r = self._commit(sso.ALIVE)
+        self.assertTrue(r["ok"])
+        self.assertEqual(paths.read_private_json(paths.browser_state_file())["cookies"], NEW_LOGIN["cookies"])
+        self.assertIsNone(paths.read_private_json(paths.auth_file()))  # the old student's pass is gone
+        self.assertIn("못 받았어", r["library"])
+        self.assertIn("못 열었어", r["etl"])
+
+    def test_library_and_etl_reported_when_they_open(self):
+        with mock.patch.object(auth, "decode_jwt_payload", return_value={"userName": "학생"}):
+            r = self._commit(sso.ALIVE, library=None, etl=None)
+        self.assertEqual((r["library"], r["etl"]), ("ok", "ok"))
+
+    def test_unfinished_login_is_not_saved(self):
+        with self.assertRaises(sso.SignedOut) as ctx:
+            self._commit(sso.SIGNED_OUT)
+        self.assertIn("snu auth save", str(ctx.exception))
+        self.assertEqual(paths.read_private_json(paths.browser_state_file()), OLD_LOGIN)
+
+    def test_unknown_answer_keeps_everything_for_a_retry(self):
+        with self.assertRaises(sso.CheckFailed):
+            self._commit(sso.UNKNOWN)
+        self.assertEqual(paths.read_private_json(paths.browser_state_file()), OLD_LOGIN)
+        self.assertNotIsInstance(sso.CheckFailed("x"), auth.AuthRequiredError)
+
 
 class ExpiredLoginHintTest(_Tmp):
     """A lost SSO login must point at the phone-approval login, not the old browser login."""
 
     def test_library_refresh_points_to_mobile_login(self):
         paths.write_private_json(paths.browser_state_file(), {"cookies": []})
-
-        class Expired(FakeBrowser):
-            def load_state(self, _p):
-                return True
-
-            def close(self):
-                self.closed = True
-
-        browser = Expired(["https://nsso.snu.ac.kr/sso/usr/snu/mfa/login/view"])
-        with mock.patch.object(auth, "get_browser_adapter", return_value=browser):
+        with mock.patch.object(auth, "get_browser_adapter", side_effect=AssertionError("no browser")):
             with self.assertRaises(auth.AuthRequiredError) as ctx:
                 auth.refresh_user_jwt()
         msg = str(ctx.exception)

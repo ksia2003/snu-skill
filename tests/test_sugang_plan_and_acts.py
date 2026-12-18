@@ -12,7 +12,9 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from snu_core import auth, cli, mcp_server, paths, registry, security, sugang, sugang_account, sugang_plan
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
+from snu_core import auth, cli, mcp_server, paths, registry, security, sso, sugang, sugang_account, sugang_plan
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
 
@@ -67,6 +69,9 @@ class PlanTest(unittest.TestCase):
         p = mock.patch.object(sugang, "sugang_search", side_effect=fake_search)
         p.start()
         self.addCleanup(p.stop)
+        guard = _sso_fakes.no_network_probe()
+        guard.start()
+        self.addCleanup(guard.stop)
 
     def test_plan_credits_clash_full_and_unresolved(self):
         r = sugang_plan.sugang_plan(
@@ -248,6 +253,9 @@ class _TmpData(unittest.TestCase):
         p = mock.patch.object(sugang, "sugang_search", side_effect=fake_search)
         p.start()
         self.addCleanup(p.stop)
+        guard = _sso_fakes.no_network_probe()
+        guard.start()
+        self.addCleanup(guard.stop)
 
     def tearDown(self):
         if self._old is None:
@@ -347,9 +355,9 @@ class ActTest(_TmpData):
 
     def test_expired_session_twice_needs_login(self):
         c = FakeClient(answers=[sugang_account.SessionExpired(), sugang_account.SessionExpired()])
-        with self.assertRaises(auth.AuthRequiredError) as cm:
+        with _sso_fakes.signed_out(), self.assertRaises(auth.AuthRequiredError) as cm:
             sugang_account.sugang_act("cart_add", "X100.001(001)", execute=True, client=c)
-        self.assertIn("로그인이 필요해", str(cm.exception))
+        self.assertIn("통합 로그인이 끊겼어", str(cm.exception))
 
 
 class MyListTest(_TmpData):
@@ -456,16 +464,17 @@ class ClientTest(_TmpData):
         c3.call(lambda: c3.json("/sugang/ca/ca501ajax.action", {"workType": "V"}))
         self.assertEqual(len(established), 3)
 
-    def test_logged_out_twice_asks_for_login_and_image_check(self):
+    def test_logged_out_twice_is_judged_by_the_sso_and_image_check(self):
         redirect = (302, "", b"", "")
-        c = sugang_account.SugangClient(establish=lambda: [{"domain": "sugang.snu.ac.kr", "name": "J", "value": "1"}],
-                                        transport=self._transport([redirect, redirect], []))
-        with self.assertRaises(auth.AuthRequiredError):
-            c.call(lambda: c.page("/sugang/cc/cc210.action"))
+        for fake, err in ((_sso_fakes.signed_out, sso.SignedOut), (_sso_fakes.alive, sso.SiteRefused)):
+            c = sugang_account.SugangClient(establish=lambda: [{"domain": "sugang.snu.ac.kr", "name": "J", "value": "1"}],
+                                            transport=self._transport([redirect, redirect], []))
+            with self.subTest(err=err.__name__), fake(), self.assertRaises(err):
+                c.call(lambda: c.page("/sugang/cc/cc210.action"))
         html_not_image = (200, "text/html", b"<html>login</html>", "https://sugang.snu.ac.kr/sugang/ca/number.action")
         c = sugang_account.SugangClient(establish=lambda: [{"domain": "sugang.snu.ac.kr", "name": "J", "value": "1"}],
                                         transport=self._transport([html_not_image, html_not_image], []))
-        with self.assertRaises(auth.AuthRequiredError):
+        with _sso_fakes.signed_out(), self.assertRaises(sso.SignedOut):
             c.call(c.image)
 
     def test_missing_sso_state(self):
@@ -473,35 +482,6 @@ class ClientTest(_TmpData):
         with self.assertRaises(auth.AuthRequiredError):
             sugang_account._establish_cookies()
 
-    def test_wait_for_sugang_detects_login_prompt(self):
-        class Browser:
-            def __init__(self, urls):
-                self.urls = list(urls)
-
-            def get_url(self):
-                return self.urls.pop(0) if len(self.urls) > 1 else self.urls[0]
-
-            def wait(self, _s):
-                pass
-
-        with mock.patch.object(auth, "_is_interactive_nsso_login_page", return_value=True):
-            with self.assertRaises(auth.AuthRequiredError):
-                sugang_account._wait_for_sugang(Browser(["https://nsso.snu.ac.kr/sso/login"]))
-        with mock.patch.object(auth, "_is_interactive_nsso_login_page", return_value=False):
-            url = sugang_account._wait_for_sugang(
-                Browser(["https://sugang.snu.ac.kr/SSOService.do", "https://nsso.snu.ac.kr/sso/usr/login/link",
-                         "https://sugang.snu.ac.kr/sugang/co/co010.action"])
-            )
-            self.assertEqual(url, "https://sugang.snu.ac.kr/sugang/co/co010.action")
-            # The relay finished while the page was opening (seen live): already back on the site.
-            self.assertEqual(
-                sugang_account._wait_for_sugang(Browser(["https://sugang.snu.ac.kr/sugang/co/co010.action"]), ticks=3),
-                "https://sugang.snu.ac.kr/sugang/co/co010.action",
-            )
-            # Still on the site's own relay page: not logged in yet.
-            with self.assertRaises(auth.AuthRequiredError):
-                sugang_account._wait_for_sugang(Browser(["https://sugang.snu.ac.kr/SSOService.do"]), ticks=3)
-        self.assertEqual(sugang_account.SSO_LOGIN_URL, "https://sugang.snu.ac.kr/SSOService.do")
 
 
 class ToolsTest(unittest.TestCase):

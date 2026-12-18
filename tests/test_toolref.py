@@ -247,7 +247,9 @@ class FrontEndTest(unittest.TestCase):
         parser = mock.Mock()
         parser.parse_args.return_value = args
         with mock.patch.object(cli, "build_parser", return_value=parser), contextlib.redirect_stderr(err):
-            self.assertEqual(cli.main([]), 3)
+            # the sports site's own login, not the SSO: an auth problem, not "[재로그인 필요]"
+            self.assertEqual(cli.main([]), 1)
+        self.assertIn("[인증 문제]", err.getvalue())
         self.assertIn("`snu sports login`부터", err.getvalue())
         self.assertNotRegex(err.getvalue(), "[\ue000-\ue003]")
 

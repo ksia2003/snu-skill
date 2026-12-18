@@ -9,7 +9,8 @@
    python3 scripts/snu auth login --mobile --id <통합아이디>   # 휴대폰 Smart Login 앱에 승인 요청, 번호를 학생에게 전달
    python3 scripts/snu auth save                              # 승인을 기다렸다가 저장
    ```
-   - 로컬 브라우저 창으로 직접 로그인하려면 `python3 scripts/snu auth login --url https://myetl.snu.ac.kr`.
+   - 휴대폰 승인 대신 로그인 창(QR·패스키·아이디)으로 하려면 `python3 scripts/snu auth login`.
+   - eTL은 저장된 통합 로그인을 브라우저 없이 넘겨받아 세션을 연다(4초쯤, `references/login.md` 3장). 세션이 끝나면 한 번 다시 열고, 그래도 안 되면 통합 로그인 서버에 물어 끊겼으면 `[재로그인 필요]`, 살아 있으면 `[사이트 문제]`로 끝난다.
    - 한 번 로그인해 두면 저장된 서울대 통합 로그인(SSO) 쿠키로 도서관(`snu library`)과 강의 사이트(`snu etl`) 세션을 함께 사용한다.
 2. **eTL(Canvas) 개인 액세스 토큰 등록 (2단계 인증 만료 없이 상시 자동 조회 추천)**
    - 웹 브라우저에서 `https://myetl.snu.ac.kr` 접속 → 좌측 메뉴 **계정(Account) → 설정(Settings) → 승인된 통합 서비스 → + 새 액세스 토큰** 발급

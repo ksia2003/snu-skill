@@ -11,6 +11,8 @@ import contextlib
 import http.cookiejar
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -18,6 +20,8 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
 from snu_core import auth, library_seats as ls, paths, security
 
 B = "https://k-rsv.snu.ac.kr/NEW_SNU_BOOKING"
@@ -86,58 +90,60 @@ class SeatHttpTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.state_fp = Path(self._tmp.name) / "browser_state.json"
         self.state_fp.write_text(json.dumps(SSO_STATE), encoding="utf-8")
-        p = mock.patch.object(paths, "browser_state_file", return_value=self.state_fp)
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (
+            mock.patch.dict(os.environ, {"SNU_DATA_DIR": self._tmp.name}),
+            mock.patch.object(paths, "browser_state_file", return_value=self.state_fp),
+            mock.patch("snu_core.adapters.browser.get_browser_adapter", side_effect=AssertionError("a browser was opened")),
+            _sso_fakes.no_network_probe(),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
 
     def _run(self, site):
         with mock.patch.object(security, "build_safe_opener", side_effect=site.build):
-            return ls._establish_cookies_http()
+            return ls._establish_cookies()
 
     def test_signed_in_entry_opens_the_site(self):
         site = _Site()
         cookies = self._run(site)
         self.assertEqual([(c["name"], c["value"]) for c in cookies], [("JSESSIONID", "seat")])
         self.assertTrue(all(c["domain"] == "k-rsv.snu.ac.kr" for c in cookies))
-        self.assertEqual(site.allowed, {"k-rsv.snu.ac.kr"})
+        self.assertEqual(site.allowed, {"k-rsv.snu.ac.kr", "nsso.snu.ac.kr"})
         self.assertNotIn("PHPSESSID", site.sent_cookies)  # only the SSO cookies go out
         self.assertFalse(any("SSOService.do" in u for u in site.urls))  # never the plain-http relay form
 
-    def test_signed_out_entry_is_a_lost_login(self):
-        with self.assertRaises(auth.AuthRequiredError) as ctx:
+    def test_entry_saying_signed_out_is_decided_by_the_sso(self):
+        with _sso_fakes.signed_out(), self.assertRaises(auth.AuthRequiredError):
             self._run(_Site(is_login="false"))
-        self.assertNotIsInstance(ctx.exception, auth.BrowserUnavailableError)
+        with _sso_fakes.alive(), self.assertRaises(ls.sso.SiteRefused):
+            self._run(_Site(is_login="false"))
 
-    def test_changed_entry_page_falls_back(self):
-        self.assertIsNone(self._run(_Site(entry_body="<html>점검 중</html>")))
+    def test_changed_entry_page_is_a_site_problem_when_the_login_is_alive(self):
+        with _sso_fakes.alive(), self.assertRaises(ls.sso.SiteRefused):
+            self._run(_Site(entry_body="<html>점검 중</html>"))
 
-    def test_bounced_to_a_login_page_falls_back(self):
-        self.assertIsNone(self._run(_Site(floor_url=f"{B}/pc/login/loginForm")))
+    def test_bounced_to_a_login_page_is_decided_by_the_sso(self):
+        with _sso_fakes.alive(), self.assertRaises(ls.sso.SiteRefused):
+            self._run(_Site(floor_url=f"{B}/pc/login/loginForm"))
+        with _sso_fakes.signed_out(), self.assertRaises(auth.AuthRequiredError):
+            self._run(_Site(floor_url=f"{B}/pc/login/loginForm"))
 
-    def test_network_error_falls_back(self):
-        site = _Site()
-
+    def test_network_error_is_not_a_login_problem(self):
         def down(*a, **k):
             raise urllib.error.URLError("down")
 
         with mock.patch.object(security, "build_safe_opener", return_value=mock.Mock(open=down)):
-            self.assertIsNone(ls._establish_cookies_http())
+            with self.assertRaises(RuntimeError) as ctx:
+                ls._establish_cookies()
+        self.assertNotIsInstance(ctx.exception, auth.AuthRequiredError)
+        self.assertIn("연결하지 못해서", str(ctx.exception))
 
-    def test_no_saved_sso_cookies_falls_back_without_a_request(self):
+    def test_no_saved_sso_cookies_is_a_new_login_without_a_request(self):
         self.state_fp.write_text(json.dumps({"cookies": [], "origins": []}), encoding="utf-8")
         site = _Site()
-        self.assertIsNone(self._run(site))
+        with self.assertRaises(auth.AuthRequiredError):
+            self._run(site)
         self.assertEqual(site.urls, [])
-
-    def test_establish_prefers_http(self):
-        got = [{"name": "JSESSIONID", "value": "seat", "domain": "k-rsv.snu.ac.kr", "path": "/"}]
-        with mock.patch.object(ls, "_establish_cookies_http", return_value=got), \
-                mock.patch("snu_core.adapters.browser.get_browser_adapter", side_effect=AssertionError("browser opened")):
-            self.assertEqual(ls._establish_cookies(), got)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class _SlowClient:
@@ -230,7 +236,7 @@ class _IsolatedData(unittest.TestCase):
 class ReopenOnceTest(_IsolatedData):
     def _client(self, establish, send):
         c = ls.KrsvClient(establish=establish, opener_factory=lambda cookies: cookies[0]["value"])
-        c._load_cached = lambda: None
+        c._load_cached = lambda *_a: None
         c._send = send
         return c
 
@@ -336,7 +342,7 @@ class LaterReadTriesAgainTest(_IsolatedData):
             return [{"name": "JSESSIONID", "value": "ok", "domain": "k-rsv.snu.ac.kr", "path": "/"}]
 
         c = ls.KrsvClient(establish=establish, opener_factory=lambda cookies: cookies[0]["value"])
-        c._load_cached = lambda: None
+        c._load_cached = lambda *_a: None
         with self.assertRaises(RuntimeError):
             c._get_opener(fresh=False)
         self.assertEqual(c._get_opener(fresh=False), "ok")
@@ -359,6 +365,7 @@ class CacheIdentityTest(_IsolatedData):
             return [{"name": "JSESSIONID", "value": "seat", "domain": "k-rsv.snu.ac.kr", "path": "/"}]
 
         c = ls.KrsvClient(establish=establish, opener_factory=lambda cookies: object())
+        # the session belongs to the login it was opened from: not saved under the new one
         c._get_opener(fresh=True)
         self.assertFalse((self.dir / "library_seat_state.json").exists())
 

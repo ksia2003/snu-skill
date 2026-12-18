@@ -13,7 +13,10 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from snu_core import auth, cli, mcp_server, mysnu, paths, registry, security
+from snu_core import auth, cli, mcp_server, mysnu, paths, registry, security, sso
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
 
 G = "/uni/uni/scor/mrtr/"
 GS = "/uni/uni/grdt/gsim/"
@@ -262,6 +265,9 @@ class SessionTest(unittest.TestCase):
         self._old = os.environ.get("SNU_DATA_DIR")
         os.environ["SNU_DATA_DIR"] = self._tmp.name
         self._write_sso("first")
+        guard = _sso_fakes.no_network_probe()
+        guard.start()
+        self.addCleanup(guard.stop)
 
     def tearDown(self):
         if self._old is None:
@@ -320,11 +326,12 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(c.call("/p.action", {}, "S"), {"ok": True})
         self.assertEqual(len(established), 2)
 
-    def test_login_page_twice_needs_relogin(self):
-        c = self._client([_Opener(["<html>login</html>"]), _Opener(["<html>login</html>"])], [])
-        with self.assertRaises(auth.AuthRequiredError):
-            c.call("/p.action", {}, "S")
-        self.assertFalse(paths.mysnu_state_file().exists())
+    def test_login_page_twice_is_judged_by_the_sso(self):
+        for fake, err in ((_sso_fakes.signed_out, sso.SignedOut), (_sso_fakes.alive, sso.SiteRefused)):
+            c = self._client([_Opener(["<html>login</html>"]), _Opener(["<html>login</html>"])], [])
+            with self.subTest(err=err.__name__), fake(), self.assertRaises(err):
+                c.call("/p.action", {}, "S")
+            self.assertFalse(paths.mysnu_state_file().exists())
 
     def test_other_exception_is_an_error_not_relogin(self):
         c = self._client([_Opener(['{"exception": "파라미터 오류"}'])], [])
@@ -337,31 +344,8 @@ class SessionTest(unittest.TestCase):
                 return _Resp('{"a": 1}', url="https://nsso.snu.ac.kr/sso/usr/login/view")
 
         c = self._client([Op([]), Op([])], [])
-        with self.assertRaises(auth.AuthRequiredError):
+        with _sso_fakes.signed_out(), self.assertRaises(sso.SignedOut):
             c.call("/p.action", {}, "S")
-
-    def test_wait_until_detects_login_prompt(self):
-        class Browser:
-            def __init__(self, url):
-                self.url = url
-
-            def get_url(self):
-                return self.url
-
-            def wait(self, s):
-                pass
-
-            def eval_js(self, js):
-                return True
-
-        with self.assertRaises(auth.AuthRequiredError):
-            mysnu._wait_until(Browser("https://my.snu.ac.kr/login.jsp"), lambda h, p: False)
-        with self.assertRaises(auth.AuthRequiredError):
-            mysnu._wait_until(Browser("https://nsso.snu.ac.kr/sso/usr/login/view"), lambda h, p: False)
-        self.assertEqual(
-            mysnu._wait_until(Browser("https://my.snu.ac.kr/p/ST/"), lambda h, p: p.startswith("/p/")),
-            "https://my.snu.ac.kr/p/ST/",
-        )
 
     def test_missing_sso_state_asks_for_login(self):
         paths.browser_state_file().unlink()
@@ -413,9 +397,11 @@ class ToolsAndCliTest(unittest.TestCase):
     def test_relogin_message_through_mcp(self):
         class Expired:
             def call(self, *a):
-                raise auth.AuthRequiredError("다시 로그인해 줘")
+                raise sso.SignedOut("다시 로그인해 줘")
 
-        with mock.patch.object(mysnu, "ShineClient", return_value=Expired()):
+        signed_out = {"state": "signed_out", "reason": "", "checked_at": 0}
+        with mock.patch.object(mysnu, "ShineClient", return_value=Expired()), \
+                mock.patch("snu_core.sso.check", return_value=signed_out):
             resp = mcp_server.handle_jsonrpc_message(
                 {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mysnu_graduation", "arguments": {}}},
                 access_mode="full",

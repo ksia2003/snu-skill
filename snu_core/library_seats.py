@@ -22,8 +22,8 @@ study-room form are sent back to the site as-is when booking, never printed.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import contextvars
 import datetime as dt
-import http.client
 import html as html_lib
 import itertools
 import json
@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from . import auth, clock, mysnu, paths, security
+from . import auth, clock, paths, security, sso
 
 KST = clock.KST
 
@@ -47,10 +47,7 @@ FACILITY_URL = "https://lib.snu.ac.kr/using/facility/"
 _SESSION_HOST = "k-rsv.snu.ac.kr"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
-RELOGIN_MESSAGE = (
-    "서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 도서관 좌석 예약 사이트를 열지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
-)
+RELOGIN_MESSAGE = sso.RELOGIN_MESSAGE
 
 # libno -> (name, floor codes). Floor code = libno*10 + floor number (관정관 12 = 2층, 본관 27 = 1층).
 LIBRARIES: dict[int, dict[str, Any]] = {
@@ -85,111 +82,38 @@ def _is_session_cookie(c: dict[str, Any]) -> bool:
     return host == _SESSION_HOST
 
 
-def _wait_for_site(browser: Any, *, ticks: int = 25) -> str:
-    wait_fn = getattr(browser, "wait", time.sleep)
-    nsso_ticks = 0
-    for _ in range(ticks):
-        cur = browser.get_url() or ""
-        p = urllib.parse.urlparse(cur)
-        host = (p.hostname or "").lower()
-        path = p.path or ""
-        if host == "nsso.snu.ac.kr" or host.endswith(".nsso.snu.ac.kr"):
-            nsso_ticks += 1
-            if auth._is_interactive_nsso_login_page(browser, cur, nsso_ticks=nsso_ticks):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            wait_fn(1.0)
-            continue
-        nsso_ticks = 0
-        if p.scheme.lower() == "https" and host == _SESSION_HOST and path.startswith((f"{BASE}/pc/", f"{BASE}/mobile/")) and "login" not in path.lower():
-            return cur
-        wait_fn(1.0)
-    raise auth.AuthRequiredError(
-        "도서관 좌석 예약 사이트까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 "
-        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
-    )
-
-
 _ENTRY_LOGIN_RE = re.compile(r"""let\s+isLogin\s*=\s*["'](true|false)["']""")
 
 
-def _establish_cookies_http() -> list[dict[str, Any]] | None:
-    """Open the booking site's session over plain HTTP; None means "use the browser path".
-
-    With the saved SSO cookies the entry page already knows the student, so `./pc/login/loginSSO`
-    opens the session in about two seconds, never touching the page's plain-http:// relay form
-    (which Chrome refuses) that a signed-out entry submits. Only the SSO cookies go out, only to
-    this site.
-    """
-    st = paths.read_private_json(paths.browser_state_file()) or {}
-    raw = st.get("cookies") if isinstance(st, dict) else None
-    sso = [
-        c for c in (raw if isinstance(raw, list) else [])
-        if isinstance(c, dict) and str(c.get("domain") or "").lower().lstrip(".") in ("snu.ac.kr", "nsso.snu.ac.kr")
-    ]
-    if not sso:
+def _krsv_step(w: sso.Walk, page: sso.Page) -> sso.Page | None:
+    # With the SSO cookies the entry page already knows the student (`isLogin`), and
+    # `./pc/login/loginSSO` opens the session; the page's plain-http:// relay form is never used.
+    if page.host != _SESSION_HOST or not page.path.endswith("/SSOweb.jsp"):
         return None
-    jar = auth._cookie_jar_from_cookies(sso)
-    opener = security.build_safe_opener(
-        urllib.request.HTTPCookieProcessor(jar), require_https=True, allowed_hosts={_SESSION_HOST}
-    )
-    headers = {"User-Agent": "Mozilla/5.0 (snu-skill)"}
-
-    def get(url: str, referer: str = "") -> tuple[str, str]:
-        req = urllib.request.Request(url, headers={**headers, **({"Referer": referer} if referer else {})})
-        with opener.open(req, timeout=25) as resp:
-            return resp.geturl() or url, resp.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
-
-    try:
-        cur, text = get(ENTRY_URL)
-        m = _ENTRY_LOGIN_RE.search(text)
-        if not m:
-            return None  # the entry page changed: let the browser path try
-        if m.group(1) != "true":
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-        cur, _ = get(urllib.parse.urljoin(cur, "./pc/login/loginSSO?floor=12"), cur)
-        cur, _ = get(f"{ORIGIN}{BASE}/pc/booking/floorList", cur)
-    except security.SecurityPolicyError:
-        return None  # a hop off the site was refused before it was sent
-    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+    m = _ENTRY_LOGIN_RE.search(page.text)
+    if m is None:
         return None
-    p = urllib.parse.urlparse(cur)
-    if (p.hostname or "").lower() != _SESSION_HOST or not (p.path or "").startswith(f"{BASE}/pc/") or "login" in (p.path or "").lower():
-        return None
-    cookies = [
-        {"domain": c.domain, "name": c.name, "value": c.value or "", "path": c.path or "/",
-         "secure": bool(c.secure), "expires": c.expires if c.expires else -1}
-        for c in jar
-        if (c.domain or "").lower().lstrip(".") == _SESSION_HOST
-    ]
-    return cookies if any(c["name"] == "JSESSIONID" for c in cookies) else None
+    if m.group(1) != "true":
+        sso.lost(KRSV_SITE.name, "좌석 예약 사이트가 통합 로그인을 알아보지 못했어")
+    w.fetch(urllib.parse.urljoin(page.url, "./pc/login/loginSSO?floor=12"))
+    return w.fetch(f"{ORIGIN}{BASE}/pc/booking/floorList")
+
+
+KRSV_SITE = sso.Site(
+    key="krsv",
+    name="도서관 좌석 예약",
+    hosts=frozenset({_SESSION_HOST}),
+    start=lambda w: w.fetch(ENTRY_URL),
+    done=lambda w, p: p.path.startswith(f"{BASE}/pc/") and "login" not in p.path.lower(),
+    step=_krsv_step,
+)
 
 
 def _establish_cookies() -> list[dict[str, Any]]:
-    fast = _establish_cookies_http()
-    if fast:
-        return fast
-    return _establish_cookies_browser()
-
-
-def _establish_cookies_browser() -> list[dict[str, Any]]:
-    from .adapters.browser import get_browser_adapter
-
-    state_fp = paths.browser_state_file()
-    if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
-    with paths.browser_operation_lock():
-        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
-        try:
-            if not browser.load_state(state_fp):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            browser.open_url(ENTRY_URL, wait_sec=3.0)
-            _wait_for_site(browser)
-            captured = auth.capture_browser_cookies(browser, label="krsv", site_name="좌석 예약 사이트")
-        finally:
-            browser.close()
-    cookies = [c for c in captured if _is_session_cookie(c)]
+    """A new booking-site session, handed over from the saved SSO login without a browser."""
+    cookies = [c for c in sso.enter(KRSV_SITE) if _is_session_cookie(c)]
     if not any(str(c.get("name")) == "JSESSIONID" for c in cookies):
-        raise auth.AuthRequiredError(RELOGIN_MESSAGE)
+        sso.lost(KRSV_SITE.name, "세션을 받지 못했어")
     return cookies
 
 
@@ -206,6 +130,7 @@ class KrsvClient:
         establish: Callable[[], list[dict[str, Any]]] | None = None,
         opener_factory: Callable[[list[dict[str, Any]]], Any] | None = None,
     ) -> None:
+        self._login = sso.current()  # the login this action belongs to (shared within one command)
         self._establish = establish or _establish_cookies
         self._opener_factory = opener_factory or _build_opener
         self._opener: Any = None
@@ -218,33 +143,32 @@ class KrsvClient:
         self._tickets = itertools.count()
         self._failed: tuple[int, int, BaseException] | None = None
 
-    def _load_cached(self) -> list[dict[str, Any]] | None:
+    def _load_cached(self, expected: str) -> list[dict[str, Any]] | None:
         cache = paths.read_private_json(paths.library_seat_state_file())
         if not isinstance(cache, dict):
             return None
-        fp = mysnu._sso_fingerprint(paths.browser_state_file())
+        fp = expected
         if not fp or cache.get("sso_fingerprint") != fp:
             return None
         cookies = [c for c in (cache.get("cookies") or []) if isinstance(c, dict) and _is_session_cookie(c)]
         return cookies or None
 
     def _save_cache(self, cookies: list[dict[str, Any]], fingerprint: str | None = None) -> None:
-        now = mysnu._sso_fingerprint(paths.browser_state_file())
-        if fingerprint is not None and fingerprint != now:
-            return  # the saved login changed while the site opened: don't tie this session to the new one
-        try:
+        opened_from = fingerprint if fingerprint is not None else self._login.fp
+
+        def write() -> None:
             paths.write_private_json(
                 paths.library_seat_state_file(),
-                {"sso_fingerprint": now, "saved_at": int(time.time()), "cookies": cookies},
+                {"sso_fingerprint": opened_from, "saved_at": int(time.time()), "cookies": cookies},
             )
+
+        try:
+            sso.save_if_same(opened_from, write)  # not tied to a login saved while the site opened
         except Exception:
             pass
 
     def _drop_cache(self) -> None:
-        try:
-            paths.library_seat_state_file().unlink()
-        except OSError:
-            pass
+        sso.drop_if_same(paths.library_seat_state_file(), self._login.fp)
 
     def _get_opener(self, *, fresh: bool) -> Any:
         since = next(self._tickets)
@@ -260,10 +184,11 @@ class KrsvClient:
             # waiting read (a later, independent read tries again)
             raise failed[2]
         try:
-            cookies = None if fresh else self._load_cached()
+            fingerprint = self._login.hold()
+            cookies = None if fresh else self._load_cached(fingerprint)
             if cookies is None:
-                fingerprint = mysnu._sso_fingerprint(paths.browser_state_file())
-                cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_session_cookie(c)]
+                with self._login.active():  # entered with this action's login, whatever was saved since
+                    cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_session_cookie(c)]
                 self._save_cache(cookies, fingerprint)
             self._opener = self._opener_factory(cookies)
         except BaseException as e:
@@ -316,6 +241,10 @@ class KrsvClient:
         return text
 
     def _call(self, path: str, data: dict[str, Any] | None, os_kind: str, want: str) -> Any:
+        with self._login.active():  # also in a worker thread: judged and reopened as this client's login
+            return self._call_bound(path, data, os_kind, want)
+
+    def _call_bound(self, path: str, data: dict[str, Any] | None, os_kind: str, want: str) -> Any:
         since = next(self._tickets)
         with self._lock:
             opener = self._get_opener_locked(fresh=False, since=since)
@@ -336,7 +265,7 @@ class KrsvClient:
             with self._lock:
                 if self._opener is opener:  # a newer session's cache is left alone
                     self._drop_cache()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(KRSV_SITE.name, "새로 들어가도 세션이 바로 끊겼어")
 
     def json(self, endpoint: str, data: dict[str, Any] | None = None, *, os_kind: str = "WEB") -> dict[str, Any]:
         return self._call(f"{BASE}/json/{endpoint}", data or {}, os_kind, "json")
@@ -570,8 +499,10 @@ def _parallel(fn: Callable[[Any], Any], items: list[Any]) -> list[Any]:
     """`[fn(x) for x in items]` with the independent site reads in flight together, results in order."""
     if len(items) <= 1:
         return [fn(x) for x in items]
+    # worker threads don't inherit the action's login binding: each read runs in a copy of the caller's
+    contexts = [contextvars.copy_context() for _ in items]
     with cf.ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL, len(items))) as ex:
-        return list(ex.map(fn, items))
+        return list(ex.map(lambda pair: pair[0].run(fn, pair[1]), zip(contexts, items)))
 
 
 def _sectors(c: Any, libs: tuple[int, ...] = (1, 2)) -> list[dict[str, Any]]:
@@ -714,7 +645,7 @@ def library_seat_status(*, client: Any = None) -> dict[str, Any]:
     # The sector lists are read alongside the status pages, which stay in order (the site shows one
     # library at a time and changeLib switches it).
     with cf.ThreadPoolExecutor(max_workers=1) as ex:
-        sectors_job = ex.submit(_sectors, c)
+        sectors_job = ex.submit(contextvars.copy_context().run, _sectors, c)
         status = _total_status(c, c.page("pc/totalstatus/list"))
         sectors = [_sector_public(s) for s in sectors_job.result()]
     by_name: dict[tuple[str, str], dict[str, Any]] = {}

@@ -17,28 +17,22 @@ Architecture & Security Boundaries:
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import html as html_lib
 import json
 import re
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, clock, paths, security
+from . import auth, clock, paths, security, sso
 
 KST = clock.KST
 
-SSO_ENTRY_URL = "https://my.snu.ac.kr/SSOService.do"
 SHINE_ORIGIN = "https://shine.snu.ac.kr"
 SHINE_ENTRY_URL = f"{SHINE_ORIGIN}/mysnu/subIndex_haksa.html?_portal=S%7C01%7CS010101%7Cko"
 SHINE_REFERER = f"{SHINE_ORIGIN}/mysnu/subIndex_haksa.html"
 _SESSION_HOSTS = ("my.snu.ac.kr", "shine.snu.ac.kr")
-_SSO_FINGERPRINT_HOSTS = ("nsso.snu.ac.kr",)
-_SSO_FINGERPRINT_NAMES = ("pni_token", "smlt")
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 SESSION_EXPIRED_MARK = "MSG_R002"
 
@@ -65,10 +59,7 @@ _TERM_ALIASES = {
 }
 _NOT_EARNED_GRADES = {"F", "U", "NP", "W"}
 
-RELOGIN_MESSAGE = (
-    "서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 마이스누를 열지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
-)
+RELOGIN_MESSAGE = sso.RELOGIN_MESSAGE
 
 
 class SessionExpired(Exception):
@@ -89,74 +80,14 @@ def _is_session_cookie(c: dict[str, Any]) -> bool:
     return any(host == h or host.endswith("." + h) for h in _SESSION_HOSTS)
 
 
-def _sso_fingerprint(state_file: Path) -> str:
-    """Hash of the SSO cookies the SHINE session was opened from (a new `snu auth save` invalidates the cache)."""
-    st = paths.read_private_json(state_file) or {}
-    parts = []
-    for c in st.get("cookies") or []:
-        if not isinstance(c, dict):
-            continue
-        host = _host_of(str(c.get("domain") or ""))
-        name = str(c.get("name") or "")
-        if host in _SSO_FINGERPRINT_HOSTS or (host == "snu.ac.kr" and name in _SSO_FINGERPRINT_NAMES):
-            parts.append(f"{host}|{name}|{c.get('value') or ''}")
-    if not parts:
-        return ""
-    return hashlib.sha256("\n".join(sorted(parts)).encode("utf-8")).hexdigest()
-
-
-def _wait_until(browser: Any, done: Callable[[str, str], bool], *, ticks: int = 20) -> str:
-    """Poll the browser URL until `done(host, path)`; raise AuthRequiredError on an SSO login prompt."""
-    wait_fn = getattr(browser, "wait", time.sleep)
-    nsso_ticks = 0
-    cur_url = ""
-    for _ in range(ticks):
-        cur_url = browser.get_url() or ""
-        parsed = urllib.parse.urlparse(cur_url)
-        host = (parsed.hostname or "").lower()
-        path = parsed.path or ""
-        if host == "my.snu.ac.kr" and "login" in path.lower():
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-        if host == "nsso.snu.ac.kr" or host.endswith(".nsso.snu.ac.kr"):
-            nsso_ticks += 1
-            if auth._is_interactive_nsso_login_page(browser, cur_url, nsso_ticks=nsso_ticks):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            wait_fn(1.0)
-            continue
-        nsso_ticks = 0
-        if parsed.scheme.lower() == "https" and done(host, path):
-            return cur_url
-        wait_fn(1.0)
-    raise auth.AuthRequiredError(
-        "마이스누 학사정보 화면까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 "
-        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
-    )
+_CACHE = sso.SessionCache(paths.mysnu_state_file, _is_session_cookie)
 
 
 def _establish_cookies() -> list[dict[str, Any]]:
-    """Open mySNU -> SHINE in a headless browser with the saved SSO cookies and return the session cookies."""
-    from .adapters.browser import get_browser_adapter
-
-    state_fp = paths.browser_state_file()
-    if not state_fp.exists():
-        raise auth.AuthRequiredError(
-            "저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘."
-        )
-    with paths.browser_operation_lock():
-        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
-        try:
-            if not browser.load_state(state_fp):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            browser.open_url(SSO_ENTRY_URL, wait_sec=3.0)
-            _wait_until(browser, lambda h, p: h == "my.snu.ac.kr" and p.startswith("/p/"))
-            browser.open_url(SHINE_ENTRY_URL, wait_sec=2.0)
-            _wait_until(browser, lambda h, p: h == "shine.snu.ac.kr")
-            captured = auth.capture_browser_cookies(browser, label="mysnu", site_name="마이스누")
-        finally:
-            browser.close()
-    cookies = [c for c in captured if _is_session_cookie(c)]
-    if not any(_host_of(str(c.get("domain") or "")).endswith("shine.snu.ac.kr") for c in cookies):
-        raise auth.AuthRequiredError(RELOGIN_MESSAGE)
+    """A new SHINE session, handed over from the saved SSO login without a browser."""
+    cookies = [c for c in sso.enter(sso.SHINE) if _is_session_cookie(c)]
+    if not any(_host_of(str(c.get("domain") or "")) == "shine.snu.ac.kr" for c in cookies):
+        sso.lost(sso.SHINE.name, "학사정보 세션을 받지 못했어")
     return cookies
 
 
@@ -173,48 +104,28 @@ class ShineClient:
         establish: Callable[[], list[dict[str, Any]]] | None = None,
         opener_factory: Callable[[list[dict[str, Any]]], Any] | None = None,
     ) -> None:
+        self._login = sso.current()  # the login this action belongs to (shared within one command)
         self._establish = establish or _establish_cookies
         self._opener_factory = opener_factory or _build_opener
         self._opener: Any = None
 
-    # -- cache -------------------------------------------------------------
-    def _load_cached(self) -> list[dict[str, Any]] | None:
-        cache = paths.read_private_json(paths.mysnu_state_file())
-        if not isinstance(cache, dict):
-            return None
-        fp = _sso_fingerprint(paths.browser_state_file())
-        if not fp or cache.get("sso_fingerprint") != fp:
-            return None
-        cookies = [c for c in (cache.get("cookies") or []) if isinstance(c, dict) and _is_session_cookie(c)]
-        return cookies or None
-
-    def _save_cache(self, cookies: list[dict[str, Any]]) -> None:
-        try:
-            paths.write_private_json(
-                paths.mysnu_state_file(),
-                {
-                    "sso_fingerprint": _sso_fingerprint(paths.browser_state_file()),
-                    "saved_at": int(time.time()),
-                    "cookies": cookies,
-                },
-            )
-        except Exception:
-            pass
-
+    # -- session -----------------------------------------------------------
     def _drop_cache(self) -> None:
-        try:
-            paths.mysnu_state_file().unlink()
-        except OSError:
-            pass
+        _CACHE.drop(self._login.fp)
+
+    def _shine_cookies(self, *, fresh: bool = False) -> list[dict[str, Any]]:
+        opened_from = self._login.hold()
+        cookies = None if fresh else _CACHE.load(opened_from)
+        if cookies is None:
+            with self._login.active():  # entered with this action's login, whatever was saved since
+                cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_session_cookie(c)]
+            _CACHE.save(cookies, opened_from)
+        return cookies
 
     def _get_opener(self, *, fresh: bool) -> Any:
         if self._opener is not None and not fresh:
             return self._opener
-        cookies = None if fresh else self._load_cached()
-        if cookies is None:
-            cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_session_cookie(c)]
-            self._save_cache(cookies)
-        self._opener = self._opener_factory(cookies)
+        self._opener = self._opener_factory(self._shine_cookies(fresh=fresh))
         return self._opener
 
     # -- calls -------------------------------------------------------------
@@ -267,7 +178,7 @@ class ShineClient:
             return self._post(self._get_opener(fresh=True), path, body, pgm)
         except SessionExpired:
             self._drop_cache()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(sso.SHINE.name, "새로 들어가도 학사정보 세션이 바로 끊겼어")
 
 
     # -- file uploads --------------------------------------------------------
@@ -329,7 +240,7 @@ class ShineClient:
             return self._post_multipart(self._get_opener(fresh=True), path, fields, files, file_field)
         except SessionExpired:
             self._drop_cache()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(sso.SHINE.name, "새로 들어가도 학사정보 세션이 바로 끊겼어")
 
     # -- file downloads ------------------------------------------------------
     def _get_bytes(self, opener: Any, path: str, query: dict[str, str], max_bytes: int) -> tuple[bytes, str]:
@@ -367,7 +278,7 @@ class ShineClient:
             return self._get_bytes(self._get_opener(fresh=True), path, query, max_bytes)
         except SessionExpired:
             self._drop_cache()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(sso.SHINE.name, "새로 들어가도 학사정보 세션이 바로 끊겼어")
 
 
 def _client(client: Any = None) -> Any:
@@ -487,7 +398,7 @@ def _current_term(c: Any) -> dict[str, Any]:
                 ),
                 "GRD_COMM000",
             )
-        except auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception:
             row = {}
@@ -576,7 +487,7 @@ def mysnu_grades(
     ):
         try:
             extra[key] = _outside_rows(_rows(c.call(_GRADE_PATH + ep, {"SNU": {}}, PGM_GRADES), "GRD_SCOR401"))
-        except auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:  # these lists are extras; keep the main answer
             partial_errors.append(f"{key}: {security.sanitize_error_text(str(e))}")
@@ -699,7 +610,7 @@ def mysnu_graduation(*, client: Any = None) -> dict[str, Any]:
     try:
         roles = _rows(c.call("/com/com/bsns/user/findUserRepRoleList.action", {}, PGM_MY_INFO), "USER_REP_ROLE_LIST")
         role_cd = _s(roles[0].get("roleCd")) if roles else ""
-    except auth.AuthRequiredError:
+    except sso.SESSION_ERRORS:
         raise
     except Exception:
         role_cd = ""
@@ -783,7 +694,7 @@ def mysnu_graduation(*, client: Any = None) -> dict[str, Any]:
             "by_category": live.get("credits_by_category") or {},
             "note": "지금 성적표 기준 학점이야 (F·U 제외, 이번 학기 수강 중인 과목은 빠짐).",
         }
-    except auth.AuthRequiredError:
+    except sso.SESSION_ERRORS:
         raise
     except Exception:
         live_credits = None
@@ -865,7 +776,7 @@ def mysnu_record(*, client: Any = None) -> dict[str, Any]:
     def _try(label: str, fn: Callable[[], Any]) -> Any:
         try:
             return fn()
-        except auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:
             partial_errors.append(f"{label}: {security.sanitize_error_text(str(e))}")

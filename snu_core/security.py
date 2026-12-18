@@ -75,6 +75,11 @@ class SecurityPolicyError(PermissionError):
     """Raised when a URL or file path violates security boundaries."""
 
 
+class HostLookupError(SecurityPolicyError):
+    """A name that could not be looked up (no network, DNS down). Still refused like any unchecked
+    address, but it says nothing about the address being unsafe: login checks call it "unknown"."""
+
+
 def _has_windows_reserved_segment(rel_or_name: str) -> bool:
     for seg in re.split(r"[/\\]", rel_or_name):
         stem = seg.split(".", 1)[0].rstrip(" .").upper()
@@ -134,7 +139,7 @@ def resolve_and_validate_public_host(host: str, port: int) -> list[str]:
     try:
         infos = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
-        raise SecurityPolicyError(f"호스트 주소를 확인할 수 없어 ({h}): {e}") from e
+        raise HostLookupError(f"호스트 주소를 확인할 수 없어 ({h}): {e}") from e
 
     if not infos:
         raise SecurityPolicyError(f"호스트 주소를 해석할 수 없어: {h}")

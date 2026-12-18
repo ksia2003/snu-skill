@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import __version__, auth, paths, security, toolref
+from . import __version__, auth, paths, security, sso, toolref
 from .registry import ACCESS_MODES, TOOL_MAP, TOOLS, ToolSpec, is_tool_allowed_in_mode
 
 SUPPORTED_STDIO_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -383,7 +383,8 @@ def handle_jsonrpc_message(
                 }
 
             try:
-                raw_res = spec.handler(validated_args)
+                with sso.Binding.taken_now().active():  # one tool call: one login, however many requests
+                    raw_res = spec.handler(validated_args)
                 is_tool_error = bool(isinstance(raw_res, dict) and raw_res.get("ok") is False)
                 image_files = list(raw_res.get("images") or []) if spec.returns_images else []
                 cleaned = sanitize_remote_result(
@@ -407,24 +408,15 @@ def handle_jsonrpc_message(
                     "id": req_id,
                     "result": {"isError": is_tool_error, "content": content_blocks},
                 }
-            except auth.BrowserUnavailableError as be:
-                err_txt = security.sanitize_error_text(toolref.for_mcp(str(be)))
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "isError": True,
-                        "content": [{"type": "text", "text": f"[브라우저 문제] {err_txt}"}],
-                    },
-                }
-            except auth.AuthRequiredError as ae:
+            except (auth.AuthRequiredError, *sso.SESSION_ERRORS) as ae:
+                label = (sso.classify(ae) or ("[오류]", "", 1))[0]
                 err_txt = security.sanitize_error_text(toolref.for_mcp(str(ae)))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "isError": True,
-                        "content": [{"type": "text", "text": f"[재로그인 필요] {err_txt}"}],
+                        "content": [{"type": "text", "text": f"{label} {err_txt}"}],
                     },
                 }
             except (security.SecurityPolicyError, security.InputValidationError) as se:
@@ -1088,7 +1080,8 @@ def create_http_connector_server(
                     return
                 try:
                     validated_args = security.validate_tool_arguments(spec.schema, body)
-                    res = spec.handler(validated_args)
+                    with sso.Binding.taken_now().active():  # one tool call: one login, however many requests
+                        res = spec.handler(validated_args)
                     enriched = sanitize_remote_result(
                         res,
                         base_url=eff_url,
@@ -1100,16 +1093,11 @@ def create_http_connector_server(
                     self._send_json(400, {"ok": False, "error": security.sanitize_error_text(toolref.for_mcp(str(ve)))}, allowed_origin=origin)
                 except security.SecurityPolicyError as se:
                     self._send_json(403, {"ok": False, "error": security.sanitize_error_text(toolref.for_mcp(str(se)))}, allowed_origin=origin)
-                except auth.BrowserUnavailableError as be:
+                except (auth.AuthRequiredError, *sso.SESSION_ERRORS) as ae:
+                    flag = (sso.classify(ae) or ("", "error", 1))[1]
                     self._send_json(
                         200,
-                        {"ok": False, "browser_unavailable": True, "error": security.sanitize_error_text(toolref.for_mcp(str(be)))},
-                        allowed_origin=origin,
-                    )
-                except auth.AuthRequiredError as ae:
-                    self._send_json(
-                        200,
-                        {"ok": False, "auth_required": True, "error": security.sanitize_error_text(toolref.for_mcp(str(ae)))},
+                        {"ok": False, flag: True, "error": security.sanitize_error_text(toolref.for_mcp(str(ae)))},
                         allowed_origin=origin,
                     )
                 except Exception as te:

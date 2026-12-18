@@ -44,7 +44,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, clock, paths, security
+from . import auth, clock, paths, security, sso
 
 KST = clock.KST
 
@@ -60,10 +60,7 @@ PAGE_SIZE = 12
 BOARDS = {"notice": "7d5781d33124f58f831fe856c5c86e53", "data": "ddc9e44a747e06bd982f4b260ddb0b7c"}
 BOARD_NAMES = {"notice": "공지사항", "data": "자료실"}
 
-RELOGIN_MESSAGE = (
-    "서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 비교과 시스템(extra.snu.ac.kr)에 들어가지 못했어. "
-    "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
-)
+RELOGIN_MESSAGE = sso.RELOGIN_MESSAGE
 
 # NetFunnel gates the server checks by cookie (action id -> cookie name).
 GATE_COOKIES = {"mainpage": "NetFunnel_Action_Index", "programdetail": "NetFunnel_Action_Detail"}
@@ -260,79 +257,23 @@ def _build_opener(cookies: list[dict[str, Any]]) -> tuple[Any, http.cookiejar.Co
     return opener, jar
 
 
-def _wait_for_site(browser: Any, *, ticks: int = 30) -> str:
-    wait_fn = getattr(browser, "wait", time.sleep)
-    nsso_ticks = 0
-    for _ in range(ticks):
-        cur = browser.get_url() or ""
-        p = urllib.parse.urlparse(cur)
-        host = (p.hostname or "").lower()
-        path = p.path or ""
-        if host == "nsso.snu.ac.kr" or host.endswith(".nsso.snu.ac.kr"):
-            nsso_ticks += 1
-            if auth._is_interactive_nsso_login_page(browser, cur, nsso_ticks=nsso_ticks):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            wait_fn(1.0)
-            continue
-        nsso_ticks = 0
-        if p.scheme.lower() == "https" and host == HOST and path not in ("/comm/login/user/login.do", "/SSOService.do"):
-            return cur
-        wait_fn(1.0)
-    raise auth.AuthRequiredError(
-        "비교과 시스템까지 들어가지 못했어. 로그인이 풀렸을 수 있으니 `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
-    )
-
-
-def _capture_cookies(browser: Any) -> list[dict[str, Any]]:
-    """Cookies of the browser tab: `server-browser cookies get --json` when available (instant), else a
-    state save into a temp file inside the data directory (never /tmp)."""
-    run = getattr(browser, "_run", None)
-    if getattr(browser, "name", "") == "server-browser" and callable(run):
-        try:
-            proc = run(["cookies", "get", "--json"], timeout=30)
-            if proc.returncode == 0 and (proc.stdout or "").strip():
-                data = json.loads(proc.stdout)
-                if isinstance(data, dict):
-                    data = data.get("cookies") or []
-                if isinstance(data, list):
-                    got = [c for c in data if isinstance(c, dict)]
-                    if got:
-                        return got
-        except Exception:
-            pass
-    return auth.capture_browser_cookies(browser, label="extra", site_name="비교과 시스템")
-
-
-def _establish_cookies() -> list[dict[str, Any]]:
-    from .adapters.browser import get_browser_adapter
-
-    state_fp = paths.browser_state_file()
-    if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
-    with paths.browser_operation_lock():
-        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
-        try:
-            if not browser.load_state(state_fp):
-                raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-            browser.open_url(ENTRY_URL, wait_sec=3.0)
-            _wait_for_site(browser)
-            cookies = _capture_cookies(browser)
-        finally:
-            browser.close()
-    keep = [c for c in cookies if _is_site_cookie(c) and _s(c.get("name")) in ("JSESSIONID", "WMONID")]
-    if not any(_s(c.get("name")) == "JSESSIONID" for c in keep):
-        raise auth.AuthRequiredError(RELOGIN_MESSAGE)
-    return keep
-
-
 def _session_cache_file() -> Path:
     return paths.get_data_dir() / "extra_session.json"
 
 
-def _sso_fingerprint() -> str:
-    from . import mysnu
+def _keep_session_cookie(c: dict[str, Any]) -> bool:
+    return _is_site_cookie(c) and _s(c.get("name")) in ("JSESSIONID", "WMONID")
 
-    return mysnu._sso_fingerprint(paths.browser_state_file())
+
+_CACHE = sso.SessionCache(_session_cache_file, _keep_session_cookie)
+
+
+def _establish_cookies() -> list[dict[str, Any]]:
+    """A new extracurricular-site session, handed over from the saved SSO login without a browser."""
+    keep = [c for c in sso.enter(sso.EXTRA) if _keep_session_cookie(c)]
+    if not any(_s(c.get("name")) == "JSESSIONID" for c in keep):
+        sso.lost(sso.EXTRA.name, "세션을 받지 못했어")
+    return keep
 
 
 def netfunnel_pass(action: str, *, fetch: Callable[[str], str], sleep: Callable[[float], None] = time.sleep, max_wait_sec: float = 120.0) -> dict[str, Any]:
@@ -386,6 +327,7 @@ class ExtraClient:
         use_cache: bool = True,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        self._login = sso.current()  # the login this action belongs to (shared within one command)
         self.logged_in = logged_in
         self._establish = establish or _establish_cookies
         self._use_cache = use_cache
@@ -397,41 +339,22 @@ class ExtraClient:
         self.gates_passed: list[str] = []
 
     # -- session ----------------------------------------------------------
-    def _load_cached(self) -> list[dict[str, Any]] | None:
-        if not self._use_cache:
-            return None
-        cache = paths.read_private_json(_session_cache_file())
-        if not isinstance(cache, dict):
-            return None
-        fp = _sso_fingerprint()
-        if not fp or cache.get("sso_fingerprint") != fp:
-            return None
-        cookies = [c for c in (cache.get("cookies") or []) if isinstance(c, dict) and _is_site_cookie(c)]
-        return cookies or None
-
-    def _save_cache(self, cookies: list[dict[str, Any]]) -> None:
-        if not self._use_cache:
-            return
-        try:
-            paths.write_private_json(_session_cache_file(), {"sso_fingerprint": _sso_fingerprint(), "saved_at": int(time.time()), "cookies": cookies})
-        except Exception:
-            pass
-
     def _drop_cache(self) -> None:
-        try:
-            _session_cache_file().unlink()
-        except OSError:
-            pass
+        if self._use_cache:
+            _CACHE.drop(self._login.fp)
 
     def _ensure(self, *, fresh: bool = False) -> None:
         if self._opener is not None and not fresh:
             return
         cookies: list[dict[str, Any]] = []
         if self.logged_in:
-            got = None if fresh else self._load_cached()
+            opened_from = self._login.hold()
+            got = None if (fresh or not self._use_cache) else _CACHE.load(opened_from)
             if got is None:
-                got = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_site_cookie(c)]
-                self._save_cache(got)
+                with self._login.active():  # entered with this action's login, whatever was saved since
+                    got = [c for c in (self._establish() or []) if isinstance(c, dict) and _is_site_cookie(c)]
+                if self._use_cache:
+                    _CACHE.save(got, opened_from)
             cookies = got
         self._opener, self._jar = _build_opener(cookies)
         self.csrf = ""
@@ -551,7 +474,7 @@ class ExtraClient:
             return self._request(method, path, params, **kw)
         except SessionExpired:
             self._drop_cache()
-            raise auth.AuthRequiredError(RELOGIN_MESSAGE) from None
+            sso.lost(sso.EXTRA.name, "새로 들어가도 세션이 바로 끊겼어")
 
     def get(self, path: str, params: Any = None, **kw: Any) -> str:
         return self._call("GET", path, params, **kw)
@@ -1762,6 +1685,8 @@ def _try_gate(c: Any, action: str) -> str:
     try:
         c.pass_gate(action)
         return ""
+    except sso.SESSION_ERRORS:
+        raise
     except Exception as e:  # the browser's NetFunnel library also lets the click through when the queue server fails
         return f"대기열(NetFunnel) {action} 확인에 실패했지만 계속했어: {security.sanitize_error_text(str(e))[:120]}"
 

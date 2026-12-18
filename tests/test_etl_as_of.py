@@ -76,7 +76,7 @@ class UpcomingAsOfTests(unittest.TestCase):
     def _run(self, **kwargs):
         seen: list[str] = []
 
-        def fake(path_q: str, *, max_items: int = 100):
+        def fake(path_q: str, *, max_items: int = 100, strict: bool = False):
             seen.append(path_q)
             if path_q.startswith("api/v1/courses?"):
                 return ([{"id": 7, "name": "과목 7", "course_code": "C7", "term": {"name": "2026-1"}}], False)
@@ -141,6 +141,65 @@ class UpcomingAsOfTests(unittest.TestCase):
             with self.assertRaises(security.InputValidationError):
                 etl.etl_upcoming(as_of="2999-01-01")
             fetch.assert_not_called()
+
+
+
+class PlannerIndexTests(unittest.TestCase):
+    """One planner request says which courses have something due; only those are read (checked live:
+    the same items as reading every course, in three past windows with 5-17 deadlines)."""
+
+    def _run(self, planner, n_courses=3, **kwargs):
+        seen: list[str] = []
+
+        def fake(path_q: str, *, max_items: int = 100, strict: bool = False):
+            seen.append(path_q)
+            if path_q.startswith("api/v1/courses?"):
+                return ([{"id": i, "name": f"과목 {i}", "course_code": f"C{i}"} for i in range(1, n_courses + 1)], False)
+            if path_q.startswith("api/v1/planner/items?"):
+                if isinstance(planner, BaseException):
+                    raise planner
+                return planner
+            return ([], False)
+
+        with mock.patch.object(etl, "_myetl_paginated_list_with_meta", side_effect=fake):
+            up = etl.etl_upcoming(days=14, **kwargs)
+        read = sorted({int(q.split("/courses/")[1].split("/")[0]) for q in seen if "/assignments" in q})
+        return up, read, seen
+
+    def test_only_courses_with_something_due_are_read(self):
+        up, read, seen = self._run(([{"course_id": 2}, {"course_id": 2}, {"plannable_type": "planner_note"}], False))
+        self.assertEqual(read, [2])
+        self.assertEqual(up["checked_courses_count"], 3)
+        planner_q = next(q for q in seen if q.startswith("api/v1/planner/items?"))
+        self.assertIn("start_date=", planner_q)
+        self.assertIn("end_date=", planner_q)
+
+    def test_no_planner_answer_reads_every_course(self):
+        import io
+        import urllib.error
+
+        for planner in (urllib.error.HTTPError("u", 400, "Bad Request", {}, io.BytesIO(b"")), RuntimeError("odd"), ([], True)):
+            with self.subTest(planner=type(planner).__name__):
+                _, read, _ = self._run(planner)
+                self.assertEqual(read, [1, 2, 3])
+
+    def test_a_lost_login_is_not_hidden_by_the_fallback(self):
+        from snu_core import sso
+
+        with self.assertRaises(sso.SignedOut):
+            self._run(sso.SignedOut("x"))
+
+    def test_cap_counts_only_the_courses_read(self):
+        up, read, _ = self._run(([{"course_id": 1}, {"course_id": 30}], False), n_courses=30)
+        self.assertEqual(read, [1, 30])
+        self.assertEqual(up["unchecked_courses"], [])
+        self.assertFalse(up["truncated"])
+        self.assertEqual(up["checked_courses_count"], 30)
+
+    def test_one_course_skips_the_planner(self):
+        _, read, seen = self._run(([], False), n_courses=1)
+        self.assertEqual(read, [1])
+        self.assertFalse(any(q.startswith("api/v1/planner/") for q in seen))
 
 
 class AsOfSurfaceTests(unittest.TestCase):

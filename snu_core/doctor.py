@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
-from . import auth, registry, security
+from . import auth, registry, security, sso
 
 # (tool, arguments, what it covers, page for `snu web` when it breaks, needs login)
 CHECKS: tuple[tuple[str, dict[str, Any], str, str, bool], ...] = (
@@ -72,11 +72,20 @@ def run(
         handler = (handlers or {}).get(tool) or registry.TOOL_MAP[tool].handler
         start = time.monotonic()
         try:
-            row["status"] = _status_of(handler(dict(args)))
-        except auth.BrowserUnavailableError:
-            row["status"] = "retry"  # the login browser was busy: says nothing about the site or the login
-        except auth.AuthRequiredError:
-            row["status"] = "login_needed"
+            with sso.Binding.taken_now().active():  # each area is read under one login
+                row["status"] = _status_of(handler(dict(args)))
+        except (auth.AuthRequiredError, *sso.SESSION_ERRORS) as e:
+            flag = (sso.classify(e) or ("", "", 1))[1]
+            if flag == "auth_required":
+                row["status"] = "login_needed"
+            elif flag == "auth_problem":
+                row["status"] = "auth_problem"  # a token, account or permission problem, not the SSO
+                row["error"] = security.sanitize_error_text(str(e))[:160]
+            else:
+                # a busy browser, a site refusing an alive login, an SSO that can't be asked, or a
+                # login that changed mid-check: says nothing about the tool fitting the site
+                row["status"] = "retry"
+                row["error"] = security.sanitize_error_text(str(e))[:160]
         except security.InputValidationError as e:
             row["status"] = "broken"
             row["error"] = security.sanitize_error_text(str(e))[:160]
@@ -87,13 +96,15 @@ def run(
         if row["status"] == "broken":
             row["use_instead"] = f"snu web open {page}"
         rows.append(row)
-    counts = {k: sum(1 for r in rows if r["status"] == k) for k in ("ok", "broken", "login_needed", "retry")}
+    counts = {k: sum(1 for r in rows if r["status"] == k) for k in ("ok", "broken", "login_needed", "auth_problem", "retry")}
     out: dict[str, Any] = {"ok": counts["broken"] == 0, "counts": counts, "checks": rows}
     if counts["broken"]:
         out["note"] = ("깨진 영역은 학교 화면이 바뀌었을 수 있어. 고쳐질 때까지 `use_instead`의 주소를 `snu web`으로 열어 같은 일을 할 수 있어. "
                        "잠깐 학교 서버 문제일 수도 있으니 한 번 더 돌려 봐.")
     if counts["retry"]:
-        out["retry"] = "로그인용 브라우저가 바빠서 못 본 영역이 있어. 로그인이 풀린 건 아니니 잠시 뒤 다시 점검해."
+        out["retry"] = "일부 영역을 확인하지 못했어(브라우저가 바쁘거나, 사이트가 잠시 받아 주지 않았거나, 로그인 상태를 확인하지 못했어). 각 영역의 error를 보고 잠시 뒤 다시 점검해."
+    if counts["auth_problem"]:
+        out["auth_problem"] = "eTL 토큰·계정·권한 문제로 못 본 영역이 있어. 각 영역의 error에 나온 대로 해."
     if counts["login_needed"]:
         out["login"] = "로그인이 필요한 영역은 `snu auth login --mobile` → 폰 승인 → `snu auth save` 뒤 다시 점검해."
     return out

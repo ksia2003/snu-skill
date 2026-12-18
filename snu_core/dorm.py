@@ -50,7 +50,7 @@ import zlib
 from html.parser import HTMLParser
 from typing import Any, Callable
 
-from . import clock, dept_notices, mysnu, paths, portal, security
+from . import clock, dept_notices, mysnu, paths, portal, security, sso
 from . import shine_forms as sf
 
 _s, _rows, _first, _int, _date = mysnu._s, mysnu._rows, mysnu._first, mysnu._int, mysnu._date
@@ -987,7 +987,7 @@ def _windows(c: Any, no: str) -> dict[str, Any]:
 def _guard(errors: list[dict[str, str]], part: str, fn: Callable[[], Any], default: Any) -> Any:
     try:
         return fn()
-    except mysnu.auth.AuthRequiredError:
+    except sso.SESSION_ERRORS:
         raise
     except security.InputValidationError:
         raise
@@ -1161,7 +1161,7 @@ def _run(c: Any, plan: _Plan, *, confirmations: Any, execute: bool) -> dict[str,
     if plan.verify:
         try:
             ok, why = plan.verify()
-        except mysnu.auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:  # noqa: BLE001
             ok, why = False, f"보낸 뒤 확인하다 오류가 났어: {_s(e)[:120]}"

@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from snu_core import oz_report, paths, registry, security, tuition
+from snu_core import mysnu, oz_report, paths, registry, security, tuition
 
 PDF = b"%PDF-1.4 fake bill\n%%EOF\n"
 
@@ -96,6 +96,9 @@ class _Tmp(unittest.TestCase):
         st.enter_context(mock.patch.object(paths, "browser_state_file", return_value=state))
         st.enter_context(mock.patch.object(paths, "get_data_dir", return_value=self.dir))
         st.enter_context(mock.patch.object(paths, "browser_operation_lock", contextlib.nullcontext))
+        # the SHINE session the viewer is opened with (handed over by the SSO module)
+        st.enter_context(mock.patch.object(mysnu.ShineClient, "_shine_cookies",
+                                           return_value=[{"domain": "shine.snu.ac.kr", "name": "JSESSIONID", "value": "x", "path": "/"}]))
         self.addCleanup(st.close)
 
 

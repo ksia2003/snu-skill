@@ -141,7 +141,8 @@ which all load the same saved login.
   자료실; feeds now drop post bodies while streaming, since 생활관 NOW inlines
   its photos), one shared late-cookie capture (`paths.save_browser_state` and
   `auth.capture_browser_cookies`, used by mySNU, course registration, library
-  seats, extracurricular, career, facility and the login's own saves), and one Korea-time clock (`snu_core/clock.py`, with a test
+  seats, extracurricular, career, facility and the login's own saves; since 1.4 the sites
+  take the login over by HTTP in `snu_core/sso.py` and only `auth save` takes cookies from a browser), and one Korea-time clock (`snu_core/clock.py`, with a test
   that fails if a module reads the server's own date).
 - One live send per new act, done by the student on their own account (see
   each module's notes), to turn `verified: false` into checked request shapes.

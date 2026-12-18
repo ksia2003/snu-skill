@@ -611,15 +611,28 @@ def _read_state() -> dict[str, Any] | None:
     return st if isinstance(st, dict) else None
 
 
+def session_id(state: dict[str, Any] | None = None) -> str:
+    """Which sports-site login is saved, without its secrets: a digest of its cookies ("" for none)."""
+    import hashlib
+
+    st = _read_state() if state is None else state
+    if not st or st.get("stage") != "logged_in":
+        return ""
+    parts = sorted(f"{c.get('name')}={c.get('value')}" for c in st.get("cookies") or [] if isinstance(c, dict))
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
 def _write_state(state: dict[str, Any]) -> None:
-    paths.write_private_json(_session_file(), state)
+    with paths.login_state_lock():  # the lock a command's start reads every login under
+        paths.write_private_json(_session_file(), state)
 
 
 def _drop_state() -> None:
-    try:
-        _session_file().unlink()
-    except OSError:
-        pass
+    with paths.login_state_lock():
+        try:
+            _session_file().unlink()
+        except OSError:
+            pass
 
 
 def _csrf_from_login_page(html_text: str) -> str:
@@ -749,6 +762,11 @@ def _authed_client(client: Any = None) -> Any:
     st = _read_state()
     if not st or st.get("stage") != "logged_in" or not st.get("cookies"):
         raise auth.AuthRequiredError(RELOGIN_MESSAGE)
+    # the sports site's own login saved when the command started: a booking checked under one
+    # student's login is never sent under another's saved meanwhile
+    from . import sso
+
+    sso.current().hold_value("sports_session", session_id(st))
     return SiteClient(ATHLETICS, cookies=st.get("cookies") or [])
 
 

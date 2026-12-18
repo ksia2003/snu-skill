@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from . import auth, mysnu, paths, security
+from . import auth, mysnu, paths, security, sso
 
 VIEWER_PATH = "/com/ozReportViewer.action"
 EXPORT_URL = "https://report.snu.ac.kr/ozReport/server?requestServerExport"
@@ -121,9 +121,9 @@ def export_pdf(
     from .adapters.browser import get_browser_adapter
 
     reason = " ".join(str(reason or "").split())[:100] or DEFAULT_REASON
-    state_fp = paths.browser_state_file()
-    if not state_fp.exists():
-        raise auth.AuthRequiredError(mysnu.RELOGIN_MESSAGE)
+    # The SHINE session comes from the SSO module (no browser login); the browser only shows the
+    # school's report viewer with it.
+    shine = mysnu.ShineClient()._shine_cookies()
     fields = {
         "strReportFile": report_file, "strReportTitle": "reportPop", "odiName": odi_name, "strApplyFormat": "pdf",
         "strReportParamList": ";".join(f"{k}:{v}" for k, v in params.items()), "options": "{}",
@@ -131,13 +131,13 @@ def export_pdf(
     with paths.browser_operation_lock():
         browser = (browser_factory or (lambda: get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")))()
         try:
-            if not browser.load_state(state_fp):
-                raise auth.AuthRequiredError(mysnu.RELOGIN_MESSAGE)
+            with paths.private_temp_json({"cookies": shine, "origins": []}) as state_fp:
+                if not browser.load_state(state_fp):
+                    raise auth.BrowserUnavailableError("마이스누 세션을 브라우저에 넣지 못했어. 잠시 뒤 다시 해 줘.")
             wait = getattr(browser, "wait", time.sleep)
-            browser.open_url(mysnu.SSO_ENTRY_URL, wait_sec=3.0)
-            mysnu._wait_until(browser, lambda h, p: h == "my.snu.ac.kr" and p.startswith("/p/"))
             browser.open_url(mysnu.SHINE_ENTRY_URL, wait_sec=4.0)
-            mysnu._wait_until(browser, lambda h, p: h == "shine.snu.ac.kr")
+            if (urllib.parse.urlsplit(browser.get_url() or "").hostname or "").lower() != "shine.snu.ac.kr":
+                sso.lost(sso.SHINE.name, "고지서 화면이 학사정보로 열리지 않았어")
             if browser.eval_js(_post_form_js(fields, user_placeholder), mutating=True) != "posted":
                 raise RuntimeError("마이스누 화면에서 학생 정보를 찾지 못해 고지서를 열지 못했어.")
             deadline = time.monotonic() + wait_sec

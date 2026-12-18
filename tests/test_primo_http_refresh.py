@@ -3,7 +3,7 @@
 Primo's own "silent login" asks the Ex Libris login relay (PDS), which answers from its own session
 cookie without the SNU SSO. Done over plain HTTP that takes well under a second instead of a headless
 browser's 15-60 s, needs no Chrome, and keeps working after the school ends the SSO session as long
-as the relay's session lives. Any unexpected hop falls back to the browser path.
+as the relay's session lives. When the walk cannot finish, the SSO itself says what that means.
 """
 
 from __future__ import annotations
@@ -20,7 +20,13 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from snu_core import auth, paths, security
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import _sso_fakes  # noqa: E402
+from snu_core import auth, paths, security, sso  # noqa: E402
 
 PRIMO = "https://snu-primo.hosted.exlibrisgroup.com"
 PDS = "https://apac-pds.hosted.exlibrisgroup.com"
@@ -125,6 +131,8 @@ class _Dir(unittest.TestCase):
         st.enter_context(mock.patch.object(paths, "browser_state_file", return_value=self.state_fp))
         st.enter_context(mock.patch.object(paths, "auth_file", return_value=self.auth_fp))
         st.enter_context(mock.patch.object(paths, "browser_operation_lock", contextlib.nullcontext))
+        st.enter_context(mock.patch.object(auth, "get_browser_adapter", side_effect=AssertionError("a browser was opened")))
+        st.enter_context(_sso_fakes.no_network_probe())
 
     def _run(self, site: _FakeSite, verified: bool = True):
         with mock.patch.object(security, "build_safe_opener", side_effect=site.build), \
@@ -317,10 +325,10 @@ class LoginChainTest(_Dir):
     def test_every_session_ended_is_a_lost_login_at_once(self):
         with self.assertRaises(auth.AuthRequiredError) as ctx:
             self._run(_ChainSite(homepage="none", sso="dead"), with_homepage_cookie=False)
-        self.assertNotIsInstance(ctx.exception, auth.BrowserUnavailableError)
+        self.assertIsInstance(ctx.exception, sso.SignedOut)
         self.assertIn("snu auth login --mobile", str(ctx.exception))
 
-    def test_sso_error_code_is_left_to_the_browser_path(self):
+    def test_sso_error_code_is_left_to_the_sso_check(self):
         # it may be a passing server fault, not an ended login
         self.assertIsNone(self._run(_ChainSite(homepage="none", sso="refused"), with_homepage_cookie=False))
 
@@ -334,49 +342,46 @@ class LoginChainTest(_Dir):
         self.assertTrue(all("?" not in (ref or "") for _u, _m, ref in site.sent))
 
 
-class _Opened(Exception):
-    pass
-
-
-class RefreshUsesHttpFirstTest(_Dir):
+class RefreshTest(_Dir):
     def _prev(self, user):
         self.auth_fp.write_text(json.dumps({"jwt": jwt_for(user)}), encoding="utf-8")
 
-    def _refresh(self, relay, **kw):
-        with mock.patch.object(auth, "_primo_jwt_over_http", return_value=relay) as m, \
-                mock.patch.object(auth, "get_browser_adapter", side_effect=_Opened):
-            try:
-                return auth.refresh_user_jwt(**kw), m
-            except _Opened:
-                return "browser", m
+    def _refresh(self, relay):
+        with mock.patch.object(auth, "_primo_jwt_over_http", return_value=relay) as m:
+            return auth.refresh_user_jwt(), m
 
-    def test_no_browser_when_the_relay_answers_for_the_same_student(self):
+    def test_the_relays_pass_for_the_same_student_is_saved(self):
         self._prev("student-a")
         got, _ = self._refresh((TOKEN, STATE["cookies"]))
         self.assertEqual(got, TOKEN)
         self.assertEqual(json.loads(self.auth_fp.read_text())["jwt"], TOKEN)
-        self.assertEqual(json.loads(self.state_fp.read_text())["cookies"], STATE["cookies"])
+        key = lambda c: (c["domain"], c["name"])  # noqa: E731
+        self.assertEqual(sorted(json.loads(self.state_fp.read_text())["cookies"], key=key), sorted(STATE["cookies"], key=key))
 
-    def test_another_students_token_is_not_taken(self):
+    def test_another_students_pass_is_not_taken(self):
         self._prev("student-b")
-        got, _ = self._refresh((TOKEN, STATE["cookies"]))
-        self.assertEqual(got, "browser")
+        with self.assertRaises(auth.AuthRequiredError) as ctx:
+            self._refresh((TOKEN, STATE["cookies"]))
+        self.assertIn("다른 계정", str(ctx.exception))
         self.assertEqual(json.loads(self.auth_fp.read_text())["jwt"], jwt_for("student-b"))  # nothing saved
 
-    def test_no_earlier_token_to_compare_with(self):
+    def test_first_pass_after_a_login_is_taken(self):
         got, _ = self._refresh((TOKEN, STATE["cookies"]))
-        self.assertEqual(got, "browser")
+        self.assertEqual(got, TOKEN)
+        self.assertEqual(json.loads(self.auth_fp.read_text())["jwt"], TOKEN)
 
-    def test_save_right_after_a_login_goes_the_browser_way(self):
+    def test_a_walk_that_cannot_finish_is_judged_by_the_sso(self):
         self._prev("student-a")
-        got, m = self._refresh((TOKEN, STATE["cookies"]), state_file=self.state_fp)
-        self.assertEqual(got, "browser")
-        m.assert_not_called()
+        for fake, err in ((_sso_fakes.alive, sso.SiteRefused), (_sso_fakes.signed_out, sso.SignedOut),
+                          (lambda: _sso_fakes.sso_says(sso.UNKNOWN), sso.CheckFailed)):
+            with self.subTest(err=err.__name__), fake(), self.assertRaises(err):
+                self._refresh(None)
+        self.assertEqual(json.loads(self.auth_fp.read_text())["jwt"], jwt_for("student-a"))
 
-    def test_browser_when_the_relay_has_no_session(self):
-        self._prev("student-a")
-        got, _ = self._refresh(None)
-        self.assertEqual(got, "browser")
+    def test_no_saved_login(self):
+        self.state_fp.unlink()
+        with self.assertRaises(sso.SignedOut):
+            self._refresh((TOKEN, STATE["cookies"]))
 
 
 class _SetCookieResponse:
@@ -489,38 +494,6 @@ class RelayFormTest(unittest.TestCase):
         self.assertIsNone(auth._relay_form(page, "https://lib.snu.ac.kr/passni/sso/spLogin.php"))
 
 
-class BrowserFallbackSameStudentTest(_Dir):
-    def test_someone_elses_token_from_the_browser_is_not_saved(self):
-        self.auth_fp.write_text(json.dumps({"jwt": jwt_for("student-a")}), encoding="utf-8")
-        other = jwt_for("student-b", userName="B")
-
-        class Browser:
-            def load_state(self, fp):
-                return True
-
-            def open_url(self, url, wait_sec=0):
-                pass
-
-            def get_url(self):
-                return "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account?vid=82SNU"
-
-            def wait(self, s):
-                pass
-
-            def close(self):
-                pass
-
-        with mock.patch.object(auth, "_primo_jwt_over_http", return_value=None), \
-                mock.patch.object(auth, "get_browser_adapter", return_value=Browser()), \
-                mock.patch.object(auth, "_extract_jwt_from_adapter", return_value=other), \
-                mock.patch.object(auth, "verify_candidate_user_jwt", return_value={"user": "student-b"}), \
-                mock.patch.object(paths, "commit_primo_session_pair", side_effect=AssertionError("saved")):
-            with self.assertRaises(auth.AuthRequiredError) as ctx:
-                auth.refresh_user_jwt()
-        self.assertIn("다른 계정", str(ctx.exception))
-        self.assertEqual(json.loads(self.auth_fp.read_text())["jwt"], jwt_for("student-a"))
-
-
 class RefusedTokenTest(unittest.TestCase):
     def _call(self, answers):
         import io as _io
@@ -534,20 +507,20 @@ class RefusedTokenTest(unittest.TestCase):
                 raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, _io.BytesIO(b""))
             return a
 
-        tokens = {"saved": jwt_for("s", t=0), "http": jwt_for("s", t=1), "browser": jwt_for("s", t=2)}
+        tokens = {"saved": jwt_for("s", t=0), "renewed": jwt_for("s", t=1)}
         self.tokens = tokens
 
-        def get_user_jwt(force_refresh=False, *, browser=False):
-            return tokens["browser"] if browser else (tokens["http"] if force_refresh else tokens["saved"])
+        def get_user_jwt(force_refresh=False):
+            return tokens["renewed"] if force_refresh else tokens["saved"]
 
         with mock.patch.object(auth, "http_json", side_effect=http_json), \
                 mock.patch.object(auth, "get_user_jwt", side_effect=get_user_jwt):
             return auth.authed_primo_call("myaccount/counters"), calls
 
-    def test_second_refusal_tries_a_browser_token(self):
-        got, calls = self._call([401, 401, {"ok": 1}])
+    def test_refused_pass_is_renewed_once(self):
+        got, calls = self._call([401, {"ok": 1}])
         self.assertEqual(got, {"ok": 1})
-        self.assertEqual(calls, [self.tokens["saved"], self.tokens["http"], self.tokens["browser"]])
+        self.assertEqual(calls, [self.tokens["saved"], self.tokens["renewed"]])
 
     def test_retry_for_another_student_is_not_sent(self):
         import io as _io
@@ -558,20 +531,22 @@ class RefusedTokenTest(unittest.TestCase):
             sent.append(token)
             raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, _io.BytesIO(b""))
 
-        def get_user_jwt(force_refresh=False, *, browser=False):
+        def get_user_jwt(force_refresh=False):
             return jwt_for("student-a") if not force_refresh else jwt_for("student-b")
 
         with mock.patch.object(auth, "http_json", side_effect=http_json), \
                 mock.patch.object(auth, "get_user_jwt", side_effect=get_user_jwt):
-            with self.assertRaises(auth.AuthRequiredError) as ctx:
+            with self.assertRaises(sso.LoginChanged):
                 auth.authed_primo_call("myaccount/loans/renew", method="POST", body={})
         self.assertEqual(sent, [jwt_for("student-a")])  # nothing went out with student B's token
-        self.assertIn("다른 계정", str(ctx.exception))
 
-    def test_plain_words_when_every_token_is_refused(self):
-        with self.assertRaises(RuntimeError) as ctx:
-            self._call([401, 401, 401])
-        self.assertIn("잠시 뒤", str(ctx.exception))
+    def test_a_new_pass_refused_too_is_judged_by_the_sso(self):
+        # the library keeps its own session: its refusal alone says nothing about the SSO login
+        with _sso_fakes.alive(), self.assertRaises(sso.SiteRefused) as ctx:
+            self._call([401, 401])
+        self.assertIn("다시 로그인할 필요는 없어", str(ctx.exception))
+        with _sso_fakes.signed_out(), self.assertRaises(sso.SignedOut):
+            self._call([401, 401])
 
 
 class AccountReadCacheTest(unittest.TestCase):
@@ -610,7 +585,7 @@ class UnescapeTest(unittest.TestCase):
 
 
 class DamagedStateTest(_Dir):
-    def test_cookies_not_a_list_falls_back(self):
+    def test_cookies_not_a_list_is_no_pass(self):
         self.state_fp.write_text(json.dumps({"cookies": 1}), encoding="utf-8")
         self.assertIsNone(auth._primo_jwt_over_http(self.state_fp))
 
@@ -625,9 +600,20 @@ class CommitTest(_Dir):
     def test_pair_written_together(self):
         cookies = [{"name": "PDS_HANDLE", "value": "new", "domain": ".hosted.exlibrisgroup.com", "path": "/"}]
         self.assertTrue(paths.commit_primo_state_pair(cookies, TOKEN))
-        self.assertEqual(json.loads(self.state_fp.read_text())["cookies"], cookies)
+        # the library's cookie replaced; the SSO login kept as saved
+        self.assertEqual(json.loads(self.state_fp.read_text())["cookies"], [STATE["cookies"][1], cookies[0]])
         self.assertEqual(json.loads(self.auth_fp.read_text())["jwt"], TOKEN)
         self.assertEqual(list(self.dir.glob(".primo_pair.*")), [])
+
+    def test_a_session_saved_meanwhile_for_the_same_login_is_kept(self):
+        # the walk started from the old file; eTL saved its session before the walk finished
+        etl = {"name": "_normandy_session", "value": "etl", "domain": "myetl.snu.ac.kr", "path": "/"}
+        st = json.loads(self.state_fp.read_text())
+        st["cookies"].append(etl)
+        self.state_fp.write_text(json.dumps(st), encoding="utf-8")
+        walk = [STATE["cookies"][1], {"name": "PDS_HANDLE", "value": "new", "domain": ".hosted.exlibrisgroup.com", "path": "/"}]
+        self.assertTrue(paths.commit_primo_state_pair(walk, TOKEN))
+        self.assertIn(etl, json.loads(self.state_fp.read_text())["cookies"])
 
     def test_state_rolled_back_when_the_token_cannot_be_written(self):
         before = self.state_fp.read_text()

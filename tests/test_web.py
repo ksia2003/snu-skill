@@ -9,7 +9,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from snu_core import auth, paths, registry, security, web
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import _sso_fakes  # noqa: E402
+from snu_core import auth, paths, registry, security, sso, web  # noqa: E402
 
 SNAP = {"url": "https://health4u.snu.ac.kr/index.do", "title": "보건진료소", "text": "오늘의 진료과목",
         "elements": [{"ref": "e1", "kind": "link", "label": "진료예약", "href": "https://health4u.snu.ac.kr/appointment"}],
@@ -55,11 +61,12 @@ class _Tmp(unittest.TestCase):
         self.addCleanup(self._d.cleanup)
         st = contextlib.ExitStack()
         state = self.dir / "browser_state.json"
-        state.write_text("{}", encoding="utf-8")
+        state.write_text('{"cookies": []}', encoding="utf-8")
         st.enter_context(mock.patch.object(paths, "browser_state_file", return_value=state))
         st.enter_context(mock.patch.object(paths, "get_data_dir", return_value=self.dir))
         st.enter_context(mock.patch.object(paths, "browser_operation_lock", contextlib.nullcontext))
         st.enter_context(mock.patch.object(web, "_login_fingerprint", side_effect=lambda: self.login))
+        st.enter_context(_sso_fakes.public_dns())
         self.addCleanup(st.close)
         self.login = "login-A"
         paths.write_private_json(self.dir / "web_session.json", {"login": "login-A"})
@@ -85,10 +92,22 @@ class OpenTest(_Tmp):
 
     def test_interactive_login_page_asks_for_phone_login(self):
         b = FakeBrowser(urls=["https://nsso.snu.ac.kr/sso/usr/snu/mfa/login/view"])
-        with mock.patch.object(auth, "_is_interactive_nsso_login_page", return_value=True):
-            with self.assertRaises(auth.AuthRequiredError) as ctx:
-                self.session(b).open("https://health4u.snu.ac.kr/appointment")
+        with _sso_fakes.signed_out(), self.assertRaises(sso.SignedOut) as ctx:
+            self.session(b).open("https://health4u.snu.ac.kr/appointment")
         self.assertIn("--mobile", str(ctx.exception))
+
+    def test_relay_page_that_moves_on_opens_normally(self):
+        b = FakeBrowser(urls=["https://nsso.snu.ac.kr/sso/usr/login/link", "https://health4u.snu.ac.kr/index.do"])
+        b.eval_js = lambda expr, await_promise=True, *, mutating=False: json.dumps(SNAP) if "maxText, maxEls" in expr else False
+        with _sso_fakes.no_network_probe():
+            self.assertTrue(self.session(b).open("https://health4u.snu.ac.kr/")["ok"])
+
+    def test_relay_page_that_stays_is_judged_by_the_sso(self):
+        for fake, err in ((_sso_fakes.signed_out, sso.SignedOut), (_sso_fakes.alive, sso.SiteRefused)):
+            b = FakeBrowser(urls=["https://nsso.snu.ac.kr/sso/usr/login/link"])
+            b.eval_js = lambda *a, **k: False  # no sign-in fields on the relay page
+            with self.subTest(err=err.__name__), fake(), self.assertRaises(err):
+                self.session(b).open("https://health4u.snu.ac.kr/")
 
     def test_no_saved_login(self):
         paths.browser_state_file().unlink()

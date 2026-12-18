@@ -26,7 +26,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, library, paths, security
+from . import auth, library, paths, security, sso
 
 ALLOWED_SUFFIX = "snu.ac.kr"
 ALLOWED_HOSTS = frozenset({"snu-primo.hosted.exlibrisgroup.com"})
@@ -167,9 +167,9 @@ def _session_file() -> Path:
 
 
 def _login_fingerprint() -> str:
-    from .mysnu import _sso_fingerprint
+    from . import sso
 
-    return _sso_fingerprint(paths.browser_state_file()) or ""
+    return sso.current().require_saved()
 
 
 def _default_browser(existing: bool) -> Any:
@@ -253,28 +253,23 @@ class WebSession:
     # -- public operations ------------------------------------------------
     def open(self, url: str, *, settle_sec: float = 3.0) -> dict[str, Any]:
         target = _check_url(url)
-        state_fp = paths.browser_state_file()
-        if not state_fp.exists():
-            raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`로 로그인하고 `snu auth save`로 저장해 줘.")
+        if not paths.browser_state_file().exists():
+            raise sso.SignedOut(sso.NO_LOGIN_MESSAGE)
 
         def go(b: Any) -> dict[str, Any]:
+            # the saved login, read once and checked as this action's, before anything is touched
+            bound = sso.current()
+            state = bound.saved_state()
             # until this open succeeds, the tab holds nothing that later calls may read
             paths.write_private_json(_session_file(), {})
-            if not b.load_state(state_fp):
-                raise auth.AuthRequiredError("저장된 서울대 로그인으로 브라우저를 열지 못했어. 다시 로그인해 줘.")
+            with paths.private_temp_json({"cookies": state.get("cookies") or [], "origins": state.get("origins") or []}) as checked:
+                if not b.load_state(checked):
+                    # the browser refused the cookies: a browser problem, the login itself is untouched
+                    raise auth.BrowserUnavailableError(
+                        "브라우저가 저장된 로그인을 받지 못했어. 로그인은 그대로니 잠시 뒤 다시 열어 줘."
+                    )
             b.open_url(target, wait_sec=settle_sec)
-            # follow SSO relays; stop at an interactive login page
-            for tick in range(1, 11):
-                cur = b.get_url() or ""
-                host = (urllib.parse.urlparse(cur).hostname or "").lower()
-                if host == "nsso.snu.ac.kr" or host.endswith(".nsso.snu.ac.kr"):
-                    if auth._is_interactive_nsso_login_page(b, cur, nsso_ticks=tick):
-                        raise auth.AuthRequiredError(
-                            "서울대 통합 로그인이 필요해. `snu auth login --mobile`(폰 승인) 후 `snu auth save`, 그다음 다시 열어 줘."
-                        )
-                    self._sleep(b, 1.0)
-                    continue
-                break
+            sso.settle_browser(b, "학교 웹 화면", wait=lambda sec: self._sleep(b, sec))
             self._guard(b)
             out = self._snapshot(b)
             paths.write_private_json(_session_file(), {"login": _login_fingerprint(), "opened_at": int(time.time())})

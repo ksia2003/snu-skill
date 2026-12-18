@@ -36,7 +36,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import auth, clock, mysnu, paths, security
+from . import auth, clock, paths, security, sso
 
 KST = clock.KST
 MAX_RESPONSE_BYTES = 6 * 1024 * 1024
@@ -79,13 +79,6 @@ SSIMS_URL = "https://ssims.snu.ac.kr/index.do"
 SFIMS_URL = "https://sfims.snu.ac.kr/voc/voc_mylist.jsp"
 
 
-def _relogin(site: dict[str, Any]) -> str:
-    return (
-        f"서울대 통합 로그인(SSO) 세션이 없거나 만료돼서 {site['name']} 사이트를 열지 못했어. "
-        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 다시 로그인한 다음 `snu auth save`로 저장해 줘."
-    )
-
-
 def state_file() -> Path:
     return paths.get_data_dir() / "facility_state.json"
 
@@ -101,67 +94,6 @@ def _keep_cookie(site: dict[str, Any], c: dict[str, Any]) -> bool:
     return str(c.get("name") or "") in (site.get("extra_cookies") or {}).get(host, ())
 
 
-def _site_logged_in_js(site: dict[str, Any]) -> str:
-    if site["key"] == "ssims":
-        # logged in: the identity <select> carries the person number in data-persno
-        return "(function(){var s=document.getElementById('SPACE_BIZTP_FG');if(!s)return '';var o=s.querySelector('option[data-persno]');return o&&o.getAttribute('data-persno')?'Y':'';})()"
-    return "(function(){try{return (typeof _USER_ID!=='undefined'&&_USER_ID)?'Y':''}catch(e){return ''}})()"
-
-
-def _wait_for_site(browser: Any, site: dict[str, Any], *, ticks: int = 30) -> str:
-    wait_fn = getattr(browser, "wait", time.sleep)
-    nsso_ticks = 0
-    for _ in range(ticks):
-        cur = browser.get_url() or ""
-        p = urllib.parse.urlparse(cur)
-        host = (p.hostname or "").lower()
-        path = p.path or ""
-        if host == "nsso.snu.ac.kr" or host.endswith(".nsso.snu.ac.kr"):
-            nsso_ticks += 1
-            if auth._is_interactive_nsso_login_page(browser, cur, nsso_ticks=nsso_ticks):
-                raise auth.AuthRequiredError(_relogin(site))
-            wait_fn(1.0)
-            continue
-        nsso_ticks = 0
-        if p.scheme.lower() == "https" and host == site["host"] and path.startswith(site["landing"]) and "SSOService" not in path:
-            try:
-                ok = browser.eval_js(_site_logged_in_js(site), await_promise=False)
-            except Exception:
-                ok = ""
-            if ok == "Y":
-                return cur
-        wait_fn(1.0)
-    raise auth.AuthRequiredError(
-        f"{site['name']} 사이트까지 로그인된 상태로 들어가지 못했어. 로그인이 풀렸을 수 있으니 "
-        "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 다시 저장해 줘."
-    )
-
-
-_SSO_HOSTS = ("nsso.snu.ac.kr",)
-_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-
-def _auto_form(text: str) -> tuple[str, dict[str, str]] | None:
-    """The auto-submitting SSO relay form of a page (frmSSO / loginForm), if any."""
-    m = re.search(r'<form\b[^>]*\bname="(frmSSO|loginForm)"[^>]*>(.*?)(?:</form>|$)', text or "", re.S | re.I)
-    if not m:
-        return None
-    tag = re.search(r"<form\b[^>]*>", m.group(0), re.I).group(0)
-    act = re.search(r'\baction="([^"]*)"', tag)
-    action = html_lib.unescape(act.group(1)) if act else ""
-    if m.group(1) == "loginForm" and not action:
-        if "SSOService.do" not in (text or ""):
-            return None
-        action = "/SSOService.do"
-    fields: dict[str, str] = {}
-    for inp in re.findall(r"<input\b[^>]*>", m.group(2), re.I):
-        n = re.search(r'\bname="([^"]*)"', inp)
-        v = re.search(r'\bvalue="([^"]*)"', inp)
-        if n:
-            fields[html_lib.unescape(n.group(1))] = html_lib.unescape(v.group(1)) if v else ""
-    return action, fields
-
-
 def _logged_in_html(site: dict[str, Any], text: str) -> bool:
     if site["key"] == "ssims":
         m = re.search(r"if\(\s*'([^']*)'\s*!=\s*''\s*\)", text or "")
@@ -170,107 +102,33 @@ def _logged_in_html(site: dict[str, Any], text: str) -> bool:
     return bool(m and m.group(1))
 
 
-def _establish_cookies_http(site: dict[str, Any], *, opener: Any = None) -> list[dict[str, Any]]:
-    """Follow the site's SSO relay (site -> nsso -> site) with plain HTTP and the saved SSO cookies."""
-    state_fp = paths.browser_state_file()
-    st = paths.read_private_json(state_fp) or {}
-    sso_cookies = [
-        c for c in (st.get("cookies") or [])
-        if isinstance(c, dict) and _cookie_host(c) in ("nsso.snu.ac.kr", "snu.ac.kr")
-    ]
-    if opener is None:
-        if not sso_cookies:
-            raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
-        opener = auth.build_cookie_opener_from_cookies(sso_cookies, require_https=True)
+def _sso_site(site: dict[str, Any]) -> sso.Site:
+    """The site's SSO handoff (`references/login.md` §3). The report site needs its own relay
+    (site `SSOService.do` -> SSO -> site) to have run even when its pages already show the student."""
 
-    def go(url: str, data: dict[str, str] | None, referer: str) -> tuple[str, str]:
-        body = urllib.parse.urlencode(data).encode("utf-8") if data is not None else None
-        headers = {"User-Agent": _UA}
-        if referer:
-            headers["Referer"] = referer
-        if body is not None:
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-        req = urllib.request.Request(url, data=body, method="POST" if body is not None else "GET", headers=headers)
-        with opener.open(req, timeout=30) as resp:
-            return resp.geturl() or url, resp.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
+    def relayed(w: sso.Walk) -> bool:
+        return any((urllib.parse.urlsplit(u).hostname or "").lower() == sso.SSO_HOST for u in w.visited)
 
-    cur, text = go(site["entry"], None, "")
-    relayed = not site.get("relay_always")
-    for _ in range(8):
-        host = (urllib.parse.urlparse(cur).hostname or "").lower()
-        if host == site["host"] and _logged_in_html(site, text) and relayed:
-            break
-        form = _auto_form(text)
-        if form is None:
-            if host == site["host"]:
-                # relay ended on another page of the site (e.g. the staff main page): open the entry again
-                cur, text = go(site["entry"], None, "")
-                if _logged_in_html(site, text):
-                    break
-            if host in _SSO_HOSTS and ("login/view" in cur or 'type="password"' in text):
-                raise auth.AuthRequiredError(_relogin(site))
-            raise auth.AuthRequiredError(_relogin(site))
-        action, fields = form
-        target = urllib.parse.urljoin(cur, action)
-        thost = (urllib.parse.urlparse(target).hostname or "").lower()
-        if urllib.parse.urlparse(target).scheme != "https" or thost not in (site["host"],) + _SSO_HOSTS:
-            raise auth.AuthRequiredError(_relogin(site))
-        if thost == site["host"] and "SSOService" in target and "pname=" in target:
-            relayed = True
-        cur, text = go(target, fields, cur)
-    else:
-        raise auth.AuthRequiredError(_relogin(site))
-    if not _logged_in_html(site, text):
-        raise auth.AuthRequiredError(_relogin(site))
-    jar = None
-    for h in getattr(opener, "handlers", []):
-        if isinstance(h, urllib.request.HTTPCookieProcessor):
-            jar = h.cookiejar
-    out = []
-    extra = site.get("extra_cookies") or {}
-    for c in jar or []:
-        dom = (c.domain or "").lstrip(".").lower()
-        if dom == site["host"] or c.name in extra.get(dom, ()):
-            out.append({
-                "domain": c.domain, "name": c.name, "value": c.value, "path": c.path or "/",
-                "secure": bool(c.secure), "expires": c.expires if c.expires else -1,
-            })
-    if not any(c["name"] == "JSESSIONID" for c in out):
-        raise auth.AuthRequiredError(_relogin(site))
-    return out
+    def done(w: sso.Walk, p: sso.Page) -> bool:
+        return _logged_in_html(site, p.text) and (not site.get("relay_always") or relayed(w))
+
+    def step(w: sso.Walk, p: sso.Page) -> sso.Page | None:
+        # the relay can end on another page of the site (e.g. the staff main page): open the entry once more
+        if p.host == site["host"] and not p.forms() and not w.visited.count(site["entry"]) > 1:
+            return w.fetch(site["entry"])
+        return None
+
+    return sso.Site(
+        key=site["key"], name=site["name"], hosts=frozenset({site["host"]}),
+        start=lambda w: w.fetch(site["entry"]), done=done, auto_forms=("loginForm",), step=step,
+    )
 
 
 def _establish_any(site: dict[str, Any]) -> list[dict[str, Any]]:
-    """Plain-HTTP SSO relay first (fast, no browser); the headless browser only if that fails."""
-    try:
-        return _establish_cookies_http(site)
-    except auth.AuthRequiredError:
-        if site["key"] == "sfims":
-            raise
-    except (urllib.error.URLError, OSError, ValueError):
-        pass
-    return _establish_cookies(site)
-
-
-def _establish_cookies(site: dict[str, Any]) -> list[dict[str, Any]]:
-    from .adapters.browser import get_browser_adapter
-
-    state_fp = paths.browser_state_file()
-    if not state_fp.exists():
-        raise auth.AuthRequiredError("저장된 서울대 로그인 정보가 없어. `snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003)으로 로그인하고 `snu auth save`로 저장해 줘.")
-    with paths.browser_operation_lock():
-        browser = get_browser_adapter(headless=True, keep_alive=False, tab_role="ephemeral")
-        try:
-            if not browser.load_state(state_fp):
-                raise auth.AuthRequiredError(_relogin(site))
-            browser.open_url(site["entry"], wait_sec=3.0)
-            _wait_for_site(browser, site)
-            captured = auth.capture_browser_cookies(browser, label=f"{site['key']}", site_name=site['name'])
-        finally:
-            browser.close()
-    cookies = [c for c in captured if _keep_cookie(site, c)]
-    if not any(str(c.get("name")) == "JSESSIONID" for c in cookies):
-        raise auth.AuthRequiredError(_relogin(site))
+    """A new session on the site, handed over from the saved SSO login without a browser."""
+    cookies = [c for c in sso.enter(_sso_site(site)) if _keep_cookie(site, c)]
+    if not any(c.get("name") == "JSESSIONID" for c in cookies):
+        sso.lost(site["name"], "세션을 받지 못했어")
     return cookies
 
 
@@ -347,6 +205,7 @@ class SiteClient:
         establish: Callable[[], list[dict[str, Any]]] | None = None,
         opener_factory: Callable[[list[dict[str, Any]]], Any] | None = None,
     ) -> None:
+        self._login = sso.current()  # the login this action belongs to (shared within one command)
         self.site = site
         self._establish = establish or (lambda: _establish_any(site))
         self._opener_factory = opener_factory or _build_opener
@@ -354,49 +213,48 @@ class SiteClient:
         self.cache: dict[str, Any] = {}
 
     # -- cookie cache --------------------------------------------------------
-    def _load_cached(self) -> list[dict[str, Any]] | None:
+    def _load_cached(self, expected: str) -> list[dict[str, Any]] | None:
         cache = paths.read_private_json(state_file())
         if not isinstance(cache, dict):
             return None
         entry = cache.get(self.site["key"])
         if not isinstance(entry, dict):
             return None
-        fp = mysnu._sso_fingerprint(paths.browser_state_file())
+        fp = expected
         if not fp or entry.get("sso_fingerprint") != fp:
             return None
         cookies = [c for c in (entry.get("cookies") or []) if isinstance(c, dict) and _keep_cookie(self.site, c)]
         return cookies or None
 
-    def _save_cache(self, cookies: list[dict[str, Any]]) -> None:
-        try:
+    def _save_cache(self, cookies: list[dict[str, Any]], opened_from: str) -> None:
+        def write() -> None:
             cache = paths.read_private_json(state_file()) or {}
             if not isinstance(cache, dict):
                 cache = {}
             cache[self.site["key"]] = {
-                "sso_fingerprint": mysnu._sso_fingerprint(paths.browser_state_file()),
+                "sso_fingerprint": opened_from,
                 "saved_at": int(time.time()),
                 "cookies": cookies,
             }
             paths.write_private_json(state_file(), cache)
+
+        try:
+            sso.save_if_same(opened_from, write)  # not tied to a login saved while the site opened
         except Exception:
             pass
 
     def _drop_cache(self) -> None:
-        try:
-            cache = paths.read_private_json(state_file()) or {}
-            if isinstance(cache, dict) and self.site["key"] in cache:
-                cache.pop(self.site["key"], None)
-                paths.write_private_json(state_file(), cache)
-        except Exception:
-            pass
+        sso.drop_if_same(state_file(), self._login.fp, key=self.site["key"])
 
     def _get_opener(self, *, fresh: bool) -> Any:
         if self._opener is not None and not fresh:
             return self._opener
-        cookies = None if fresh else self._load_cached()
+        opened_from = self._login.hold()
+        cookies = None if fresh else self._load_cached(opened_from)
         if cookies is None:
-            cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _keep_cookie(self.site, c)]
-            self._save_cache(cookies)
+            with self._login.active():  # entered with this action's login, whatever was saved since
+                cookies = [c for c in (self._establish() or []) if isinstance(c, dict) and _keep_cookie(self.site, c)]
+            self._save_cache(cookies, opened_from)
         self._opener = self._opener_factory(cookies)
         return self._opener
 
@@ -465,7 +323,7 @@ class SiteClient:
             return self._send(self._get_opener(fresh=True), path, data, want, referer, content_type)
         except SessionExpired:
             self._drop_cache()
-            raise auth.AuthRequiredError(_relogin(self.site)) from None
+            sso.lost(self.site["name"], "새로 들어가도 세션이 바로 끊겼어")
 
     def json(self, path: str, data: dict[str, Any] | None = None, *, referer: str = "") -> Any:
         return self._call(path, data or {}, "json", referer)
@@ -663,7 +521,7 @@ class Ssims:
         if not persno:
             # Only a signed-out page means a new login; a page we can't read is a site change.
             if _looks_logged_out(SSIMS, page):
-                raise auth.AuthRequiredError(_relogin(SSIMS))
+                sso.lost(SSIMS["name"], "내 정보 화면이 로그인 전 화면으로 나왔어")
             raise SiteError("예약하샤 내 정보 화면에서 본인 번호를 찾지 못했어. 사이트 화면이 바뀐 것 같아.")
         opts = _data(self.c.json("/resvuser/main/getBiztpFgList.do", {"S_PERS_NO": persno}))
         if not opts:
@@ -1534,6 +1392,8 @@ def facility_book(
             s.c.upload("/attachFile/fileUpload.do", {"targetElementId": "gyro_dropzone"}, files_mp,
                        tail={"space_file_grp_no": resno, "space_file_fg": "CM06000003"}, want="text")
             out["attachments_uploaded"] = [f["name"] for f in upload]
+        except sso.SESSION_ERRORS:
+            raise
         except Exception as e:  # the booking itself already went through
             out.setdefault("problems", []).append(f"첨부파일을 올리지 못했어: {e}. 예약하샤 마이페이지에서 직접 올려 줘.")
     out["message"] = (
@@ -1961,7 +1821,7 @@ def facility_repair_cancel(*, report_id: Any, execute: bool = False, client: Any
     uid = _voc_page_private(page)["user_id"]
     if not uid:
         if _looks_logged_out(SFIMS, page):
-            raise auth.AuthRequiredError(_relogin(SFIMS))
+            sso.lost(SFIMS["name"], "신고 화면이 로그인 전 화면으로 나왔어")
         raise SiteError("시설고장신고 화면에서 본인 아이디를 찾지 못했어. 사이트 화면이 바뀐 것 같아.")
     resp = _s(sf.c.text(VOC_AJAX, {"job_div": "delUserVoc", "recv_seq": rid, "user_id": uid}))
     out["executed"] = True

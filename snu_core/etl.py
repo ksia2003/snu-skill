@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import auth, clock, library, paths, security
+from . import auth, clock, library, paths, security, sso
 from .adapters import delivery, pdf
 
 KST = clock.KST
@@ -469,6 +469,8 @@ def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple
     _assert_myetl_https_url(full_url)
 
     tok, tok_src = auth.get_configured_etl_token()
+    bound = sso.current()
+    bound.hold_value("etl_credential", auth.etl_credential_id(tok))  # one token (or the SSO) per action
     base_headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
         "Accept": "application/json",
@@ -500,9 +502,11 @@ def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple
                 raise _CanvasForbiddenError("해당 과목 메뉴 또는 자료에 대한 접근 권한이 제한되어 있어.") from e
             raise
 
-    # Cookie-based SNU SSO session mode
+    # Cookie-based SNU SSO session mode: every request of the action, the retry after a renewal
+    # too, goes out only under the action's login (even when that is "no SSO login").
+    opened_from = bound.hold()
     for attempt in range(2):
-        opener = auth.build_cookie_opener_from_state(require_https=True)
+        opener, _fp = auth.etl_cookie_opener(opened_from)
         req = urllib.request.Request(
             full_url,
             headers={**base_headers, "X-Requested-With": "XMLHttpRequest"},
@@ -540,15 +544,11 @@ def _myetl_request_raw(url_or_path: str, *, allow_refresh: bool = True) -> tuple
 
         if need_refresh:
             if attempt == 0 and allow_refresh:
-                auth.refresh_etl_session()
+                auth.refresh_etl_session(opened_from=opened_from)
                 continue
-            raise auth.AuthRequiredError(
-                "서울대 eTL 로그인이 필요해. "
-                "`snu auth login --mobile`(휴대폰 승인\ue002, 도구 \ue000auth_mobile_login\ue001 → \ue000auth_save\ue001\ue003) 후 `snu auth save`로 로그인하거나 "
-                "`snu auth etl-token`으로 eTL 개인 액세스 토큰을 등록해 줘."
-            )
+            sso.lost("eTL", "새로 들어가도 eTL이 세션을 받아 주지 않았어")
 
-    raise auth.AuthRequiredError("서울대 eTL 인증 세션을 확인하지 못했어.")
+    sso.lost("eTL", "eTL 세션을 확인하지 못했어")
 
 
 def _extract_canvas_error_detail(payload: Any) -> str:
@@ -573,7 +573,7 @@ def _myetl_get_json(path_and_query: str) -> Any:
 
 
 def _myetl_paginated_list_with_meta(
-    path_and_query: str, *, max_items: int = 100
+    path_and_query: str, *, max_items: int = 100, strict: bool = False
 ) -> tuple[list[dict[str, Any]], bool]:
     items: list[dict[str, Any]] = []
     next_target: str | None = path_and_query
@@ -585,6 +585,8 @@ def _myetl_paginated_list_with_meta(
         if not isinstance(batch, list):
             raise RuntimeError(f"eTL 목록 조회 응답 오류: {_extract_canvas_error_detail(batch)}")
         for idx, entry in enumerate(batch):
+            if strict and not isinstance(entry, dict):
+                raise RuntimeError("eTL 목록에 알아볼 수 없는 항목이 있어.")
             if isinstance(entry, dict):
                 items.append(entry)
                 if len(items) >= max_items:
@@ -894,6 +896,40 @@ def parse_as_of(raw: str, *, now: dt.datetime | None = None) -> dt.datetime | No
     return moment
 
 
+def _courses_due_between(start: dt.datetime, end: dt.datetime) -> set[str] | None:
+    """Ids of the courses with something due between `start` and `end`, from Canvas's planner: one
+    request across every course instead of two per course (25 courses took 30 s). None when the
+    planner can't tell, so the caller reads every course as before."""
+    query = urllib.parse.urlencode({
+        # whole days with a day to spare: the planner reads dates in the account's time zone
+        "start_date": (start - dt.timedelta(days=1)).strftime("%Y-%m-%d"),
+        "end_date": (end + dt.timedelta(days=1)).strftime("%Y-%m-%d"),
+        "per_page": 100,
+    })
+    try:
+        items, truncated = _myetl_paginated_list_with_meta(f"api/v1/planner/items?{query}", max_items=1000, strict=True)
+    except sso.SESSION_ERRORS:
+        raise
+    except Exception:  # noqa: BLE001 - no planner answer: read every course
+        return None
+    if truncated:
+        return None
+    courses: set[str] = set()
+    for i in items:
+        if not isinstance(i, dict):
+            return None
+        cid = i.get("course_id")
+        if cid is None or not str(cid).isdigit():
+            if i.get("plannable_type") in _PLANNER_WITHOUT_COURSE:
+                continue  # the student's own notes and calendar events belong to no course
+            return None  # a course item that doesn't say its course: read every course
+        courses.add(str(cid))
+    return courses
+
+
+_PLANNER_WITHOUT_COURSE = frozenset({"planner_note", "calendar_event"})
+
+
 def etl_upcoming(
     *,
     days: int = 14,
@@ -922,23 +958,31 @@ def etl_upcoming(
     unchecked_courses: list[dict[str, Any]] = []
     courses_truncated = False
     if course.strip():
-        target_courses = [_resolve_course_target(course)]
+        to_read = [_resolve_course_target(course)]
         total_eligible_courses = 1
     else:
         fetched_active, courses_truncated = _fetch_enrolled_courses_with_meta(state="active")
         eligible = [c for c in fetched_active if not c.get("access_restricted")]
         total_eligible_courses = len(eligible)
-        target_courses = eligible[:MAX_UPCOMING_COURSES]
-        for extra in eligible[MAX_UPCOMING_COURSES:]:
+        to_read = eligible
+        if len(eligible) > 1:
+            # every item kept below is due between the overdue floor and the horizon, so only the
+            # courses the planner lists for that span are read (and count against the cap)
+            due_in = _courses_due_between(recent_overdue_floor, horizon)
+            if due_in is not None:
+                to_read = [c for c in eligible if str(c["course_id"]) in due_in]
+        for extra in to_read[MAX_UPCOMING_COURSES:]:
             unchecked_courses.append(
                 {"course_id": extra["course_id"], "name": extra["name"], "reason": "course_cap"}
             )
+        to_read = to_read[:MAX_UPCOMING_COURSES]
+    checked_courses_count = total_eligible_courses - len(unchecked_courses)
 
     upcoming_items: list[tuple[dt.datetime, dict[str, Any]]] = []
     skipped_courses: list[dict[str, Any]] = []
     assignments_truncated = False
 
-    for c_info in target_courses:
+    for c_info in to_read:
         cid = c_info["course_id"]
         try:
             if include_submitted or replay:
@@ -1008,7 +1052,7 @@ def etl_upcoming(
         "window_days": window_days,
         "include_submitted": bool(include_submitted),
         "total_eligible_courses": total_eligible_courses,
-        "checked_courses_count": len(target_courses),
+        "checked_courses_count": checked_courses_count,
         "skipped_courses": skipped_courses,
         "unchecked_courses": unchecked_courses,
         "truncated": is_truncated,
@@ -1465,6 +1509,9 @@ def etl_download(
     _assert_myetl_https_url(raw_dl_url)
 
     tok, _ = auth.get_configured_etl_token()
+    # the file is fetched with what its details were read with (the same token, or the same login)
+    bound = sso.current()
+    bound.hold_value("etl_credential", auth.etl_credential_id(tok))
     hdrs = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
         "Accept": "*/*",
@@ -1473,7 +1520,7 @@ def etl_download(
         opener = _SAFE_OPENER
         hdrs["Authorization"] = f"Bearer {tok}"
     else:
-        opener = auth.build_cookie_opener_from_state(require_https=True)
+        opener, _fp = auth.etl_cookie_opener(bound.hold())
 
     req = urllib.request.Request(raw_dl_url, headers=hdrs)
     with opener.open(req, timeout=30) as resp:
@@ -1495,9 +1542,12 @@ def etl_download(
         first_chunk = resp.read(8192)
         head_lower = first_chunk[:512].lstrip().lower()
         if "text/html" in resp_ctype or head_lower.startswith((b"<!doctype html", b"<html")):
-            raise auth.AuthRequiredError(
-                "강의자료 파일 대신 로그인/웹 안내 페이지가 반환됐어. eTL 로그인 상태를 다시 확인해 줘."
-            )
+            if tok:
+                raise auth.AuthRequiredError(
+                    "eTL(Canvas) 액세스 토큰으로 이 강의자료를 받지 못했어(파일 대신 웹 화면이 왔어). "
+                    "토큰이 만료됐는지 확인하고 다시 발급해 줘."
+                )
+            sso.lost("eTL", "강의자료 파일 대신 웹 화면을 받았어")
         expected_body_len = declared_len
         if ext == ".pdf":
             pdf_pos = first_chunk.find(b"%PDF-")

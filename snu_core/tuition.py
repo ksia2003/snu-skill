@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from . import auth, security
+from . import security, sso
 from .mysnu import _TERM_CODES, _client, _date, _first, _int, _normalize_term, _rows, _s, _term_text
 
 PGM_BILL = "S020101"
@@ -143,7 +143,7 @@ def tuition_bill(
     def _try(label: str, fn: Callable[[], Any]) -> Any:
         try:
             return fn()
-        except auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:
             partial_errors.append(f"{label}: {security.sanitize_error_text(str(e))}")

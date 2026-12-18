@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-_PROC_THREAD_LOCK = threading.RLock()
 _THREAD_HELD_LOCKS = threading.local()
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
@@ -153,6 +152,15 @@ def browser_lock_file() -> Path:
     return get_data_dir() / "browser.lock"
 
 
+@contextlib.contextmanager
+def login_state_lock() -> Iterator[None]:
+    """Held briefly around every write of the saved login and of site sessions tied to it (and the
+    check that the login is still the one they belong to). Never held while waiting on a site or a
+    browser; taken after `browser_operation_lock` when both are held."""
+    with file_lock(get_data_dir() / "login_state.lock", timeout_sec=30.0):
+        yield
+
+
 def connector_secret_file() -> Path:
     return get_data_dir() / "connector_secret.json"
 
@@ -190,9 +198,21 @@ def chrome_login_profile_dir() -> Path:
     return _ensure_private_profile_dir("chrome-login-profile")
 
 
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock_for(key: str) -> threading.Lock:
+    with _PATH_LOCKS_GUARD:
+        return _PATH_LOCKS.setdefault(key, threading.Lock())
+
+
 @contextlib.contextmanager
 def file_lock(lock_path: Path, *, timeout_sec: float = 60.0) -> Iterator[None]:
-    """Re-entrant cross-thread and cross-process exclusive file lock."""
+    """Re-entrant cross-thread and cross-process exclusive file lock.
+
+    Each lock file has its own thread lock, so holding one (the browser, while a phone approval is
+    awaited) never holds up another (the short login-state lock); both waits honour `timeout_sec`."""
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = str(lock_path.resolve())
     held: dict[str, int] | None = getattr(_THREAD_HELD_LOCKS, "counts", None)
@@ -208,29 +228,32 @@ def file_lock(lock_path: Path, *, timeout_sec: float = 60.0) -> Iterator[None]:
             held[key] -= 1
         return
 
-    with _PROC_THREAD_LOCK:
+    deadline = time.monotonic() + max(1.0, timeout_sec)
+    too_long = f"다른 작업이 잠금을 쓰고 있어서 기다리다 멈췄어({timeout_sec:.0f}초, {lock_path.name}). 잠시 뒤 다시 해 줘."
+    thread_lock = _thread_lock_for(key)
+    if not thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise TimeoutError(too_long)
+    try:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         locked = False
         try:
-            if os.name == "nt":
-                import msvcrt  # type: ignore
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt  # type: ignore
 
-                deadline = time.monotonic() + max(1.0, timeout_sec)
-                while True:
-                    try:
                         os.lseek(fd, 0, os.SEEK_SET)
                         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(f"파일 잠금 대기 시간({timeout_sec}s)을 초과했어: {lock_path.name}")
-                        time.sleep(0.15)
-            else:
-                import fcntl
+                    else:
+                        import fcntl
 
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                locked = True
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(too_long) from None
+                    time.sleep(0.15)
 
             held[key] = 1
             try:
@@ -252,6 +275,8 @@ def file_lock(lock_path: Path, *, timeout_sec: float = 60.0) -> Iterator[None]:
                 except Exception:
                     pass
             os.close(fd)
+    finally:
+        thread_lock.release()
 
 
 @contextlib.contextmanager
@@ -362,6 +387,19 @@ def write_private_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+@contextlib.contextmanager
+def private_temp_json(payload: dict[str, Any]) -> Iterator[Path]:
+    """A short-lived owner-only JSON file in the data folder (e.g. cookies handed to a browser), removed after."""
+    fd, name = tempfile.mkstemp(dir=str(get_data_dir()), prefix=".tmp_state.", suffix=".json")
+    os.close(fd)
+    fp = Path(name)
+    try:
+        write_private_json(fp, payload)
+        yield fp
+    finally:
+        fp.unlink(missing_ok=True)
+
+
 def read_private_json(path: Path) -> dict[str, Any] | None:
     if not path.exists() or _is_link_or_junction(path):
         return None
@@ -401,14 +439,17 @@ def is_valid_browser_state_file(fp: Path) -> bool:
         return False
 
 
-# Every temp file a browser state dump is written to. A late dump (see
-# `save_browser_state`) can land after we removed the file, so leftovers are swept by name.
-CAPTURE_LABELS = ("mysnu", "career", "sugang", "krsv", "extra", "ssims", "sfims")
+# Every temp file that holds session cookies. A late browser dump (see `save_browser_state`) can
+# land after we removed the file, so leftovers are swept by name. Versions before 1.4.0 opened each
+# site in the browser and wrote `.<site>_capture.*.tmp` / `.etl_state.*.json`; those are swept too,
+# so an upgrade leaves no cookies behind.
+_OLD_CAPTURE_LABELS = ("mysnu", "career", "sugang", "krsv", "extra", "ssims", "sfims")
 _STATE_TEMP_GLOBS = (
-    *(f".{label}_capture.*.tmp" for label in CAPTURE_LABELS),
-    ".etl_state.*.json",
     ".cand_state.*.json",
+    ".tmp_state.*.json",
     ".primo_pair.*.json",
+    *(f".{label}_capture.*.tmp" for label in _OLD_CAPTURE_LABELS),
+    ".etl_state.*.json",
 )
 LATE_STATE_WAIT_SEC = 60.0
 STALE_STATE_TEMP_SEC = 600.0
@@ -460,37 +501,74 @@ def save_browser_state(browser: Any, fp: Path) -> bool:
     return wait_for_browser_state(fp, wait_sec=LATE_STATE_WAIT_SEC if late else 0.0)
 
 
-def commit_etl_browser_state(tmp_state: Path, *, invalidate_primo_jwt: bool = True) -> bool:
-    """Atomically commit validated eTL browser cookies while invalidating stale Primo JWT first (rollback on failure)."""
-    if not is_valid_browser_state_file(tmp_state):
-        return False
-    state_fp = browser_state_file()
-    auth_fp = auth_file()
-    prev_auth_data: dict[str, Any] | None = None
-    unlinked_auth = False
-
-    if invalidate_primo_jwt and auth_fp.exists():
-        if not _is_link_or_junction(auth_fp):
-            prev_auth_data = read_private_json(auth_fp)
-        # Unlink stale `auth.json` BEFORE replacing `browser_state.json`:
-        # if unlink fails (e.g. PermissionError), `browser_state.json` remains on the old account.
-        auth_fp.unlink()
-        unlinked_auth = True
-
-    try:
-        os.replace(tmp_state, state_fp)
-    except Exception:
-        if unlinked_auth and prev_auth_data is not None:
-            try:
-                write_private_json(auth_fp, prev_auth_data)
-            except Exception:
-                state_fp.unlink(missing_ok=True)
-        raise
-    return True
+# Site sessions opened from a login; a new login makes them all stale.
+_SITE_SESSION_FILES = (
+    "mysnu_state.json", "library_seat_state.json", "career_state.json", "extra_session.json",
+    "sugang_state.json", "facility_state.json",
+)
 
 
-def commit_primo_state_pair(cookies: list[dict[str, Any]], jwt_token: str) -> bool:
-    """Like `commit_primo_session_pair`, from cookies already in hand (the browserless renewal)."""
+def commit_login_state(state: dict[str, Any]) -> None:
+    """Replace the saved login with one the student just finished (already checked alive).
+
+    The previous login's library pass and site sessions go first, so nothing of one account is
+    ever used with the other's cookies; the new state is then written in one rename."""
+    if not isinstance(state, dict) or not isinstance(state.get("cookies"), list):
+        raise ValueError("login state without cookies")
+    with browser_operation_lock(), login_state_lock():
+        data_dir = get_data_dir()
+        auth_file().unlink(missing_ok=True)
+        for name in _SITE_SESSION_FILES:
+            (data_dir / name).unlink(missing_ok=True)
+        write_private_json(browser_state_file(), {"cookies": state["cookies"], "origins": state.get("origins") or []})
+
+
+def merge_site_cookies(cookies: list[dict[str, Any]], hosts: frozenset[str] | set[str], *, opened_from: str) -> None:
+    """Put one site's fresh cookies into the saved login, replacing that site's old ones only, and
+    only while the saved login is still `opened_from` (the login the site was opened with)."""
+    from . import sso  # sso imports paths
+
+    hosts = {h.lower() for h in hosts}
+
+    def host(c: dict[str, Any]) -> str:
+        return str(c.get("domain") or "").lower().lstrip(".")
+
+    with login_state_lock():
+        state = sso.read_saved_state() or {}
+        if not opened_from or sso.fingerprint(sso.sso_cookies(state)) != opened_from:
+            raise sso.LoginChanged()
+        kept = [c for c in state.get("cookies") or [] if isinstance(c, dict) and host(c) not in hosts]
+        new = [c for c in cookies if isinstance(c, dict) and host(c) in hosts]
+        write_private_json(browser_state_file(), {"cookies": kept + new, "origins": state.get("origins") or []})
+
+
+def commit_primo_state_pair(cookies: list[dict[str, Any]], jwt_token: str, *, opened_from: str | None = None) -> bool:
+    """Save the library walk's cookies and the new library pass together, rolling back on failure;
+    with `opened_from`, only while the saved login is still the one the walk started from."""
+    with login_state_lock():
+        if opened_from is not None:
+            from . import sso  # sso imports paths
+
+            if sso.fingerprint() != opened_from:
+                raise sso.LoginChanged()
+        return _commit_primo_state_pair(cookies, jwt_token)
+
+
+_LIBRARY_COOKIE_HOSTS = ("exlibrisgroup.com", "lib.snu.ac.kr", "library.snu.ac.kr")
+
+
+def _is_library_cookie(c: dict[str, Any]) -> bool:
+    host = str(c.get("domain") or "").lower().lstrip(".")
+    return any(host == h or host.endswith("." + h) for h in _LIBRARY_COOKIE_HOSTS)
+
+
+def _commit_primo_state_pair(cookies: list[dict[str, Any]], jwt_token: str) -> bool:
+    if not isinstance(cookies, list) or not all(
+        isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"].strip()
+        and isinstance(c.get("value"), str) and isinstance(c.get("domain"), str) and c["domain"].strip()
+        for c in cookies
+    ):
+        return False  # a malformed walk result is never written
     data_dir = get_data_dir()
     state_fp = browser_state_file()
     auth_fp = auth_file()
@@ -499,7 +577,12 @@ def commit_primo_state_pair(cookies: list[dict[str, Any]], jwt_token: str) -> bo
     os.close(fd)
     tmp_state = Path(tmp_name)
     try:
-        write_private_json(tmp_state, {"cookies": cookies, "origins": []})
+        # only the library's own cookies come from the walk; everything else (the SSO login, an eTL
+        # session saved meanwhile for the same login) stays as the saved file has it now
+        latest = read_private_json(state_fp) or {}
+        kept = [c for c in latest.get("cookies") or [] if isinstance(c, dict) and not _is_library_cookie(c)]
+        fresh = [c for c in cookies if isinstance(c, dict) and _is_library_cookie(c)]
+        write_private_json(tmp_state, {"cookies": kept + fresh, "origins": latest.get("origins") or []})
         if not is_valid_browser_state_file(tmp_state):
             return False
         os.replace(tmp_state, state_fp)
@@ -514,49 +597,6 @@ def commit_primo_state_pair(cookies: list[dict[str, Any]], jwt_token: str) -> bo
             except Exception:
                 state_fp.unlink(missing_ok=True)
                 auth_fp.unlink(missing_ok=True)
-            raise
-        return True
-    finally:
-        tmp_state.unlink(missing_ok=True)
-
-
-def commit_primo_session_pair(
-    browser: Any,
-    jwt_token: str,
-    *,
-    close_tab_fn: Callable[[], None] | None = None,
-) -> bool:
-    """Atomically commit `browser_state.json` AND `auth.json`, rolling back on failure so accounts never diverge."""
-    data_dir = get_data_dir()
-    state_fp = browser_state_file()
-    auth_fp = auth_file()
-    prev_state_bytes = state_fp.read_bytes() if (state_fp.exists() and not _is_link_or_junction(state_fp)) else None
-
-    fd, tmp_name = tempfile.mkstemp(dir=str(data_dir), prefix=".primo_pair.", suffix=".json")
-    os.close(fd)
-    tmp_state = Path(tmp_name)
-    try:
-        valid_tmp = save_browser_state(browser, tmp_state)
-        if close_tab_fn is not None:
-            close_tab_fn()
-        if not valid_tmp:
-            return False
-
-        os.replace(tmp_state, state_fp)
-        replaced_state = True
-
-        try:
-            write_private_json(auth_fp, {"jwt": jwt_token, "saved_at": int(time.time())})
-        except Exception:
-            if replaced_state:
-                try:
-                    if prev_state_bytes is not None:
-                        write_private_json(state_fp, json.loads(prev_state_bytes.decode("utf-8")))
-                    else:
-                        state_fp.unlink(missing_ok=True)
-                except Exception:
-                    state_fp.unlink(missing_ok=True)
-                    auth_fp.unlink(missing_ok=True)
             raise
         return True
     finally:

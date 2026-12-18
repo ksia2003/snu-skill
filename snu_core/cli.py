@@ -16,7 +16,7 @@ import re
 import sys
 from typing import Any
 
-from . import auth, campus, career, certificates, dept_notices, dorm, etl, etl_acts, extracurricular, facility, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, scholarship, security, sports, student_status, sugang, sugang_account, sugang_plan, toolref, tuition
+from . import auth, campus, career, certificates, dept_notices, dorm, etl, etl_acts, extracurricular, facility, lecture_eval, library, library_seats, mcp_server, mysnu, portal, registry, scholarship, security, sports, sso, student_status, sugang, sugang_account, sugang_plan, toolref, tuition
 
 
 def _ensure_utf8_streams() -> None:
@@ -1429,11 +1429,13 @@ def _add_doctor_parser(top: Any) -> None:
     sp.add_argument("--public-only", action="store_true", help="로그인 없는 기능만")
     sp.add_argument("--only", action="append", default=[], help="이 도구만 (여러 번)")
     sp.add_argument("--json", action="store_true")
-    marks = {"ok": "정상", "broken": "깨짐", "login_needed": "로그인 필요", "retry": "다시 점검"}
+    marks = {"ok": "정상", "broken": "깨짐", "login_needed": "로그인 필요", "auth_problem": "인증 문제", "retry": "다시 점검"}
 
     def fmt(d: dict[str, Any]) -> None:
         c = d.get("counts") or {}
         line = f"정상 {c.get('ok', 0)} / 깨짐 {c.get('broken', 0)} / 로그인 필요 {c.get('login_needed', 0)}"
+        if c.get("auth_problem"):
+            line += f" / 인증 문제 {c['auth_problem']}"
         if c.get("retry"):
             line += f" / 다시 점검 {c['retry']}"
         print(line)
@@ -1638,34 +1640,42 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ast.add_argument("--json", action="store_true")
 
     def _cmd_ast(a: argparse.Namespace) -> int:
-        res = security.deep_sanitize_output(auth.auth_status(), redact_error_paths=True)
+        res = security.deep_sanitize_output(toolref.render_data(auth.auth_status(), "cli"), redact_error_paths=True)
         assert isinstance(res, dict)
+        state = res.get("sso_state")
         if a.json:
             print(json.dumps(res, ensure_ascii=False, allow_nan=False, indent=2))
-        elif res["authenticated"]:
-            if res.get("primo_authenticated") and res.get("etl_authenticated"):
-                print(
-                    f"서울대 통합 로그인(도서관) 및 eTL 모두 연결됨: {res['user_name']} "
-                    f"(eTL: {res.get('etl_token_source')}, 데이터 폴더: {res['data_dir']})"
-                )
-            elif res.get("primo_authenticated"):
-                etl_warn = ", eTL 토큰 검증 실패(재발급 필요)" if res.get("etl_token_configured") else ""
-                print(
-                    f"서울대 통합 로그인(도서관) 연결됨: {res['user_name']}{etl_warn} "
-                    f"(데이터 폴더: {res['data_dir']})"
-                )
-            else:
-                print(
-                    f"서울대 eTL 단독 인증됨({res.get('etl_token_source')}): {res['user_name']} "
-                    f"[도서관 통합 로그인은 미연결] (데이터 폴더: {res['data_dir']})"
-                )
-        elif res.get("browser_unavailable"):
-            print(f"[브라우저 문제] {res.get('message')}")
         else:
-            print(f"재로그인 필요: {res.get('message')}")
-        if res["authenticated"]:
+            name = res.get("user_name") or ""
+            if state == "alive":
+                print(f"서울대 통합 로그인: 연결됨{f' ({name})' if name else ''}")
+            elif state == "signed_out":
+                print("서울대 통합 로그인: 끊김 — 다시 로그인해야 해")
+            else:
+                print(f"서울대 통합 로그인: 확인 못 함 — {res.get('sso_reason') or '이유를 알 수 없어'}")
+            if res.get("primo_authenticated"):
+                lib = "연결됨"
+            else:
+                # the library's own reason first: its pass lives apart from the SSO login
+                lib = f"출입증을 쓰지 못했어 — {res.get('library_message') or '이유를 알 수 없어'}"
+            print(f"- 도서관: {lib}")
+            if res.get("etl_authenticated"):
+                src = {"file": "액세스 토큰", "env": "환경변수 토큰", "sso_cookie": "통합 로그인"}.get(str(res.get("etl_token_source")), "")
+                who = res.get("etl_user_name") or ""  # a token's account can differ from the SSO login's
+                detail = ", ".join(x for x in (src, who) if x)
+                print(f"- eTL: 연결됨{f' ({detail})' if detail else ''}")
+            else:
+                if res.get("etl_message"):
+                    print(f"- eTL: 토큰 확인 못 함 — {res['etl_message']}")
+                else:
+                    print("- eTL: " + ("토큰 확인 실패(재발급 필요)" if res.get("etl_token_configured") else "연결 안 됨"))
+            if state != "alive" and res.get("message"):
+                print(res["message"])
+            if res.get("data_dir"):
+                print(f"(데이터 폴더: {res['data_dir']})")
+        if state == "alive":
             return 0
-        return 1 if res.get("browser_unavailable") else 3
+        return 3 if state == "signed_out" else 1
 
     sp_ast.set_defaults(func=_cmd_ast)
 
@@ -4307,21 +4317,18 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(args: argparse.Namespace) -> int:
     try:
-        return int(args.func(args))
-    except auth.BrowserUnavailableError as e:
-        msg_b = security.sanitize_error_text(toolref.for_cli(str(e)))
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "browser_unavailable": True, "error": msg_b}, ensure_ascii=False))
-        else:
-            print(f"[브라우저 문제] {msg_b}", file=sys.stderr)
-        return 1
-    except auth.AuthRequiredError as e:
+        if getattr(args, "module", "") in ("mcp", "serve"):
+            return int(args.func(args))  # servers: each tool call is its own action
+        with sso.action():  # one command: one login, however many requests it makes
+            return int(args.func(args))
+    except (auth.AuthRequiredError, *sso.SESSION_ERRORS) as e:
+        label, flag, code = sso.classify(e) or ("[오류]", "error", 1)
         msg_e = security.sanitize_error_text(toolref.for_cli(str(e)))
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "auth_required": True, "error": msg_e}, ensure_ascii=False))
+            print(json.dumps({"ok": False, flag: True, "error": msg_e}, ensure_ascii=False))
         else:
-            print(f"[재로그인 필요] {msg_e}", file=sys.stderr)
-        return 3
+            print(f"{label} {msg_e}", file=sys.stderr)
+        return code
     except (security.SecurityPolicyError, security.InputValidationError) as se:
         msg_se = security.sanitize_error_text(toolref.for_cli(str(se)))
         if getattr(args, "json", False):

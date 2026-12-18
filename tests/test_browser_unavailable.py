@@ -1,8 +1,9 @@
 """A browser that does not answer is not a lost login.
 
-When the login browser is busy, stuck or missing, the saved SNU login is still fine. Telling the
-student to approve a new phone login then only costs them time, so these failures must surface as
-"try again shortly", never as "[재로그인 필요]" (exit code 3).
+The browser is used only where the student is (signing in) and for the certificate printer. When it
+is busy, stuck or missing, the saved SNU login is still fine. Telling the student to approve a new
+phone login then only costs them time, so these failures must surface as "try again shortly", never
+as "[재로그인 필요]" (exit code 3).
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import io
 import json
 import subprocess
 import tempfile
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -37,10 +39,6 @@ class _StateDir(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        # these tests drive the browser path; the browserless library renewal has its own tests
-        no_http_renewal = mock.patch.object(auth, "_primo_jwt_over_http", return_value=None)
-        no_http_renewal.start()
-        self.addCleanup(no_http_renewal.stop)
         self.state_fp = Path(self._tmp.name) / "browser_state.json"
         self.state_fp.write_text(json.dumps(STATE), encoding="utf-8")
 
@@ -171,108 +169,42 @@ class LocalBrowserLoadStateTest(_StateDir):
             self.assertIs(lb.load_state(self.state_fp), False)
 
 
-class _Stuck:
-    name = "server-browser"
+class PageThatDidNotLoadTest(unittest.TestCase):
+    """The browser's own error page after a navigation is a page that did not load, not a blocked
+    address; a real off-policy address is still refused as a security matter."""
 
-    def load_state(self, fp):
-        raise auth.BrowserUnavailableError(auth.browser_unavailable_message())
+    def _open(self, landed):
+        import subprocess as sp
 
-    def close(self):
-        pass
+        sb = browser_mod.ServerBrowserAdapter(profile="snu_unit")
+        runs = []
 
+        def run(args, timeout=45, stdin_text=None):
+            runs.append(args)
+            out = landed if args[:2] == ["get", "url"] else "✓ Done"
+            return sp.CompletedProcess(["server-browser", *args], 0, stdout=out, stderr="")
 
-class LibraryRefreshTest(_StateDir):
-    def test_library_refresh_does_not_ask_for_a_new_login(self):
-        with mock.patch.object(auth, "get_browser_adapter", return_value=_Stuck()), \
-                mock.patch.object(auth.paths, "browser_operation_lock", contextlib.nullcontext):
-            with self.assertRaises(auth.BrowserUnavailableError) as ctx:
-                auth.refresh_user_jwt(state_file=self.state_fp)
-        self.assertNotIn("snu auth login", str(ctx.exception))
-        self.assertIn("잠시 뒤", str(ctx.exception))
+        with mock.patch.object(sb, "_run", side_effect=run), \
+                mock.patch.object(browser_mod, "_preflight_validate_redirect_chain"), \
+                mock.patch.object(browser_mod.security, "validate_external_url", side_effect=lambda u: u if u.startswith("https://") else (_ for _ in ()).throw(browser_mod.security.SecurityPolicyError("blocked"))):
+            try:
+                sb.open_url("https://www.sciencedirect.com/", wait_sec=0)
+            finally:
+                self.assertIn(["open", "--", "about:blank"], runs)
 
+    def test_error_page_is_a_load_failure(self):
+        from snu_core import security
 
-class _FreshTokenButSaveFails:
-    name = "server-browser"
+        with self.assertRaises(RuntimeError) as ctx:
+            self._open("chrome-error://chromewebdata/")
+        self.assertNotIsInstance(ctx.exception, security.SecurityPolicyError)
+        self.assertIn("불러오지 못했어", str(ctx.exception))
 
-    def load_state(self, fp):
-        return True
+    def test_other_schemes_stay_refused(self):
+        from snu_core import security
 
-    def open_url(self, url, wait_sec=0):
-        pass
-
-    def get_url(self):
-        return "https://snu-primo.hosted.exlibrisgroup.com/primo-explore/account?vid=82SNU"
-
-    def wait(self, sec):
-        pass
-
-    def close(self):
-        pass
-
-
-class LibrarySaveFailureTest(_StateDir):
-    def test_fresh_token_with_failed_save_is_not_a_lost_login(self):
-        with mock.patch.object(auth, "get_browser_adapter", return_value=_FreshTokenButSaveFails()), \
-                mock.patch.object(auth.paths, "browser_operation_lock", contextlib.nullcontext), \
-                mock.patch.object(auth, "_extract_jwt_from_adapter", return_value="a.b.c"), \
-                mock.patch.object(auth, "verify_candidate_user_jwt", return_value={"user": "u"}), \
-                mock.patch.object(auth.paths, "commit_primo_session_pair", return_value=False):
-            with self.assertRaises(auth.BrowserUnavailableError):
-                auth.refresh_user_jwt(state_file=self.state_fp)
-
-
-class _EtlBrowser:
-    name = "server-browser"
-
-    def __init__(self, urls):
-        self.urls = list(urls)
-
-    def load_state(self, fp):
-        return True
-
-    def open_url(self, url, wait_sec=0):
-        pass
-
-    def get_url(self):
-        return self.urls.pop(0) if len(self.urls) > 1 else self.urls[0]
-
-    def eval_js(self, *a, **kw):
-        return False
-
-    def wait(self, sec):
-        pass
-
-    def close(self):
-        pass
-
-
-class EtlRefreshTest(_StateDir):
-    def _refresh(self, urls, why):
-        def verify(browser, *, why=None, **kw):
-            if why is not None:
-                why.append(why_reason)
-            return None
-
-        why_reason = why
-        with mock.patch.object(auth, "get_browser_adapter", return_value=_EtlBrowser(urls)), \
-                mock.patch.object(auth.paths, "browser_operation_lock", contextlib.nullcontext), \
-                mock.patch.object(auth.paths, "browser_state_file", return_value=self.state_fp), \
-                mock.patch.object(auth, "_verify_and_persist_browser_etl_session", side_effect=verify):
-            auth.refresh_etl_session()
-
-    def test_save_failure_on_logged_in_etl_is_browser_unavailable(self):
-        with self.assertRaises(auth.BrowserUnavailableError):
-            self._refresh(["https://myetl.snu.ac.kr/"], "browser")
-
-    def test_refused_cookies_are_a_lost_login(self):
-        with self.assertRaises(auth.AuthRequiredError) as ctx:
-            self._refresh(["https://myetl.snu.ac.kr/"], "rejected")
-        self.assertNotIsInstance(ctx.exception, auth.BrowserUnavailableError)
-
-    def test_landing_on_login_after_reaching_etl_is_a_lost_login(self):
-        with self.assertRaises(auth.AuthRequiredError) as ctx:
-            self._refresh(["https://myetl.snu.ac.kr/", "https://myetl.snu.ac.kr/login/canvas"], "browser")
-        self.assertNotIsInstance(ctx.exception, auth.BrowserUnavailableError)
+        with self.assertRaises(security.SecurityPolicyError):
+            self._open("file:///etc/passwd")
 
 
 class SecurityStaysFailClosedTest(unittest.TestCase):
@@ -290,6 +222,14 @@ class SecurityStaysFailClosedTest(unittest.TestCase):
 
 class SurfaceTest(unittest.TestCase):
     """Every place that turns a login error into "[재로그인 필요]" tells this one apart."""
+
+    def setUp(self):
+        # a data folder of its own: nothing here reads or writes the student's real one
+        self._data = tempfile.TemporaryDirectory()
+        self.addCleanup(self._data.cleanup)
+        env = mock.patch.dict(os.environ, {"SNU_DATA_DIR": self._data.name})
+        env.start()
+        self.addCleanup(env.stop)
 
     def _err(self):
         return auth.BrowserUnavailableError(auth.browser_unavailable_message())
@@ -312,30 +252,34 @@ class SurfaceTest(unittest.TestCase):
         self.assertFalse(d.get("auth_required"))
         self.assertTrue(d.get("browser_unavailable"))
 
-    def test_auth_status(self):
-        with mock.patch.object(auth, "authed_primo_call", side_effect=self._err()), \
-                mock.patch.object(auth, "get_configured_etl_token", return_value=(None, "none")), \
-                mock.patch.object(auth.paths, "browser_state_file", return_value=Path("/nonexistent/snu/browser_state.json")):
-            res = auth.auth_status()
-        self.assertFalse(res["authenticated"])
-        self.assertTrue(res.get("browser_unavailable"))
-        out = io.StringIO()
-        with mock.patch.object(cli.auth, "auth_status", return_value=res), contextlib.redirect_stdout(out):
-            code = cli.main(["auth", "status"])
-        self.assertEqual(code, 1)
-        self.assertNotIn("재로그인 필요", out.getvalue())
+    ALIVE = {"state": "alive", "reason": "", "checked_at": 0}
 
-    def test_auth_status_with_missing_chrome(self):
-        err = auth.BrowserUnavailableError("Chrome을 찾지 못했어. Chrome을 설치해 줘.")
-        with mock.patch.object(auth, "authed_primo_call", side_effect=err), \
+    def _status(self, library_error):
+        with mock.patch.object(auth, "authed_primo_call", side_effect=library_error), \
                 mock.patch.object(auth, "get_configured_etl_token", return_value=(None, "none")), \
+                mock.patch("snu_core.sso.check", return_value=self.ALIVE), \
                 mock.patch.object(auth.paths, "browser_state_file", return_value=Path("/nonexistent/snu/browser_state.json")):
             res = auth.auth_status()
         out = io.StringIO()
         with mock.patch.object(cli.auth, "auth_status", return_value=res), contextlib.redirect_stdout(out):
             code = cli.main(["auth", "status"])
-        self.assertEqual(code, 1)
-        self.assertIn("Chrome을 설치", out.getvalue())
+        return res, code, out.getvalue()
+
+    def test_auth_status_library_refused_while_signed_in(self):
+        from snu_core import sso
+
+        res, code, out = self._status(sso.SiteRefused("도서관", "출입증을 받지 못했어"))
+        self.assertTrue(res["authenticated"])
+        self.assertFalse(res["primo_authenticated"])
+        self.assertEqual(code, 0)
+        self.assertIn("통합 로그인: 연결됨", out)
+        self.assertIn("출입증을 받지 못했어", out)
+        self.assertNotIn("끊김", out)
+
+    def test_auth_status_library_network_trouble(self):
+        res, code, out = self._status(RuntimeError("도서관에 연결하지 못했어"))
+        self.assertTrue(res["authenticated"])
+        self.assertIn("연결하지 못했어", out)
 
     def test_mcp_tool_call(self):
         with mock.patch.object(cli.library, "library_loans", side_effect=self._err()):
@@ -361,17 +305,6 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(row["status"], "retry")
         self.assertNotIn("use_instead", row)
         self.assertEqual(r["counts"]["login_needed"], 0)
-
-
-class CaptureTest(unittest.TestCase):
-    def test_late_cookie_dump_is_browser_unavailable(self):
-        class NeverWrites:
-            def save_state(self, fp):
-                return False
-
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "get_data_dir", return_value=Path(d)):
-            with self.assertRaises(auth.BrowserUnavailableError):
-                auth.capture_browser_cookies(NeverWrites(), label=paths.CAPTURE_LABELS[0], site_name="좌석 예약 사이트")
 
 
 if __name__ == "__main__":

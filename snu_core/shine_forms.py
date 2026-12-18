@@ -19,7 +19,7 @@ import re
 import uuid
 from typing import Any
 
-from . import clock, etl_acts, mysnu, security
+from . import clock, etl_acts, mysnu, security, sso
 
 _s, _rows, _first, _int, _date, _strip_html = mysnu._s, mysnu._rows, mysnu._first, mysnu._int, mysnu._date, mysnu._strip_html
 
@@ -91,6 +91,8 @@ def user(c: Any, pgm: str) -> dict[str, str]:
                 out["gen_fg"] = _s(a.get("genFg"))
                 out["hoof_st"] = _s(a.get("hoofStFg"))
                 break
+    except sso.SESSION_ERRORS:
+        raise
     except Exception:
         pass
     return out

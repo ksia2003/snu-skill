@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import mysnu, security
+from . import mysnu, security, sso
 from . import shine_forms as sf
 from .student_status import _Plan, run_plan
 
@@ -139,7 +139,7 @@ def mysnu_scholarships(*, year: str | int = "", client: Any = None) -> dict[str,
     def _try(label: str, fn: Any) -> Any:
         try:
             return fn()
-        except mysnu.auth.AuthRequiredError:
+        except sso.SESSION_ERRORS:
             raise
         except Exception as e:  # noqa: BLE001
             errors.append(f"{label}: {str(e)[:120]}")

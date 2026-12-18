@@ -6,10 +6,15 @@ import base64
 import datetime as dt
 import io
 import json
+import os
+import sys
+import tempfile
 import unittest
 import urllib.parse
 from unittest import mock
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sso_fakes  # noqa: E402
 from snu_core import auth, facility as fc, security
 
 NOW = dt.datetime(2099, 3, 2, 10, 0, tzinfo=fc.KST)  # a Monday
@@ -275,9 +280,6 @@ class RsaAndParsing(unittest.TestCase):
         self.assertEqual(fc._html_text("<div>a&nbsp;b</div><img src='data:image/png;base64,AAA'><p>c</p>"), "a b\nc")
 
     def test_auto_form_and_login_markers(self):
-        form = fc._auto_form('<form name="frmSSO" action="https://nsso.snu.ac.kr/x"><input name="a" value="1"></form>')
-        self.assertEqual(form, ("https://nsso.snu.ac.kr/x", {"a": "1"}))
-        self.assertIsNone(fc._auto_form("<html>none</html>"))
         self.assertTrue(fc._logged_in_html(fc.SSIMS, "if( 'X' != '' )"))
         self.assertFalse(fc._logged_in_html(fc.SSIMS, "if( '' != '' )"))
         self.assertTrue(fc._looks_logged_out(fc.SFIMS, 'const _USER_ID = "";'))
@@ -300,6 +302,14 @@ class _Resp(io.BytesIO):
 
 
 class SiteClientTests(unittest.TestCase):
+    def setUp(self):
+        # a data folder of its own: nothing here reads or writes the student's real one
+        self._data = tempfile.TemporaryDirectory()
+        self.addCleanup(self._data.cleanup)
+        env = mock.patch.dict(os.environ, {"SNU_DATA_DIR": self._data.name})
+        env.start()
+        self.addCleanup(env.stop)
+
     def _client(self, answers):
         state = {"est": 0}
 
@@ -317,13 +327,13 @@ class SiteClientTests(unittest.TestCase):
     def test_json_ok_and_bom(self):
         c, _ = self._client([_Resp("https://ssims.snu.ac.kr/x.do", '﻿{"result":"success","data":[]}'.encode())])
         with mock.patch.object(fc.paths, "read_private_json", return_value=None), mock.patch.object(fc.paths, "write_private_json"), \
-                mock.patch.object(fc.mysnu, "_sso_fingerprint", return_value="fp"):
+                mock.patch.object(fc.sso, "fingerprint", return_value="fp"):
             self.assertEqual(c.json("/x.do"), {"result": "success", "data": []})
 
     def test_waf_page_is_site_error(self):
         c, _ = self._client([_Resp("https://snucert.snu.ac.kr/waf/error.html", b"Server Error Occurred!!")])
         with mock.patch.object(fc.paths, "read_private_json", return_value=None), mock.patch.object(fc.paths, "write_private_json"), \
-                mock.patch.object(fc.mysnu, "_sso_fingerprint", return_value="fp"):
+                mock.patch.object(fc.sso, "fingerprint", return_value="fp"):
             with self.assertRaises(fc.SiteError):
                 c.json("/x.do")
 
@@ -331,7 +341,7 @@ class SiteClientTests(unittest.TestCase):
         sso = lambda: _Resp("https://ssims.snu.ac.kr/SSOService.do", b"<form name='frmSSO'></form>")  # noqa: E731
         c, state = self._client([sso(), sso()])
         with mock.patch.object(fc.paths, "read_private_json", return_value=None), mock.patch.object(fc.paths, "write_private_json"), \
-                mock.patch.object(fc.mysnu, "_sso_fingerprint", return_value="fp"):
+                mock.patch.object(fc.sso, "fingerprint", return_value="fp"), _sso_fakes.signed_out():
             with self.assertRaises(auth.AuthRequiredError):
                 c.json("/x.do")
         self.assertEqual(state["est"], 2)
@@ -352,7 +362,7 @@ class MissingIdentityTests(unittest.TestCase):
         return fc.Ssims(fake)
 
     def test_signed_out_page_asks_for_login(self):
-        with self.assertRaises(fc.auth.AuthRequiredError):
+        with _sso_fakes.signed_out(), self.assertRaises(fc.auth.AuthRequiredError):
             self._ssims("<script>if( '' != '' ){ go(); }</script>").identity()
 
     def test_unreadable_page_is_a_site_change_not_a_login(self):
